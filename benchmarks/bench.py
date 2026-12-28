@@ -31,7 +31,7 @@ sys.path.insert(0, str(COMPAT_DIR))
 import bench_classic
 import bench_hysteria2
 import bench_vless
-from bench_udp import add_udp_routes, udp_hop_counts, udp_route
+from bench_udp import add_udp_routes, drop_delta, udp_hop_counts, udp_route, udp_socket_drops
 from bench_dns import CACHE_TTL, QUERY_TIMEOUT, DnsOrigin, DnsServer, burst_load, dns_load
 from dns_cases import dns_config
 from reload_cases import available_ports
@@ -822,7 +822,14 @@ def trial(binary, server, args, scenario, udp_rate, fixture, *, relay_size=None,
                     raise RuntimeError(f"UDP warm-up received no payload: {warmup}")
                 if udp_path is not None:
                     result["hops_before"] = udp_hop_counts(hops, target, 1)
+                if args.udp_socket_drops:
+                    before = udp_socket_drops(client, server.socket, process)
                 result["load"] = measure(process, lambda: echo(seconds), upstream)
+                if args.udp_socket_drops:
+                    after = udp_socket_drops(client, server.socket, process)
+                    result["load"]["udp_socket_drops"] = drop_delta(before, after)
+                if args.udp_socket_drops or args.udp_echo_rcvbuf:
+                    result["load"]["udp_echo_rcvbuf"] = server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
                 if udp_path is not None:
                     result["hops_after"] = udp_hop_counts(hops, target, 1)
         elif scenario in DNS_SETTINGS:
@@ -1093,6 +1100,10 @@ def main():
                         help="run the UDP echo server in its own process")
     parser.add_argument("--udp-isolate", action="store_true",
                         help="reserve distinct CPUs for the sender and the echo process in direct UDP tests")
+    parser.add_argument("--udp-socket-drops", action="store_true",
+                        help="count kernel drops on the test sockets before and after the timed UDP workload")
+    parser.add_argument("--udp-echo-rcvbuf", type=int, metavar="BYTES",
+                        help="request SO_RCVBUF on the UDP echo socket only (default: leave unchanged)")
     parser.add_argument("--anytls-seconds", type=float, default=4)
     parser.add_argument("--anytls-echo-probe-delay-ms", type=int, metavar="MSEC",
                         help="snapshot AnyTLS upstream sockets around the short echo and wait at least this long after load")
@@ -1121,6 +1132,11 @@ def main():
         parser.error("--udp-origin-process requires an explicit UDP workload")
     via = args.udp_socks5_via or args.udp_ss_via
     destination = "ss" if args.udp_ss_via else "socks5"
+    if args.udp_echo_rcvbuf is not None and not 0 < args.udp_echo_rcvbuf <= 2**31 - 1:
+        parser.error("--udp-echo-rcvbuf expects a positive signed 32-bit integer")
+    if args.udp_socket_drops or args.udp_echo_rcvbuf:
+        if via or args.suite != "direct" or args.scenario != ["udp"] or not args.udp_origin_process:
+            parser.error("UDP drop diagnostics require --scenario udp --udp-origin-process with only a direct proxy")
     if via and (args.suite != "direct" or args.scenario != ["udp"]):
         parser.error(f"--udp-{destination}-via requires --suite direct --scenario udp")
     args.udp_cpus = {}
@@ -1228,6 +1244,8 @@ def main():
                 "anytls_post_load_native": args.anytls_post_load_native,
                 "udp_origin_process": args.udp_origin_process,
                 "udp_cpu_sets": args.udp_cpus,
+                "udp_socket_drops": args.udp_socket_drops,
+                "udp_echo_rcvbuf": args.udp_echo_rcvbuf,
                 "anytls_reuse_connections_per_second": REUSE_RATE,
                 "anytls_relay_download_kib": relay_sizes,
                 "proxy_run_orders": orders if relay_sizes or args.meow else None,
@@ -1345,6 +1363,8 @@ def main():
                             server_type, handler, server_tls,
                             separate_process=args.udp_origin_process and workload in UDP_WORKLOADS,
                         ))
+                    if args.udp_echo_rcvbuf:
+                        server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, args.udp_echo_rcvbuf)
                     for index in range(args.rounds):
                         order = orders[index % len(orders)]
                         for name in order if fixture else ("direct", *order):

@@ -1,6 +1,9 @@
 """UDP 内存与包率基准共用的回环转发路径和逐跳检查。"""
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 import json
+import os
+from pathlib import Path
 
 from backpressure_cases import transfer_protocols
 from connection_cases import snapshot
@@ -66,3 +69,58 @@ def udp_hop_counts(hops, target, sessions):
         if counts[name] != sessions:
             raise RuntimeError(f"{name} has {counts[name]} UDP sessions, expected {sessions}")
     return counts
+
+
+def udp_socket_drops(client, origin, process):
+    """按套接字 inode 关联本次测试的端点和代理。只将每类计数差值写到报告。"""
+    endpoints = {
+        os.fstat(client.fileno()).st_ino: "client",
+        os.fstat(origin.fileno()).st_ino: "echo",
+    }
+    proxy = set()
+    if process is not None:
+        for fd in Path(f"/proc/{process.pid}/fd").iterdir():
+            try:
+                target = os.readlink(fd)
+            except FileNotFoundError:
+                continue
+            if target.startswith("socket:["):
+                proxy.add(int(target[8:-1]))
+
+    port = client.getpeername()[1]
+    stats = {}
+    for protocol in ("udp", "udp6"):
+        with Path("/proc/self/net", protocol).open() as table:
+            next(table)
+            for line in table:
+                fields = line.split()
+                inode = int(fields[9])
+                if inode in endpoints:
+                    side = endpoints[inode]
+                elif inode in proxy:
+                    local_port = int(fields[1].split(":")[1], 16)
+                    side = "listener" if local_port == port else "outbound"
+                else:
+                    continue
+                if inode in stats:
+                    raise ValueError("duplicate UDP socket inode")
+                stats[inode] = side, int(fields[-1])
+    expected = set(endpoints.values())
+    if process is not None:
+        expected.update(("listener", "outbound"))
+    if expected != {side for side, _ in stats.values()}:
+        raise ValueError("missing UDP socket")
+    return stats
+
+
+def drop_delta(before, after):
+    """预热后采样。内核只保留存活套接字的累计值，不能跨套接字重建相减。"""
+    if before.keys() != after.keys():
+        raise ValueError("UDP socket set changed during measurement")
+    changes = Counter()
+    for inode, (side, value) in before.items():
+        kind, latest = after[inode]
+        if kind != side or latest < value:
+            raise ValueError("changed UDP socket or reset drop count")
+        changes[side] += latest - value
+    return dict(changes)

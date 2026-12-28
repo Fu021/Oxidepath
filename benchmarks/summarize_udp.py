@@ -29,8 +29,16 @@ def validate(load, count, seconds, payload, direct):
             raise ValueError("no echoes for latency measurement")
     elif p99 is None or not math.isfinite(p99) or p99 < 0:
         raise ValueError("invalid echo latency")
-    if not direct and (not math.isfinite(load["cpu_cores"]) or load["cpu_cores"] < 0):
-        raise ValueError("invalid CPU usage")
+    if not direct:
+        cpu, sample = load["cpu_seconds"], load["process_sample_seconds"]
+        if (not math.isfinite(cpu) or cpu < 0 or not math.isfinite(sample) or sample <= 0
+                or not math.isclose(cpu / sample, load["cpu_cores"])):
+            raise ValueError("inconsistent CPU usage")
+    if "udp_socket_drops" in load:
+        counts = load["udp_socket_drops"]
+        sides = {"client", "echo"} if direct else {"client", "listener", "outbound", "echo"}
+        if set(counts) != sides or any(type(n) is not int or n < 0 for n in counts.values()):
+            raise ValueError("invalid UDP socket drops")
 
 
 def pair(report):
@@ -46,6 +54,7 @@ def pair(report):
         raise ValueError("inconsistent UDP CPU allocation")
     targets = {f"udp-{rate}": rate for rate in rates}
     blocks = {rate: {n: {} for n in range(1, rounds + 1)} for rate in rates}
+    sampling = set()
     for run in report["runs"]:
         rate, n = targets.get(run["scenario"]), run["round"]
         name, load = run["binary"], run["load"]
@@ -53,8 +62,17 @@ def pair(report):
                 or name not in (*PROXIES, "direct") or name in blocks[rate][n]):
             raise ValueError("unknown or duplicate UDP run")
         validate(load, round(rate * seconds), seconds, payload, name == "direct")
+        sampling.add(("udp_socket_drops" in load, load.get("udp_echo_rcvbuf")))
         blocks[rate][n][name] = load
 
+    if len(sampling) != 1:
+        raise ValueError("missing or inconsistent UDP diagnostic data")
+    observed, buffer = sampling.pop()
+    if p.get("udp_socket_drops", observed) != observed:
+        raise ValueError("inconsistent UDP drop collection")
+    if buffer is not None or p.get("udp_socket_drops") or p.get("udp_echo_rcvbuf") is not None:
+        if type(buffer) is not int or buffer < 1:
+            raise ValueError("missing or invalid UDP echo buffer size")
     for rate, rows in blocks.items():
         selected = []
         for n, row in rows.items():
@@ -67,14 +85,33 @@ def pair(report):
         yield rate, rows, selected
 
 
+def drop_totals(loads):
+    sides = ("listener", "echo", "outbound", "client")
+    totals = {side: sum(r["udp_socket_drops"][side] for r in loads) for side in sides}
+    lost = sum(r["lost"] for r in loads)
+    totals["residual"] = lost - sum(totals.values())
+    return f"lost={lost} " + " ".join(f"{side}={count}" for side, count in totals.items())
+
+
+def cpu_per_echo(load):
+    # 计时包含等待迟到回包的时间，CPU 总秒数不能用目标发包时长乘平均核数还原。
+    replies = load["timely"] + load["late"]
+    if not replies or not load["cpu_seconds"] or load.get("cpu_quantized"):
+        return None
+    return 1e6 * load["cpu_seconds"] / replies
+
+
 def summarize(report):
     p = report["parameters"]
     lines = [f"seconds={p['seconds']} payload={p['udp_payload']} CPUs={p.get('udp_cpu_sets') or 'shared'}"]
     for rate, rows, selected in pair(report):
+        if buffer := rows[1]["direct"].get("udp_echo_rcvbuf"):
+            lines.append(f"echo SO_RCVBUF={buffer} bytes")
         direct = median(row["direct"]["sent"] / p["seconds"] for row in rows.values())
         lines.append(f"{rate} pps: rounds={selected} of {len(rows)}, direct={direct:.1f} pps")
         if not selected:
             continue
+        costs = {}
         for name in PROXIES:
             loads = [rows[n][name] for n in selected]
             sent = median(r["sent"] / p["seconds"] for r in loads)
@@ -82,7 +119,17 @@ def summarize(report):
             p99 = [r["rtt_ms"]["p99"] for r in loads]
             latency = "n/a" if None in p99 else f"{median(p99):.3f} ms"
             cpu = median(r["cpu_cores"] for r in loads)
-            lines.append(f"  {name:10} {sent:,.0f} pps  loss={loss:.3f}%  p99={latency}  CPU={cpu:.2f}")
+            times = [cpu_per_echo(r) for r in loads]
+            costs[name] = times
+            per_echo = "n/a" if None in times else f"{median(times):.3f} us"
+            lines.append(f"  {name:10} {sent:,.0f} pps  loss={loss:.3f}%  p99={latency}  CPU={cpu:.2f}"
+                         f"  CPU/echo={per_echo}")
+            if "udp_socket_drops" in loads[0]:
+                lines.append("    " + drop_totals(loads))
+        if None not in costs["oxidepath"] and None not in costs["baseline"]:
+            ratios = [new / old for new, old in zip(costs["oxidepath"], costs["baseline"], strict=True)]
+            lower = sum(r < 1 for r in ratios)
+            lines.append(f"  oxidepath CPU/echo relative to baseline={median(ratios):.2%}  lower={lower}/{len(ratios)}")
     return "\n".join(lines)
 
 

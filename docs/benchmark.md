@@ -335,6 +335,12 @@ python3 benchmarks/bench.py --scenario udp --udp-origin-process --rounds 4 \
 
 运行 `python3 -B benchmarks/summarize_udp.py "$results/udp.json" "$results/udp-isolated.json"`，可分别复算两种调度下的轮次与中位数。`results` 指向[本次原始数据目录](../benchmarks/results/2026-12-27-linux-aarch64-alpha11/)。脚本检查各程序的发包、漏发、及时回复、迟到和丢包计数，按同轮实发率配对。若一个档位没有可比轮次，只报告配对数量和直接回环发包率。
 
+每个回包消耗的 CPU 时间用代理进程实际消耗的 CPU 总秒数除以收到的有效回包数，含计时结束后收齐的迟到包。CPU 采样持续到接收结束，因此不能简单用平均占用核数乘以发包秒数。复算先按同轮求候选版与上一版的比值，再取中位数，同时列出候选版消耗更少的轮数。如果任一可比轮没有回包、CPU 读数为零或低于有效采样精度，不汇总该程序的单包开销。
+
+排查丢包时，在单个代理直连回显端的配置下加 `--udp-socket-drops`。程序在预热后和计时结束后分别从 Linux 的 `/proc/self/net/udp` 和 `udp6` 读取本次测试套接字的丢包计数。只统计发包端、代理监听端、代理其余 UDP 套接字和回显端。任一套接字在计时期间重建或计数回退时，该次测量无效。汇总中的 `lost` 和各段数字是可比轮次的计数之和，`residual` 是未收到的包数减去四段内核丢包数。它不能单独说明在哪个进程丢包。
+
+可再加 `--udp-echo-rcvbuf 1048576`，单独向内核申请 1 MiB 的回显端接收缓冲。报告保留 `SO_RCVBUF` 的实际读数，可能与申请值不同。该选项不改代理或发包端的缓冲，也不更改系统参数。复算时分开报告不同缓冲设置下的结果。两个诊断选项都要求 `--suite direct --scenario udp --udp-origin-process`，不与多跳选项合用。
+
 [500 个 UDP 会话的实测](../benchmarks/results/2026-12-26-linux-aarch64-alpha9/memory-udp.json)中，每个程序完成 8,000 次回显。内存为进程 RSS，单位 MiB。
 
 | 程序 | 空闲 | 关联 | 收发采样峰值 | 持有连接 | 关闭 10 秒后 | 关闭 70 秒后 | 文件描述符（空闲 / 持有 / 关闭 10 秒 / 关闭 70 秒） |
@@ -506,6 +512,19 @@ python3 benchmarks/summarize_field_startup.py field-startup.json
 ```
 
 同站点、同轮、同服务端、同协议为一组，共 48 组。每组取首包的往返时间和后续六包的中位数，各自计算候选版减对照的差值。汇总列出差值为负的组数与全部差值的中位数。四条线路共享客户端进程和网络，结果只说明此次测试条件下的表现。
+
+### 实机 16 MiB 下载
+
+测试机每 12 轮做一次下载。每个站点提供固定内容，按同一协议分别经两种客户端连接两种服务端。客户端每次轮换先后顺序，每个客户端都先连 mihomo 服务端。只统计两端都运行指定版本的完整时间段，换装期间的记录不混入前后两版。每次成功下载必须返回 HTTP 200，长度为 16 MiB，且内容摘要与该站点的测试文件匹配。
+
+归档只保留站点代号、版本、协议、程序和文件的 SHA-256、轮号、次序、耗时与速度。用 `null` 记录失败。程序逐轮核对间隔与次序，按下载字节数和总耗时复查速度。四种搭配只要有一次失败，整轮不参与速度比较，另报失败次数。`first` 为固定一端排在同类第一位的完整轮数。
+
+```sh
+python3 -B benchmarks/summarize_field_downloads.py B-shadowquic-10.json B-shadowquic-11.json
+python3 -B benchmarks/summarize_field_downloads.py --clients B-shadowquic-10.json B-shadowquic-11.json
+```
+
+默认固定客户端，加 `--clients` 固定服务端。两列速度分别取中位数，百分比先按同轮计算 `(Oxidepath / mihomo - 1) × 100%`，再取中位数。只合读同站点、同协议、相同对照与文件、按时间排列且没有重叠的记录。两种服务端顺序固定，跨版本也分属不同时间段，公网波动、路径和顺序都可能影响结果。
 
 ### 加密协议单流吞吐
 

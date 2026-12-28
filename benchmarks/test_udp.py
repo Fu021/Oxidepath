@@ -4,11 +4,13 @@ import os
 import struct
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from bench import udp_cpu_sets, use_cpus
 from bench_memory import UDP_PAYLOAD, udp_pass, udp_socket
+from bench_udp import drop_delta, udp_socket_drops
 from summarize_udp import PROXIES, summarize
 
 
@@ -80,6 +82,26 @@ class UdpCpuTests(unittest.TestCase):
         self.assertEqual(os.sched_getaffinity(0), previous)
 
 
+class UdpDropTests(unittest.TestCase):
+    def test_counter_deltas_keep_the_socket_identity(self):
+        before = {1: ("echo", 20), 2: ("outbound", 5), 3: ("outbound", 4)}
+        after = {1: ("echo", 21), 2: ("outbound", 7), 3: ("outbound", 9)}
+        self.assertEqual(drop_delta(before, after), {"echo": 1, "outbound": 7})
+        for invalid in (after | {4: ("outbound", 0)}, after | {1: ("listener", 21)}, after | {3: ("outbound", 1)}):
+            with self.assertRaises(ValueError):
+                drop_delta(before, invalid)
+
+    def test_own_udp_sockets_only(self):
+        with udp_socket() as client, udp_socket() as echo, udp_socket() as listener, udp_socket() as outbound:
+            client.connect(listener.getsockname())
+            outbound.connect(echo.getsockname())
+            before = udp_socket_drops(client, echo, None)
+            self.assertEqual({side for side, _ in before.values()}, {"client", "echo"})
+            proxy = SimpleNamespace(pid=os.getpid())
+            state = udp_socket_drops(client, echo, proxy)
+            self.assertEqual({side for side, _ in state.values()}, {"listener", "outbound", "client", "echo"})
+
+
 class UdpComparisonTests(unittest.TestCase):
     def report(self, *rounds):
         runs = []
@@ -90,6 +112,7 @@ class UdpComparisonTests(unittest.TestCase):
                     "send_errors": 0, "invalid_replies": 0, "timely": sent - 2, "late": 1, "lost": 1,
                     "received_bytes": (sent - 2) * 1200, "loss_pct": 100 / sent,
                     "rtt_ms": {"p99": float(n)}, "cpu_cores": 0.5,
+                    "cpu_seconds": 1.1, "process_sample_seconds": 2.2,
                 }
                 runs.append({"binary": name, "scenario": "udp-500", "workload": "udp", "round": n, "load": load})
         return {
@@ -111,6 +134,41 @@ class UdpComparisonTests(unittest.TestCase):
         self.assertIn("rounds=[]", text)
         self.assertNotIn("loss=", text)
 
+    def test_cpu_per_echo_uses_total_cpu_and_includes_late_replies(self):
+        report = self.report((1000,) * 4, (980,) * 4, (970,) * 4, (900,) * 4)
+        for run in report["runs"]:
+            if run["binary"] not in ("baseline", "oxidepath"):
+                continue
+            cost = {"oxidepath": (9, 5, 4, 1), "baseline": (5, 10, 10, 1)}[run["binary"]][run["round"] - 1]
+            load = run["load"]
+            cpu = cost * (load["sent"] - 1) / 1e3
+            load.update(cpu_seconds=cpu, cpu_cores=cpu / load["process_sample_seconds"])
+        text = summarize(report)
+        self.assertIn("CPU/echo=5000.000 us", text)
+        self.assertIn("relative to baseline=50.00%  lower=2/3", text)
+        next(r for r in report["runs"] if r["binary"] == "oxidepath")["load"]["cpu_quantized"] = True
+        text = summarize(report)
+        self.assertIn("CPU/echo=n/a", text)
+        self.assertNotIn("relative to baseline", text)
+
+    def test_kernel_totals_are_for_paired_rounds_only(self):
+        report = self.report((970,) * 4, (980,) * 4, (930,) * 4)
+        report["parameters"]["udp_socket_drops"] = True
+        for run in report["runs"]:
+            counters = {"client": 0, "echo": int(run["round"] != 2)}
+            if run["binary"] != "direct":
+                counters.update(listener=0, outbound=0)
+            run["load"].update(udp_socket_drops=counters, udp_echo_rcvbuf=212992)
+        text = summarize(report)
+        self.assertEqual(text.count("lost=2 listener=0 echo=1 outbound=0 client=0 residual=1"), 4)
+        self.assertIn("SO_RCVBUF=212992", text)
+        for value in ({"udp_echo_rcvbuf": 1}, {"udp_socket_drops": {"echo": -1}}):
+            original = report["runs"][0]["load"]
+            report["runs"][0]["load"] = original | value
+            with self.assertRaises(ValueError):
+                summarize(report)
+            report["runs"][0]["load"] = original
+
     def test_total_loss_is_not_a_zero_tail_latency(self):
         report = self.report((1000,) * 4)
         report["runs"][0]["load"].update(timely=0, late=0, lost=1000, received_bytes=0, loss_pct=100,
@@ -119,7 +177,8 @@ class UdpComparisonTests(unittest.TestCase):
 
     def test_missing_duplicate_and_inconsistent_runs_fail(self):
         for field, value in (("late", 0), ("lost", 2), ("loss_pct", 0), ("sent", 999),
-                             ("invalid_replies", 1), ("cpu_cores", float("nan"))):
+                             ("invalid_replies", 1), ("cpu_cores", float("nan")),
+                             ("cpu_seconds", 0.8), ("process_sample_seconds", 0)):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 report = self.report((1000,) * 4)
                 report["runs"][1]["load"][field] = value
