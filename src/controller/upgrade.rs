@@ -18,7 +18,6 @@ use std::{
 };
 
 use aws_lc_rs::digest::{SHA256, digest};
-use flate2::read::GzDecoder;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
@@ -32,6 +31,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PACKAGE_LIMIT: i64 = 256 << 20;
 const BACKUP_DIRECTORY: &str = "meta-backup";
 const UPDATE_DIRECTORY: &str = "meta-update";
+const PROGRAM: &str = if cfg!(windows) {
+    "oxidepath.exe"
+} else {
+    "oxidepath"
+};
 
 static UPDATING: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -93,17 +97,30 @@ fn latest_tag(body: &[u8]) -> io::Result<String> {
     Ok(tag.to_owned())
 }
 
+/// The release package this program came from, such as `linux-x86_64`. The release workflow
+/// names it, because the program itself cannot tell some variants apart.
+fn package_target() -> io::Result<String> {
+    if let Some(target) = option_env!("OXIDEPATH_PACKAGE").filter(|target| !target.is_empty()) {
+        return Ok(target.to_owned());
+    }
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        (
+            os @ ("linux" | "windows" | "macos" | "freebsd" | "android"),
+            architecture @ ("x86_64" | "aarch64"),
+        ) => Ok(format!("{os}-{architecture}")),
+        (os, architecture) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("no release package for {os}-{architecture}"),
+        )),
+    }
+}
+
 fn package_name(version: &str) -> io::Result<String> {
-    let architecture = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", architecture @ ("x86_64" | "aarch64")) => architecture,
-        (os, architecture) => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("no release package for {os}-{architecture}"),
-            ));
-        }
-    };
-    Ok(format!("oxidepath-{version}-linux-{architecture}.tar.gz"))
+    let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
+    Ok(format!(
+        "oxidepath-{version}-{}.{extension}",
+        package_target()?
+    ))
 }
 
 fn verify_checksum(package: &[u8], checksum: &[u8], name: &str) -> io::Result<()> {
@@ -202,7 +219,14 @@ fn install(
     let backup_directory = directory.join(BACKUP_DIRECTORY);
     let backup = backup_directory.join(executable.file_name().unwrap_or("oxidepath".as_ref()));
     fs::create_dir_all(&backup_directory)
-        .and_then(|()| fs::copy(executable, &backup))
+        .and_then(|()| {
+            if cfg!(windows) {
+                // Windows locks the running program, but lets it move.
+                fs::rename(executable, &backup)
+            } else {
+                fs::copy(executable, &backup).map(|_| ())
+            }
+        })
         .map_err(|error| format!("backuping: {error}"))?;
 
     // Renaming within the same directory replaces the path without touching the
@@ -212,6 +236,9 @@ fn install(
         .and_then(|()| fs::rename(&staged, executable))
         .map_err(|error| {
             let _ = fs::remove_file(&staged);
+            if cfg!(windows) {
+                let _ = fs::rename(&backup, executable);
+            }
             format!("replacing: {error}")
         })
 }
@@ -235,39 +262,57 @@ fn unpack(
         _ => {}
     }
     fs::create_dir(directory)?;
-    let output = directory.join("oxidepath");
-    let mut archive = tar::Archive::new(GzDecoder::new(package));
-    let mut found = false;
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?;
-        let mut components = path.components();
-        let is_binary = matches!(
-            (components.next(), components.next(), components.next()),
-            (Some(std::path::Component::Normal(_)), Some(std::path::Component::Normal(file)), None)
-                if file == "oxidepath"
-        );
-        if !is_binary || !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let mut file = fs::File::create(&output)?;
-        io::copy(&mut (&mut entry).take(PACKAGE_LIMIT as u64), &mut file)?;
-        file.sync_all()?;
-        found = true;
-        break;
-    }
-    if !found {
-        return Err(io::Error::other("package has no oxidepath executable"));
-    }
+    let output = directory.join(PROGRAM);
+    let mut file = fs::File::create(&output)?;
+    extract(package, &mut file)?;
+    file.sync_all()?;
+    drop(file);
     fs::set_permissions(&output, permissions)?;
     let reported = report_version(&output)?;
     let expected = format!("oxidepath {version}");
-    if String::from_utf8_lossy(&reported.stdout).trim() != expected {
+    if !reported.status.success() || String::from_utf8_lossy(&reported.stdout).trim() != expected {
         return Err(io::Error::other(format!(
             "package executable does not report {expected:?}"
         )));
     }
     Ok(output)
+}
+
+fn is_program(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(
+        (components.next(), components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), Some(std::path::Component::Normal(file)), None)
+            if file == PROGRAM
+    )
+}
+
+fn missing_program() -> io::Error {
+    io::Error::other("package has no oxidepath executable")
+}
+
+#[cfg(not(windows))]
+fn extract(package: &[u8], output: &mut fs::File) -> io::Result<()> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(package));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if is_program(&entry.path()?) && entry.header().entry_type().is_file() {
+            return io::copy(&mut (&mut entry).take(PACKAGE_LIMIT as u64), output).map(|_| ());
+        }
+    }
+    Err(missing_program())
+}
+
+#[cfg(windows)]
+fn extract(package: &[u8], output: &mut fs::File) -> io::Result<()> {
+    let mut archive = zip::ZipArchive::new(io::Cursor::new(package)).map_err(io::Error::other)?;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).map_err(io::Error::other)?;
+        if entry.is_file() && entry.enclosed_name().is_some_and(|path| is_program(&path)) {
+            return io::copy(&mut entry.take(PACKAGE_LIMIT as u64), output).map(|_| ());
+        }
+    }
+    Err(missing_program())
 }
 
 /// Runs `executable -v`, retrying while another thread's fork briefly holds a
@@ -285,8 +330,9 @@ fn report_version(executable: &Path) -> io::Result<std::process::Output> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -323,6 +369,30 @@ mod tests {
         assert!(verify_checksum(b"hello", format!("{digest}  other").as_bytes(), name).is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn extracts_only_the_windows_executable() {
+        use std::io::{Seek, Write};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        assert!(package_name("1").unwrap().ends_with(".zip"));
+        let mut archive = ZipWriter::new(io::Cursor::new(Vec::new()));
+        for name in ["other.exe", "pkg/sub/oxidepath.exe", "pkg/oxidepath.exe"] {
+            archive
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(name.as_bytes()).unwrap();
+        }
+        let bytes = archive.finish().unwrap().into_inner();
+        let mut output = tempfile::tempfile().unwrap();
+        extract(&bytes, &mut output).unwrap();
+        output.rewind().unwrap();
+        let mut result = String::new();
+        output.read_to_string(&mut result).unwrap();
+        assert_eq!(result, "pkg/oxidepath.exe");
+    }
+
+    #[cfg(unix)]
     fn package(version: &str, script: &str) -> Vec<u8> {
         let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
@@ -341,6 +411,7 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn installs_and_backs_up() {
         let directory = tempfile::tempdir().unwrap();
@@ -362,6 +433,7 @@ mod tests {
         assert!(!directory.path().join("meta-update").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn keeps_executable_on_bad_packages() {
         let directory = tempfile::tempdir().unwrap();
@@ -370,6 +442,10 @@ mod tests {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         for (package, version) in [
             (b"not a package".to_vec(), "9.9.9"),
+            (
+                package("9.9.9", "#!/bin/sh\necho oxidepath 9.9.9\nexit 1\n"),
+                "9.9.9",
+            ),
             (
                 package("9.9.9", "#!/bin/sh\necho oxidepath 1.0.0\n"),
                 "9.9.9",

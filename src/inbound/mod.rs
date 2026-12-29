@@ -54,7 +54,6 @@ pub(crate) mod transparent;
 mod trojan;
 mod trusttunnel;
 mod tuic;
-#[cfg(target_os = "linux")]
 pub(crate) mod tun;
 pub(crate) mod tunnel;
 mod uot;
@@ -96,7 +95,6 @@ pub enum Protocol {
     Mieru,
     Redir,
     Tproxy,
-    #[cfg(target_os = "linux")]
     Tun,
 }
 
@@ -139,7 +137,6 @@ impl Protocol {
             Self::Mieru => ("Mieru", "proxy"),
             Self::Redir => ("Redir", "proxy"),
             Self::Tproxy => ("TProxy", "proxy"),
-            #[cfg(target_os = "linux")]
             Self::Tun => ("Tun", "proxy"),
         }
     }
@@ -164,7 +161,6 @@ impl Protocol {
             Self::Mieru => "DEFAULT-MIERU",
             Self::Redir => "DEFAULT-REDIR",
             Self::Tproxy => "DEFAULT-TPROXY",
-            #[cfg(target_os = "linux")]
             Self::Tun => "DEFAULT-TUN",
         }
     }
@@ -174,7 +170,6 @@ impl Protocol {
             Network::Tcp => self.inbound_name(),
             Network::Udp if self == Self::Shadowsocks => self.inbound_name(),
             Network::Udp if self == Self::Tproxy => self.inbound_name(),
-            #[cfg(target_os = "linux")]
             Network::Udp if self == Self::Tun => self.inbound_name(),
             Network::Udp => Self::Socks5.inbound_name(),
         }

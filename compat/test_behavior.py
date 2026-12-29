@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import behavior
 from behavior import differences, failure_log, merge_repeat
-from observations import same_value
+from observations import DEVIATIONS, candidate_baseline, same_value
 
 
 class RepeatTests(unittest.TestCase):
@@ -92,6 +92,27 @@ class RecordingTests(unittest.TestCase):
                 self.replay(phases)
         with self.assertRaises(SystemExit):
             self.replay({"candidate": entries}, require_reference=True)
+
+    def test_deviations_are_limited_to_the_candidate_and_selected_cases(self):
+        reference = {"one": {"seconds": 1, "results": {"a": True}}}
+        candidate = {"one": {"seconds": 1, "results": {"a": False}}}
+        with patch.dict(DEVIATIONS, {"a": False, "another-case": 1}):
+            golden = {"a": True}
+            self.assertEqual(candidate_baseline(golden), {"a": False})
+            self.assertEqual(golden, {"a": True})
+            phases = {"candidate": candidate, "reference-1": reference, "reference-2": reference}
+            self.replay(phases, require_reference=True)
+            for phase in phases:
+                wrong = reference if phase == "candidate" else candidate
+                with self.subTest(phase=phase), self.assertRaises(SystemExit):
+                    self.replay(phases | {phase: wrong}, require_reference=True)
+
+    def test_deviations_refer_to_distinct_pinned_observations(self):
+        golden = json.loads((behavior.ROOT / "expected.json").read_text(encoding="utf-8"))
+        for name, result in DEVIATIONS.items():
+            with self.subTest(name=name):
+                self.assertIn(name, golden)
+                self.assertFalse(same_value(golden[name], result))
 
     def test_final_comparison_also_checks_types_and_unplanned_groups(self):
         with self.assertRaises(SystemExit):

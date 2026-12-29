@@ -26,6 +26,8 @@ from reload_cases import available_ports, wait_for_controller  # noqa: E402
 from shadowsocks_cases import stream_origin, wait_for_stream  # noqa: E402
 
 EXPECTED = Path(__file__).resolve().parent / "proxy_handshake_reply_expected.json"
+# 固定版把 CONNECT 的拒绝回复当作握手成功（#3671）。Oxidepath 与其他握手失败一样重试，原因见兼容性矩阵。
+KEPT = dict.fromkeys(("socks5-refused", "socks5-general-failure"), ["HTTP/1.1 502 Bad Gateway", "retried", 10])
 TARGET = "127.0.0.2"
 BOUND = b"\x00\x01\x7f\x00\x00\x01\x00\x50"
 # Method selection reply, then the CONNECT reply; `None` closes after the method reply.
@@ -173,7 +175,7 @@ def main():
             if args.update:
                 EXPECTED.write_text(json.dumps(observed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         if args.candidate is not None:
-            expected = json.loads(EXPECTED.read_text(encoding="utf-8"))
+            expected = json.loads(EXPECTED.read_text(encoding="utf-8")) | KEPT
             actual = exercise(args.candidate.resolve())
             failures = [key for key in expected.keys() | actual.keys() if actual.get(key) != expected.get(key)]
             for key in sorted(failures):

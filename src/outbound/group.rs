@@ -376,7 +376,8 @@ impl Group {
                     .min_by_key(|member| status(member).1)
                     .unwrap();
                 match previous {
-                    Some((_, current)) if current.name() != members[0].name() => {
+                    // 固定版不对排在首位的当前节点应用容差，延迟略有起伏就会切走（#2945）。
+                    Some((_, current)) => {
                         let (alive, delay) = status(current);
                         if alive && delay <= status(best).1.wrapping_add(self.options.tolerance) {
                             current
@@ -384,7 +385,7 @@ impl Group {
                             best
                         }
                     }
-                    _ => best,
+                    None => best,
                 }
             });
         // 订阅短暂移除固定节点时，新请求只能拨当前成员。保留原来缓存的名称和
@@ -435,6 +436,41 @@ mod tests {
         assert_eq!(group.fastest(&available, "B", status).name(), "A");
         group.reset_fastest();
         assert_eq!(group.fastest(&available, "B", status).name(), "B");
+    }
+
+    #[test]
+    fn tolerance_applies_when_the_first_member_is_selected() {
+        let group = Group::new(
+            GroupOptions {
+                name: "Auto".into(),
+                kind: Some(GroupType::UrlTest),
+                tolerance: 50,
+                ..GroupOptions::default()
+            },
+            Vec::new(),
+            Filters::default(),
+            false,
+        );
+        let members = [Member::Named("A"), Member::Named("B")];
+        let choose = |a: (bool, u16), b: (bool, u16)| {
+            group.reset_fastest();
+            group
+                .fastest(
+                    &members,
+                    "",
+                    |member| {
+                        if member.name() == "A" { a } else { b }
+                    },
+                )
+                .name()
+                .to_owned()
+        };
+        assert_eq!(choose((true, 100), (true, 120)), "A");
+        assert_eq!(choose((true, 150), (true, 100)), "A");
+        assert_eq!(choose((true, 151), (true, 100)), "B");
+        assert_eq!(choose((true, 60), (true, 100)), "B");
+        assert_eq!(choose((true, 49), (true, 100)), "A");
+        assert_eq!(choose((false, 0xffff), (true, 0xfffe)), "B");
     }
 
     #[test]

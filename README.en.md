@@ -22,7 +22,7 @@ Oxidepath is an open-source proxy core written in Rust. It reads mihomo configur
 </p>
 
 > [!NOTE]
-> This is an alpha preview with binaries for Linux on x86-64 and ARM64 only. Try it with your own configuration before switching, and keep your current core at hand.
+> The published alpha preview includes Linux binaries for x86-64 and ARM64. Work on [additional platforms](packaging/platforms/README.md) is underway on `main`. Try it with your own configuration before switching, and keep your current core at hand.
 
 ## Why Oxidepath
 
@@ -66,14 +66,14 @@ Across 48 tests covering 12 protocols, the geometric mean of Oxidepath's through
 | **More protocols** (outbound and inbound) | TrustTunnel, ShadowQUIC, Sudoku, Mieru |
 | **Outbound only** | ShadowsocksR, Hysteria v1, WireGuard (including AmneziaWG), OpenVPN, MASQUE, SSH, GOST Relay, EasyTier, ZeroTier, Tailscale |
 | **Transports and camouflage** | TLS, REALITY, Vision, ECH, WebSocket, gRPC, XHTTP, ShadowTLS, ResTLS, JLS, and multiplexing. Available combinations depend on the protocol |
-| **System integration** | Linux TUN, transparent proxying (REDIRECT and TPROXY), port forwarding |
+| **System integration** | TUN, transparent proxying (REDIRECT and TPROXY), and port forwarding, depending on the platform |
 | **Routing** | Domain, IP, GeoSite, GeoIP, ASN, process, rule-set, logical, and sub-rules, with manual, latency-tested, failover, and load-balancing groups and outbound chains via `dialer-proxy`, including UDP forwarding for SOCKS5, Shadowsocks and ShadowsocksR, plus QUIC connections for Hysteria2, TUIC, ShadowQUIC and TrustTunnel |
 | **DNS** | UDP, TCP, DoT, DoH, and DoQ upstreams, domain-based routing, fake-IP, redir-host, and upstream queries through the controller |
 | **Subscriptions and control** | Proxy subscriptions, YAML, text, and MRS rule sets, a REST and WebSocket controller, external dashboards, and live config reloads |
 
 Main limitations today:
 
-- TUN and transparent proxying work on Linux only, and some edge cases remain open.
+- The development build adds TUN for Windows, macOS, and Android. FreeBSD has no TUN support. TPROXY requires Linux or Android. See the [platform notes](docs/usage.md#其他平台的系统接入) for permissions and limitations.
 - Some less common protocol options and transport combinations are not covered yet.
 
 The [compatibility matrix](compat/README.md) lists tested combinations and remaining differences for each protocol. The [usage guide](docs/usage.md) shows how to configure them. Both are in Chinese.

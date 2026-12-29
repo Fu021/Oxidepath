@@ -13,14 +13,18 @@ const ANYTLS_DOWNLOAD_BUFFER: usize = buffer::LARGE;
 
 pub(crate) async fn relay(
     client: Replay<TcpStream>,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android")),
+        allow(unused_mut)
+    )]
     mut origin: TcpTunnel,
     guard: Guard,
 ) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Left(Left(origin)) = &origin {
         return linux::relay(client, origin, &guard).await;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Right(Right(Right(Left(Left(origin))))) = &mut origin {
         match origin.as_mut() {
             Right(Left(vision)) => return linux::relay_vision(client, vision, &guard).await,
@@ -72,7 +76,7 @@ fn anytls_download_buffer() -> usize {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
     use std::{
         future::poll_fn,

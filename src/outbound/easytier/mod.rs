@@ -13,10 +13,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc, LazyLock, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, LazyLock, Mutex, Weak, atomic::Ordering},
     time::Duration,
 };
 
@@ -28,6 +25,7 @@ use easytier_core::{
     process_runtime::CoreProcessRuntime,
 };
 use hickory_proto::op::Message;
+use portable_atomic::AtomicU64;
 use serde::{Deserialize, Deserializer};
 use tokio::{
     sync::{mpsc, oneshot, watch},

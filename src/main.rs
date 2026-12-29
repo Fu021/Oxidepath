@@ -1,4 +1,6 @@
 #![recursion_limit = "256"]
+// The thread locals are constant already. On Android clippy misses that.
+#![cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
 
 mod age;
 mod cachefile;
@@ -18,8 +20,13 @@ mod inbound;
 mod iptables;
 mod logging;
 mod memory;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod netlink;
 mod ntp;
 mod outbound;
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod packages;
 mod process;
 mod ranges;
 mod regexp2;
@@ -48,6 +55,7 @@ const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      -ext-ctl  Override the controller address\n\
                      -ext-ctl-tls  Override the HTTPS controller address\n\
                      -ext-ctl-unix  Override the controller Unix socket\n\
+                     -ext-ctl-pipe  Override the controller named pipe on Windows\n\
                      -ext-ctl-routing-mark  Override the controller socket mark\n\
                      -ext-ui  Override the external UI directory\n\
                      -secret  Override the controller secret\n\
@@ -70,6 +78,7 @@ struct Options {
     controller: Option<String>,
     controller_tls: Option<String>,
     controller_unix: Option<PathBuf>,
+    controller_pipe: Option<String>,
     controller_routing_mark: Option<i64>,
     external_ui: Option<PathBuf>,
     secret: Option<String>,
@@ -194,6 +203,7 @@ fn parse_flags(arguments: Vec<OsString>) -> Result<Options, FlagOutcome> {
                     "ext-ctl" => options.controller = Some(text),
                     "ext-ctl-tls" => options.controller_tls = Some(text),
                     "ext-ctl-unix" => options.controller_unix = Some(value.into()),
+                    "ext-ctl-pipe" => options.controller_pipe = Some(text),
                     "ext-ctl-routing-mark" => {
                         options.controller_routing_mark = Some(go_int(&text).ok_or_else(|| {
                             FlagOutcome::Invalid(format!(
@@ -205,8 +215,7 @@ fn parse_flags(arguments: Vec<OsString>) -> Result<Options, FlagOutcome> {
                     "post-up" => options.post_up = Some(text),
                     "post-down" => options.post_down = Some(text),
                     "age-secret-key" => options.age_secret_key = Some(text),
-                    // mihomo also ignores named pipes on Linux.
-                    _ => {}
+                    _ => unreachable!(),
                 }
             }
             _ => {
@@ -440,6 +449,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             .controller_unix
             .or_else(|| env::var_os("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_UNIX").map(PathBuf::from))
             .filter(|value| !value.as_os_str().is_empty()),
+        pipe: options
+            .controller_pipe
+            .or_else(|| env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_PIPE").ok())
+            .filter(|value| !value.is_empty()),
         ui_path: options
             .external_ui
             .or_else(|| env::var_os("CLASH_OVERRIDE_EXTERNAL_UI_DIR").map(PathBuf::from))
@@ -534,7 +547,9 @@ fn execute_restart(executable: PathBuf) -> io::Result<()> {
     #[cfg(not(unix))]
     {
         let _ = original_command;
-        command.spawn().map(|_| ())
+        command.spawn().map(|_| ()).inspect_err(|error| {
+            logging::fatal(&format!("restarting: {}", logging::go_errno(error)));
+        })
     }
 }
 

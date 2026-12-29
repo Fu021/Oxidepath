@@ -24,11 +24,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from controller_cases import LOOPBACK, SECRET  # noqa: E402
 from proxy_handshake_reply_cases import upstream  # noqa: E402
-from proxy_udp_dial_retry_cases import associate  # noqa: E402
+from proxy_udp_dial_retry_cases import SETTLE as RETRY_SETTLE, associate  # noqa: E402
 from reload_cases import available_ports, wait_for_controller  # noqa: E402
 from shadowsocks_cases import stream_origin, wait_for_stream  # noqa: E402
 
 EXPECTED = Path(__file__).resolve().parent / "socks5_udp_reply_expected.json"
+# 固定版不检查 REP（#3671），服务端拒绝后仍向它给出的地址发送。Oxidepath 重试关联，原因见兼容性矩阵。
+KEPT = {"rep-failure": [[10, [], []], [20, [], []]]}
 TARGET = "127.0.0.2"
 SETTLE = 4
 
@@ -181,10 +183,13 @@ def round_trip(mixed, port, relay, accepted, replies):
         relay.replies = list(replies)
         client.sendto(header + b"first", address)
         time.sleep(SETTLE)
+        # 重拨最多持续 5 秒，过早发第二个包会赶上第一次关联的随机退避。
+        if accepted[0] - start > 1:
+            time.sleep(RETRY_SETTLE - SETTLE)
         first = [accepted[0] - start, list(relay.received), received(client)]
         relay.received.clear()
         client.sendto(header + b"second", address)
-        time.sleep(SETTLE)
+        time.sleep(RETRY_SETTLE if first[0] > 1 else SETTLE)
         second = [accepted[0] - start, list(relay.received), received(client)]
         return [first, second]
 
@@ -245,7 +250,7 @@ def main():
             if args.update:
                 EXPECTED.write_text(json.dumps(observed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         if args.candidate is not None:
-            expected = json.loads(EXPECTED.read_text(encoding="utf-8"))
+            expected = json.loads(EXPECTED.read_text(encoding="utf-8")) | KEPT
             actual = json.loads(json.dumps(exercise(args.candidate.resolve())))
             failures = [key for key in expected.keys() | actual.keys() if actual.get(key) != expected.get(key)]
             for key in sorted(failures):

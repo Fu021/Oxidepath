@@ -1,10 +1,13 @@
+from concurrent.futures import ThreadPoolExecutor, wait
 import json
 from pathlib import Path
+import socketserver
 import tempfile
+import threading
 import time
 
 from controller_cases import LOOPBACK, SECRET, TIMEOUT, request
-from dns_cases import dns_query, dns_upstream, upstream_response
+from dns_cases import dns_config, dns_query, dns_upstream, upstream_response
 from http_inbound_cases import ForwardHttpRelay, forward_relay
 from reload_cases import available_ports, update, wait_for_controller
 from shadowsocks_cases import stream_origin, stream_probe
@@ -315,6 +318,42 @@ def exercise_fakeip_flush(
     return results
 
 
+def flush_with_query_in_flight(binary, running_service):
+    """清缓存时阻塞第一次上游查询，检查之后的同名查询及最后缓存的地址。"""
+    name = "in-flight.test."
+    started, release = threading.Event(), threading.Event()
+
+    def respond(packet, queries, protocol):
+        first = not started.is_set()
+        address = "203.0.113.1" if first else "203.0.113.2"
+        response = upstream_response(packet, queries, protocol, {(name, 1): (address, 60)})
+        if first:
+            started.set()
+            release.wait(TIMEOUT)
+        return response
+
+    controller, = available_ports(1)
+    with (
+        dns_upstream(respond, udp_server=socketserver.ThreadingUDPServer) as primary,
+        dns_config(primary, True) as (config, port),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        config += f"external-controller: '{LOOPBACK}:{controller}'\nsecret: {json.dumps(SECRET)}\n"
+        with running_service(binary, config, port):
+            wait_for_controller(controller)
+            try:
+                first = pool.submit(first_answer, port, name)
+                assert started.wait(TIMEOUT)
+                status = request(controller, "/cache/dns/flush", "POST")["status"]
+                second = pool.submit(first_answer, port, name)
+                # 固定版的第二个请求会等第一个，给新查询留出应答窗口后就放行。
+                wait([second], timeout=0.5)
+            finally:
+                release.set()
+            addresses = [first.result(), second.result(), first_answer(port, name)]
+            return {"status": status, "addresses": addresses, "queries": primary.queries[("udp", name, 1)]}
+
+
 def exercise_dns_flush(binary, running_service, echo_origin, wait_for_forwarding):
     results = {}
     main_answers = {("cache-flush.test.", 1): ("203.0.113.10", 120)}
@@ -451,4 +490,5 @@ def exercise_fakeip_and_cache(
     results.update(
         exercise_dns_flush(binary, running_service, echo_origin, wait_for_forwarding)
     )
+    results["cache-dns-flush-in-flight"] = flush_with_query_in_flight(binary, running_service)
     return results

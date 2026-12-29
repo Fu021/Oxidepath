@@ -39,7 +39,10 @@ def exercise_hysteria2_realm_client(binary, reference, running_service, check_co
             'subjectAltName=DNS:realm-signaling.test\nextendedKeyUsage=serverAuth\n',
         )
         trust = {'SSL_CERT_FILE': str(ca[0])}
-        for label, mode, data_host in (('http', 'http', LOOPBACK), ('https', 'https', LOOPBACK), ('ipv6', 'http', '::1')):
+        for label, mode, data_host in (
+            ('http', 'http', LOOPBACK), ('https', 'https', LOOPBACK), ('ipv6', 'http', '::1'),
+            ('unresolved-stun', 'http', LOOPBACK),
+        ):
             signaling, backend, backend_ready, proxy = available_ports(4)
             signal = {'name': 'Signaling', 'type': 'hysteria2-realm', 'listen': LOOPBACK, 'port': signaling, 'token': TOKEN}
             if mode == 'https':
@@ -60,9 +63,13 @@ def exercise_hysteria2_realm_client(binary, reference, running_service, check_co
                     'certificate': backend_cert.read_text(), 'private-key': backend_key.read_text(),
                     'users': {'fixture': 'data-plane-password'}, 'realm-opts': realm,
                 }], 'rules': ['MATCH,DIRECT']}
+                client_realm = realm
+                if label == 'unresolved-stun':
+                    # The port is out of range, so resolving the first server fails without a DNS query.
+                    client_realm = realm | {'stun-servers': [f'{LOOPBACK}:99999', *realm['stun-servers']]}
                 client_config = {'mixed-port': proxy, 'ipv6': True, 'proxies': [base | {
                     'server': 'unresolved-realm-data.invalid', 'port': backend,
-                    'sni': 'realm-tunnel.test', 'skip-cert-verify': False, 'realm-opts': realm,
+                    'sni': 'realm-tunnel.test', 'skip-cert-verify': False, 'realm-opts': client_realm,
                 }], 'rules': [f'DST-PORT,{ready},DIRECT', 'MATCH,Relay']}
                 with (
                     running_service(reference, json.dumps(backend_config), backend_ready, environment=trust) as live,
@@ -76,6 +83,8 @@ def exercise_hysteria2_realm_client(binary, reference, running_service, check_co
                     assert 're-registered with control' in log.read_text(), log.read_text()
                     prefix = f'hysteria2-realm-client-{label}'
                     results[f'{prefix}-tcp'] = stream_probe(proxy, LOOPBACK, origin, b'realm outbound')
+                    if label == 'unresolved-stun':
+                        continue
                     address = socks_address(*echo.getsockname())
                     results[f'{prefix}-udp'] = bool(round_trip(sender, proxy, echo, address, address, b'realm udp'))
                     results[f'{prefix}-stun'] = len(stun.peers) >= 2

@@ -470,9 +470,25 @@ mod tests {
             text(io::ErrorKind::TimedOut.into(), None),
             "context deadline exceeded"
         );
+        #[cfg(unix)]
+        let reset = io::Error::from_raw_os_error(libc::ECONNRESET);
+        #[cfg(windows)]
+        let reset =
+            io::Error::from_raw_os_error(windows_sys::Win32::Networking::WinSock::WSAECONNRESET);
+        assert_eq!(reset.kind(), io::ErrorKind::ConnectionReset);
+        // Windows 返回当前系统语言的错误说明。
+        #[cfg(windows)]
+        let message = reset
+            .to_string()
+            .split(" (os error ")
+            .next()
+            .unwrap()
+            .to_owned();
+        #[cfg(unix)]
+        let message = "connection reset by peer";
         assert_eq!(
-            text(io::Error::from_raw_os_error(104), socket),
-            "read tcp 127.0.0.1:1->127.0.0.1:2: read: connection reset by peer"
+            text(reset, socket),
+            format!("read tcp 127.0.0.1:1->127.0.0.1:2: read: {message}")
         );
         assert_eq!(text(io::Error::other("kept"), socket), "kept");
     }

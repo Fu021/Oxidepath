@@ -20,7 +20,8 @@ use system_configuration::{
     },
     dynamic_store::{SCDynamicStore, SCDynamicStoreBuilder},
 };
-use tun_rs::{AsyncDevice, DeviceBuilder};
+pub(super) use tun_rs::AsyncDevice;
+use tun_rs::DeviceBuilder;
 
 use super::{Config, networks};
 use crate::{config::LogLevel, egress, logging};
@@ -55,17 +56,9 @@ pub(super) fn name(device: &AsyncDevice) -> io::Result<String> {
     device.name()
 }
 
-/// The device that the program starting this one opened.
-fn provided(config: &Config) -> Option<i32> {
-    i32::try_from(config.extra.file_descriptor)
-        .ok()
-        .filter(|descriptor| *descriptor > 0)
-}
-
 pub(super) fn open(config: &Config, name: &str, mtu: u16) -> io::Result<AsyncDevice> {
-    if let Some(provided) = provided(config) {
-        // SAFETY: the configuration names an open utun descriptor that nothing else uses.
-        return unsafe { AsyncDevice::from_fd(provided) };
+    if let Some(device) = super::descriptor::open(config.extra.file_descriptor)? {
+        return Ok(device);
     }
     let mut builder = DeviceBuilder::new().name(name).mtu(mtu).with(|options| {
         options.associate_route(false);
@@ -95,7 +88,7 @@ pub(super) struct Routes {
 
 impl Routes {
     pub(super) fn install(config: &Config, device: &AsyncDevice) -> io::Result<Self> {
-        if provided(config).is_some() {
+        if config.extra.file_descriptor > 0 {
             // Whoever opened the device also routes traffic into it.
             return Ok(Self::default());
         }
@@ -114,7 +107,7 @@ impl Routes {
             ];
             for gateway in gateways.into_iter().flatten() {
                 for network in routed(config, gateway.is_ipv4()) {
-                    let result = if own_networks(config).any(|own| own == network) {
+                    let result = if networks::own_networks(config).any(|own| own == network) {
                         // The kernel may route the network of the device by itself.
                         add_route(network, gateway).or_else(|error| match error.kind() {
                             io::ErrorKind::AlreadyExists => Ok(()),
@@ -228,28 +221,11 @@ impl Drop for Routes {
     }
 }
 
-fn own_networks(config: &Config) -> impl Iterator<Item = IpNet> {
-    let ipv4 = config.ipv4.iter().copied().map(IpNet::V4);
-    let ipv6 = config.ipv6.iter().copied().map(IpNet::V6);
-    ipv4.chain(ipv6)
-        .filter(|network| network.prefix_len() < network.max_prefix_len())
-        .map(|network| network.trunc())
-}
-
 /// The primary interface keeps its default route, more specific ones lead into the TUN.
 fn routed(config: &Config, ipv4: bool) -> Vec<IpNet> {
-    let configured = config
-        .route_address
-        .iter()
-        .any(|network| network.addr().is_ipv4() == ipv4);
-    let mut networks = networks::routed(config, ipv4);
-    if configured {
-        // The kernel does not route the network of the device itself.
-        networks.extend(own_networks(config).filter(|network| network.addr().is_ipv4() == ipv4));
-    }
     // Do not combine the networks again afterwards. That could bring back a default route, which
     // conflicts with the one of the primary interface.
-    IpNet::aggregate(&networks)
+    networks::routed(config, ipv4)
         .into_iter()
         .flat_map(without_first)
         .collect()
@@ -422,6 +398,29 @@ mod tests {
         for network in ["10.0.0.0/7", "0.0.0.0/8", "8000::/1"] {
             let network: IpNet = network.parse().unwrap();
             assert_eq!(without_first(network), [network]);
+        }
+    }
+
+    #[test]
+    fn explicit_exclusions_also_apply_to_the_devices_own_networks() {
+        let raw: super::super::RawTun = serde_json::from_value(serde_json::json!({
+            "enable": true,
+            "route-address": ["192.0.2.0/24", "2001:db8::/64"],
+            "route-exclude-address": ["198.18.0.2/32", "fdfe:dcba:9876::2/128"],
+        }))
+        .unwrap();
+        let config = raw.parse(&Default::default(), true).unwrap();
+        for (ipv4, excluded, included) in [
+            (true, "198.18.0.2", "198.18.0.1"),
+            (false, "fdfe:dcba:9876::2", "fdfe:dcba:9876::1"),
+        ] {
+            let networks = routed(&config, ipv4);
+            let contains = |ip: &str| {
+                let ip = ip.parse::<IpAddr>().unwrap();
+                networks.iter().any(|network| network.contains(&ip))
+            };
+            assert!(!contains(excluded));
+            assert!(contains(included));
         }
     }
 

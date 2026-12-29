@@ -3,11 +3,10 @@ use std::{
     error::Error,
     io,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, RwLock, atomic::Ordering},
 };
+
+use portable_atomic::AtomicU64;
 
 use crate::dns::{domain::lower_simple, domain_set::DomainSet};
 use crate::go_regexp::Set;

@@ -1,10 +1,9 @@
 //! Oxidepath patch: AEAD-2022 timestamps follow a process-wide clock offset,
 //! so the caller can apply an NTP correction like mihomo's `ntp.Now`.
 
-use std::{
-    sync::atomic::{AtomicI64, Ordering},
-    time::SystemTime,
-};
+use std::{sync::atomic::Ordering, time::SystemTime};
+
+use portable_atomic::AtomicI64;
 
 static OFFSET_NANOS: AtomicI64 = AtomicI64::new(0);
 

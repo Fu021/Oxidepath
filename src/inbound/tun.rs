@@ -16,7 +16,6 @@ use tokio::{
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
-use tun_rs::{AsyncDevice, DeviceBuilder};
 
 use super::{
     Listener, Peer, Protocol, RelayStream, run,
@@ -25,15 +24,53 @@ use super::{
 };
 use crate::{
     dns::{self, RawDnsConfig},
-    egress::{Monitor, RoutingMark, default_interface_name},
+    egress::{Monitor, default_interface_name, log_default_interface},
     rules::provider::RuleProvider,
     runtime::Runtime,
     tunnel::statistics::Manager,
 };
 
-mod netlink;
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod android;
+#[cfg(any(
+    target_os = "android",
+    target_os = "macos",
+    all(test, target_os = "linux")
+))]
+mod descriptor;
+mod networks;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod notifications;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod redirect;
+#[cfg(target_os = "linux")]
+mod resolved;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod route;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[path = "tun/linux.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "tun/macos.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "tun/windows.rs"]
+mod platform;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+)))]
+#[path = "tun/other.rs"]
+mod platform;
+
+use platform::AsyncDevice;
+
+/// Policy routing and `auto-redirect` only exist there. mihomo ignores the latter elsewhere.
+const LINUX: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
 const MAX_CLIENTS: usize = 1024;
 const QUEUE_SIZE: usize = 128;
@@ -365,6 +402,13 @@ pub(crate) struct RawNamedTun {
     exclude_uid: Vec<u32>,
     #[serde(deserialize_with = "one_or_many")]
     exclude_uid_range: Vec<String>,
+    #[serde(deserialize_with = "one_or_many")]
+    include_android_user: Vec<i64>,
+    #[serde(deserialize_with = "one_or_many")]
+    include_package: Vec<String>,
+    #[serde(deserialize_with = "one_or_many")]
+    exclude_package: Vec<String>,
+    file_descriptor: i64,
     dns_hijack: Option<Vec<String>>,
     #[serde(deserialize_with = "one_or_many")]
     inet4_address: Vec<Ipv4Net>,
@@ -565,7 +609,7 @@ impl Config {
         if !next.enable {
             next.uid_exclusions.clear();
         } else if uid_changed || !self.enable {
-            next.uid_exclusions = route::uid_exclusions(
+            next.uid_exclusions = networks::uid_exclusions(
                 &next.include_uid,
                 &next.include_uid_range,
                 &next.exclude_uid,
@@ -709,16 +753,48 @@ impl Config {
         config
     }
 
+    /// The configured `dns-mode`. mihomo treats an unknown one as empty.
+    fn dns_mode(&self) -> &str {
+        match self.dns_mode.as_str() {
+            mode @ ("disabled" | "native" | "hijack") => mode,
+            _ => "",
+        }
+    }
+
+    #[cfg(not(target_os = "freebsd"))]
+    fn dns_mode_or_default(&self) -> &str {
+        match self.dns_mode() {
+            "" if self.auto_route && !cfg!(target_os = "macos") => "hijack",
+            "" => "disabled",
+            mode => mode,
+        }
+    }
+
+    /// The addresses behind the TUN that answer DNS queries.
+    fn dns_servers(&self) -> Vec<IpAddr> {
+        let networks = [
+            self.ipv4.first().copied().map(IpNet::V4),
+            self.ipv6.first().copied().map(IpNet::V6),
+        ];
+        networks
+            .into_iter()
+            .flatten()
+            .filter_map(next_address)
+            .collect()
+    }
+
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     fn table_index(&self) -> u32 {
         match self.iproute2_table_index {
-            0 => route::DEFAULT_TABLE,
+            0 => networks::DEFAULT_TABLE,
             value => value,
         }
     }
 
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     fn rule_index(&self) -> u32 {
         match self.iproute2_rule_index {
-            0 => route::DEFAULT_PRIORITY,
+            0 => networks::DEFAULT_PRIORITY,
             value => value,
         }
     }
@@ -728,6 +804,7 @@ impl Config {
             && !(self.route_address_set.is_empty() && self.route_exclude_address_set.is_empty())
     }
 
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     fn input_mark(&self) -> u32 {
         match self.auto_redirect_input_mark {
             0 => 0x2023,
@@ -735,6 +812,7 @@ impl Config {
         }
     }
 
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     fn output_mark(&self) -> u32 {
         match self.auto_redirect_output_mark {
             0 => 0x2024,
@@ -742,6 +820,7 @@ impl Config {
         }
     }
 
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     fn fallback_rule_index(&self) -> u32 {
         match self.auto_redirect_iproute2_fallback_rule_index {
             0 => 32768,
@@ -777,6 +856,15 @@ impl Config {
     }
 }
 
+/// The address after that of the network, if the network has one.
+fn next_address(network: IpNet) -> Option<IpAddr> {
+    let next: IpAddr = match network.addr() {
+        IpAddr::V4(address) => Ipv4Addr::from_bits(address.to_bits().checked_add(1)?).into(),
+        IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits().checked_add(1)?).into(),
+    };
+    network.contains(&next).then_some(next)
+}
+
 impl RawTun {
     pub(crate) fn parse(
         mut self,
@@ -785,10 +873,10 @@ impl RawTun {
     ) -> Result<Config, String> {
         let auto_route = self.auto_route.unwrap_or(true);
         if self.enable {
-            if auto_route && (253..=255).contains(&self.iproute2_table_index) {
+            if LINUX && auto_route && (253..=255).contains(&self.iproute2_table_index) {
                 return Err("TUN iproute2-table-index is reserved by Linux".into());
             }
-            if auto_route && self.iproute2_rule_index >= 32766 - route::PRIORITY_SPAN {
+            if LINUX && auto_route && self.iproute2_rule_index >= 32766 - networks::PRIORITY_SPAN {
                 return Err(
                     "TUN iproute2-rule-index must leave room before the main routing table rule"
                         .into(),
@@ -830,7 +918,7 @@ impl RawTun {
         self.exclude_uid.sort_unstable();
         self.exclude_uid_range.sort_unstable();
         let uid_exclusions = if self.enable {
-            route::uid_exclusions(
+            networks::uid_exclusions(
                 &self.include_uid,
                 &self.include_uid_range,
                 &self.exclude_uid,
@@ -918,7 +1006,7 @@ impl RawNamedTun {
         self.include_uid_range.sort_unstable();
         self.exclude_uid.sort_unstable();
         self.exclude_uid_range.sort_unstable();
-        let uid_exclusions = route::uid_exclusions(
+        let uid_exclusions = networks::uid_exclusions(
             &self.include_uid,
             &self.include_uid_range,
             &self.exclude_uid,
@@ -955,19 +1043,39 @@ impl RawNamedTun {
             exclude_uid_range: self.exclude_uid_range,
             uid_exclusions,
             routes,
-            extra: Extra::default(),
+            extra: Extra {
+                include_android_user: self.include_android_user,
+                include_package: self.include_package,
+                exclude_package: self.exclude_package,
+                file_descriptor: self.file_descriptor,
+                ..Extra::default()
+            },
         })
     }
 }
 
-pub(crate) const DEFAULT_DEVICE: &str = "Meta";
+/// mihomo v1.19.35 names an unnamed TUN `Meta` and attaches to an idle device of that name.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn named_or_default(configured: &str) -> String {
+    match configured {
+        "" => "Meta",
+        name => name,
+    }
+    .to_owned()
+}
 
 pub(crate) struct Bound {
+    #[cfg(target_os = "linux")]
+    _resolved: Option<resolved::Link>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     redirect: Option<redirect::Redirect>,
-    routes: Option<route::Routes>,
-    monitor: Option<Monitor>,
-    _routing_mark: Option<RoutingMark>,
+    routes: Option<platform::Routes>,
+    monitor: Monitor,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    _routing_mark: Option<crate::egress::RoutingMark>,
     device: Arc<AsyncDevice>,
+    // Keep the exclusion until the device, its routes and its system resolver have gone away.
+    _excluded_servers: dns::ExcludedSystemServers,
     stack: Stack,
     runner: Runner,
     udp: UdpSocket,
@@ -980,7 +1088,7 @@ pub(crate) struct Bound {
 
 impl Bound {
     pub(crate) fn device_name(&self) -> io::Result<String> {
-        self.device.name()
+        platform::name(&self.device)
     }
 
     /// 与固定版 `[TUN] Tun adapter listening at:` 之后的文本相同。
@@ -994,10 +1102,7 @@ pub(crate) fn bind(
     providers: &HashMap<String, RuleProvider>,
 ) -> io::Result<Bound> {
     // mihomo v1.19.35 warns about an unknown `dns-mode` and treats it as empty.
-    if !matches!(
-        config.dns_mode.as_str(),
-        "" | "disabled" | "native" | "hijack"
-    ) {
+    if config.dns_mode() != config.dns_mode {
         crate::logging::print(
             crate::config::LogLevel::Warning,
             &format!("[TUN] ignored invalid dns-mode: {}", config.dns_mode),
@@ -1015,25 +1120,26 @@ pub(crate) fn bind(
             "invalid TUN MTU",
         ));
     }
-    if config.auto_route && (253..=255).contains(&config.iproute2_table_index) {
+    if LINUX && config.auto_route && (253..=255).contains(&config.iproute2_table_index) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "TUN iproute2-table-index is reserved by Linux",
         ));
     }
-    if config.auto_route && config.iproute2_rule_index >= 32766 - route::PRIORITY_SPAN {
+    if LINUX && config.auto_route && config.iproute2_rule_index >= 32766 - networks::PRIORITY_SPAN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "TUN iproute2-rule-index must leave room before the main routing table rule",
         ));
     }
-    if config.auto_redirect && !config.auto_route {
+    let auto_redirect = LINUX && config.auto_redirect;
+    if auto_redirect && !config.auto_route {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "TUN auto-redirect requires auto-route",
         ));
     }
-    if config.mark_mode() {
+    if LINUX && config.mark_mode() {
         for name in config
             .route_address_set
             .iter()
@@ -1047,24 +1153,20 @@ pub(crate) fn bind(
             }
         }
     }
+    #[cfg(target_os = "android")]
+    let config = &android::with_package_rules(config)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let backend = auto_redirect.then(redirect::Backend::detect).transpose()?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let config = &without_unsupported_sets(config, backend);
     let dns_targets = config.dns_targets()?;
-    // mihomo v1.19.35 names an unnamed TUN `Meta` and attaches to an idle device of that name.
-    let name = if config.device.is_empty() {
-        DEFAULT_DEVICE
-    } else {
-        &config.device
-    };
-    let mut builder = DeviceBuilder::new().name(name).mtu(mtu);
-    if let Some(first) = config.ipv4.first() {
-        builder = builder.ipv4(first.addr(), first.prefix_len(), None);
-    }
-    for network in &config.ipv6 {
-        builder = builder.ipv6(network.addr(), network.prefix_len());
-    }
-    let device = Arc::new(builder.build_async()?);
-    for extra in config.ipv4.iter().skip(1) {
-        device.add_address_v4(extra.addr(), extra.prefix_len())?;
-    }
+    // Windows can start using this resolver as soon as the adapter is opened.
+    let excluded_servers = dns::exclude_system_servers(config.dns_servers());
+    let device = Arc::new(platform::open(
+        config,
+        &platform::device_name(&config.device),
+        mtu,
+    )?);
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
@@ -1072,20 +1174,11 @@ pub(crate) fn bind(
         .tcp_recv_buffer_size(TCP_BUFFER_SIZE)
         .tcp_send_buffer_size(TCP_BUFFER_SIZE)
         .build()?;
-    let device_name = device.name()?;
+    let device_name = platform::name(&device)?;
     // mihomo starts its interface monitor for auto-route or auto-detect-interface and logs the
     // default interface it finds.
     if config.auto_route || config.auto_detect_interface {
-        match default_interface_name(&device_name) {
-            Some(name) => crate::logging::print(
-                crate::config::LogLevel::Warning,
-                &format!("[TUN] default interface changed by monitor, => {name}"),
-            ),
-            None => crate::logging::print(
-                crate::config::LogLevel::Error,
-                "[TUN] default interface lost by monitor",
-            ),
-        }
+        log_default_interface(default_interface_name(&device_name).as_deref());
     }
     let prefixes = |items: Vec<String>| format!("[{}]", items.join(" "));
     let address = format!(
@@ -1093,35 +1186,40 @@ pub(crate) fn bind(
         prefixes(config.ipv4.iter().map(ToString::to_string).collect()),
         prefixes(config.ipv6.iter().map(ToString::to_string).collect()),
         config.auto_route,
-        config.auto_redirect,
+        auto_redirect,
         config.stack_label(),
-        // An ignored dns-mode is reported as empty.
-        if matches!(config.dns_mode.as_str(), "disabled" | "native" | "hijack") {
-            config.dns_mode.as_str()
-        } else {
-            ""
-        },
+        config.dns_mode(),
     );
-    let monitor = config
-        .auto_detect_interface
-        .then(|| Monitor::start(device_name.clone()))
+    let monitor = Monitor::start(&device_name, config.auto_detect_interface)?;
+    // Only on Linux nothing is left to do without routes. The app that opened an Android device
+    // also routes traffic into it.
+    let provided = cfg!(target_os = "android") && config.extra.file_descriptor > 0;
+    let routes = ((config.auto_route && !provided) || !LINUX)
+        .then(|| platform::Routes::install(config, &device))
         .transpose()?;
-    let routes = config
-        .auto_route
-        .then(|| route::Routes::install(config, &device.name()?))
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let redirect = backend
+        .map(|backend| redirect::Redirect::install(config, &device_name, providers, backend))
         .transpose()?;
-    let redirect = config
-        .auto_redirect
-        .then(|| redirect::Redirect::install(config, &device.name()?, providers))
-        .transpose()?;
+    #[cfg(target_os = "linux")]
+    let resolved = if config.dns_mode_or_default() == "disabled" {
+        None
+    } else {
+        resolved::Link::configure(&device_name, &config.dns_servers())
+    };
     Ok(Bound {
+        #[cfg(target_os = "linux")]
+        _resolved: resolved,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         redirect,
         routes,
         monitor,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         _routing_mark: config
             .mark_mode()
-            .then(|| RoutingMark::new(config.output_mark())),
+            .then(|| crate::egress::RoutingMark::new(config.output_mark())),
         device,
+        _excluded_servers: excluded_servers,
         stack,
         runner: runner.ok_or_else(|| io::Error::other("missing TUN stack runner"))?,
         udp: udp.ok_or_else(|| io::Error::other("missing TUN UDP listener"))?,
@@ -1131,6 +1229,22 @@ pub(crate) fn bind(
         dns_targets,
         address,
     })
+}
+
+/// Rule sets select traffic by packet marks that only the nftables rules set. Without those marks
+/// nothing would reach the TUN, so route everything into it instead.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn without_unsupported_sets(config: &Config, backend: Option<redirect::Backend>) -> Config {
+    let mut config = config.clone();
+    if config.mark_mode() && backend == Some(redirect::Backend::Iptables) {
+        crate::logging::print(
+            crate::config::LogLevel::Warning,
+            "[TUN] route-address-set and route-exclude-address-set require nftables, ignoring them",
+        );
+        config.route_address_set.clear();
+        config.route_exclude_address_set.clear();
+    }
+    config
 }
 
 impl RelayStream for TcpStream {}
@@ -1149,6 +1263,9 @@ pub(crate) async fn serve(
         let mut buffer = vec![0; bound.mtu];
         loop {
             let size = device.recv(&mut buffer).await?;
+            if size == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
             input.send(buffer[..size].to_vec()).await?;
         }
     });
@@ -1156,8 +1273,18 @@ pub(crate) async fn serve(
     tasks.spawn(async move {
         while let Some(packet) = output.next().await {
             let packet = packet?;
-            if device.send(&packet).await? != packet.len() {
-                return Err(io::ErrorKind::WriteZero.into());
+            match device.send(&packet).await {
+                Ok(size) if size == packet.len() => {}
+                Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
+                // Wintun has no room while the system does not fetch the packets. Dropping one is
+                // what a slow network does as well.
+                Err(error)
+                    if cfg!(windows)
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) => {}
+                Err(error) => return Err(error),
             }
         }
         Err(io::ErrorKind::BrokenPipe.into())
@@ -1170,6 +1297,7 @@ pub(crate) async fn serve(
         dns_targets: Arc::clone(&bound.dns_targets),
     };
     tasks.spawn(serve_tcp(bound.tcp, context.clone()));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(redirect) = bound.redirect {
         tasks.spawn(redirect.serve(context.clone()));
     }
@@ -1180,13 +1308,7 @@ pub(crate) async fn serve(
         bound.drop_empty_udp,
         stop.clone(),
     );
-    let refresh = async {
-        if let Some(monitor) = &bound.monitor {
-            monitor.refresh().await;
-        } else {
-            std::future::pending::<()>().await;
-        }
-    };
+    let refresh = bound.monitor.refresh();
     let watch = async {
         if let Some(routes) = &bound.routes
             && let Err(error) = routes.watch().await
@@ -1207,9 +1329,10 @@ pub(crate) async fn serve(
             stop.cancel();
             let _ = udp.await;
             match result {
-                Some(Ok(result)) => result,
+                Some(Ok(Err(error))) => Err(error),
                 Some(Err(error)) => Err(io::Error::other(error)),
-                None => Err(io::ErrorKind::BrokenPipe.into()),
+                // 即使子任务正常结束，设备此时也已不能继续转发。
+                Some(Ok(Ok(()))) | None => Err(io::ErrorKind::BrokenPipe.into()),
             }
         }
     };

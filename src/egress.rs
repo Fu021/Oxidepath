@@ -3,15 +3,45 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use ipnet::IpNet;
+use portable_atomic::AtomicI64;
 use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::time::{Instant, interval_at};
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[path = "egress/linux.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "egress/macos.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "egress/windows.rs"]
+mod platform;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+)))]
+#[path = "egress/other.rs"]
+mod platform;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) use platform::RoutingMark;
+#[cfg(windows)]
+pub(crate) use platform::{
+    adapter_name, adapters, check, interface_index, interface_networks, networks_through,
+    socket_address, uplinks, wide,
+};
+#[cfg(target_os = "macos")]
+pub(crate) use platform::{interface_index, networks_through};
 
 const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
 const FAMILY_FALLBACK: Duration = Duration::from_millis(300);
@@ -124,7 +154,8 @@ pub(crate) fn replace_default_mark(from: u32, to: u32) {
 
 /// Applies the configured TCP keep-alive to a dialed or accepted socket.
 pub(crate) fn keep_alive(socket: SockRef<'_>) {
-    if KEEP_ALIVE_DISABLED.load(Ordering::Relaxed) {
+    // Like mihomo, never wake up a phone for it.
+    if cfg!(target_os = "android") || KEEP_ALIVE_DISABLED.load(Ordering::Relaxed) {
         let _ = socket.set_keepalive(false);
         return;
     }
@@ -140,7 +171,7 @@ pub(crate) fn keep_alive(socket: SockRef<'_>) {
     if let Some(interval) = duration(&KEEP_ALIVE_INTERVAL) {
         keepalive = keepalive.with_interval(interval);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let keepalive = keepalive.with_retries(9);
     let _ = socket.set_tcp_keepalive(&keepalive);
 }
@@ -275,7 +306,7 @@ async fn connect_one(address: SocketAddr, options: SocketOptions<'_>) -> io::Res
     let socket = tcp_socket(Domain::for_address(address), options.multipath)?;
     socket.set_nonblocking(true)?;
     configure_socket(SockRef::from(&socket), address, options)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if options.fast_open {
         set_tcp_option(SockRef::from(&socket), libc::TCP_FASTOPEN_CONNECT, 1)?;
         let pending = match socket.connect(&address.into()) {
@@ -298,7 +329,7 @@ async fn connect_one(address: SocketAddr, options: SocketOptions<'_>) -> io::Res
 }
 
 pub(crate) fn tcp_socket(domain: Domain, multipath: bool) -> io::Result<Socket> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if multipath
         && let Ok(socket) = Socket::new(
             domain,
@@ -308,12 +339,12 @@ pub(crate) fn tcp_socket(domain: Domain, multipath: bool) -> io::Result<Socket> 
     {
         return Ok(socket);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = multipath;
     Socket::new(domain, Type::STREAM, None)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn set_tcp_option(
     socket: SockRef<'_>,
     name: libc::c_int,
@@ -360,7 +391,7 @@ pub(crate) async fn udp_with(
     address: SocketAddr,
     options: SocketOptions<'_>,
 ) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(udp_address(address)).await?;
+    let socket = UdpSocket::bind(udp_address(address, options)).await?;
     configure_socket(SockRef::from(&socket), address, options)?;
     Ok(socket)
 }
@@ -373,6 +404,12 @@ pub(crate) async fn udp_dual_stack_with(
     options: SocketOptions<'_>,
 ) -> io::Result<UdpSocket> {
     let dual = (|| {
+        if cfg!(target_os = "freebsd")
+            && device_for(address.ip(), options).is_ok_and(|device| device.is_some())
+        {
+            // The socket will have the address of the interface, which has only one family.
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(socket2::Protocol::UDP))?;
         socket.set_only_v6(false)?;
         socket.set_nonblocking(true)?;
@@ -381,10 +418,28 @@ pub(crate) async fn udp_dual_stack_with(
     })();
     let socket = match dual {
         Ok(socket) => socket,
-        Err(_) => UdpSocket::bind(udp_address(address)).await?,
+        Err(_) => UdpSocket::bind(udp_address(address, options)).await?,
     };
     configure_socket(SockRef::from(&socket), address, options)?;
     Ok(socket)
+}
+
+/// Like [`udp_dual_stack_with`], but never on the port that the client itself uses. Such a socket
+/// also receives what is sent to the TUN address, so replies to a client that is gone would come
+/// back here and be relayed forever. Linux does not hand out a port that an IPv4 socket has.
+pub(crate) async fn udp_direct_with(
+    address: SocketAddr,
+    source_port: u16,
+    options: SocketOptions<'_>,
+) -> io::Result<UdpSocket> {
+    let socket = udp_dual_stack_with(address, options).await?;
+    if cfg!(any(target_os = "linux", target_os = "android"))
+        || socket.local_addr()?.port() != source_port
+    {
+        return Ok(socket);
+    }
+    // The first socket stays open meanwhile, so the system cannot choose the same port again.
+    udp_dual_stack_with(address, options).await
 }
 
 pub(crate) fn dual_stack_target(socket: &UdpSocket, address: SocketAddr) -> SocketAddr {
@@ -403,11 +458,7 @@ pub(crate) fn udp_single_stack(
     options: SocketOptions<'_>,
 ) -> io::Result<UdpSocket> {
     const BUFFER_SIZE: usize = 1024 * 1024;
-    let (domain, local): (_, IpAddr) = if ipv6 {
-        (Domain::IPV6, Ipv6Addr::UNSPECIFIED.into())
-    } else {
-        (Domain::IPV4, Ipv4Addr::UNSPECIFIED.into())
-    };
+    let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
     let socket = Socket::new(domain, Type::DGRAM, Some(socket2::Protocol::UDP))?;
     if ipv6 {
         socket.set_only_v6(true)?;
@@ -416,11 +467,9 @@ pub(crate) fn udp_single_stack(
     // 系统可能拒绝或缩小缓冲区，不影响使用。
     let _ = socket.set_recv_buffer_size(BUFFER_SIZE);
     let _ = socket.set_send_buffer_size(BUFFER_SIZE);
-    configure_socket(
-        SockRef::from(&socket),
-        SocketAddr::new(public_address(ipv6), port),
-        options,
-    )?;
+    let target = SocketAddr::new(public_address(ipv6), port);
+    configure_socket(SockRef::from(&socket), target, options)?;
+    let local = udp_address(target, options).ip();
     socket.bind(&SocketAddr::new(local, port).into())?;
     UdpSocket::from_std(socket.into())
 }
@@ -440,75 +489,60 @@ pub(crate) fn udp_interface(options: SocketOptions<'_>) -> Option<Arc<str>> {
         .filter(|name| !name.is_empty())
         .map(Arc::from)
         .or_else(default_interface);
-    #[cfg(target_os = "linux")]
-    let configured = configured.or_else(|| interface(public_address(false)));
-    configured
+    configured.or_else(|| interface(public_address(false)))
 }
 
-/// 已启用网卡的名称、地址和前缀。
 #[cfg(unix)]
-pub(crate) fn interface_networks() -> Vec<(String, ipnet::IpNet)> {
-    use std::{ffi::CStr, ptr};
+mod networks;
+#[cfg(unix)]
+pub(crate) use networks::interface_networks;
 
-    // SAFETY: 地址族决定 address 实际指向的结构。
-    unsafe fn read(address: *const libc::sockaddr) -> Option<IpAddr> {
-        if address.is_null() {
-            return None;
-        }
-        match i32::from(unsafe { (*address).sa_family }) {
-            libc::AF_INET => {
-                let address = unsafe { &*address.cast::<libc::sockaddr_in>() };
-                Some(IpAddr::from(address.sin_addr.s_addr.to_ne_bytes()))
-            }
-            libc::AF_INET6 => {
-                let address = unsafe { &*address.cast::<libc::sockaddr_in6>() };
-                Some(IpAddr::from(address.sin6_addr.s6_addr))
-            }
-            _ => None,
-        }
+/// Where a UDP socket for `address` is bound.
+pub(crate) fn udp_address(address: SocketAddr, options: SocketOptions<'_>) -> SocketAddr {
+    #[cfg(target_os = "freebsd")]
+    if let Ok(Some(name)) = device_for(address.ip(), options)
+        && let Ok(local) = platform::local_address(&name, address.ip())
+    {
+        return SocketAddr::new(local, 0);
     }
-
-    let mut list = ptr::null_mut();
-    // SAFETY: getifaddrs 成功时返回的链表由 freeifaddrs 释放。
-    if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return Vec::new();
-    }
-    let mut networks = Vec::new();
-    let mut current = list;
-    while !current.is_null() {
-        // SAFETY: current 指向 getifaddrs 返回的有效节点。
-        let entry = unsafe { &*current };
-        current = entry.ifa_next;
-        if entry.ifa_flags & libc::IFF_UP as libc::c_uint == 0 {
-            continue;
-        }
-        // SAFETY: 两个指针由 getifaddrs 填写，可能为空。
-        let (address, mask) = unsafe { (read(entry.ifa_addr), read(entry.ifa_netmask)) };
-        let Some(address) = address else {
-            continue;
-        };
-        let network = mask
-            .and_then(|mask| ipnet::IpNet::with_netmask(address, mask).ok())
-            .unwrap_or_else(|| address.into());
-        // SAFETY: ifa_name 是以 NUL 结尾的网卡名。
-        let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
-        networks.push((name.into_owned(), network));
-    }
-    // SAFETY: list 由上面的 getifaddrs 分配。
-    unsafe { libc::freeifaddrs(list) };
-    networks
-}
-
-#[cfg(not(unix))]
-pub(crate) fn interface_networks() -> Vec<(String, ipnet::IpNet)> {
-    Vec::new()
-}
-
-pub(crate) fn udp_address(address: SocketAddr) -> SocketAddr {
+    #[cfg(not(target_os = "freebsd"))]
+    let _ = options;
     if address.is_ipv4() {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
     } else {
         SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    }
+}
+
+/// Ties an IPv4 socket to an interface, whatever the configuration says.
+pub(crate) fn bind_device(socket: &SockRef<'_>, name: &str) -> io::Result<()> {
+    platform::bind(socket, Ipv4Addr::UNSPECIFIED.into(), name)
+}
+
+/// The interface a socket for `address` has to use, if any. While a TUN takes over the default
+/// route and no other interface is left, a socket without one would lead back into the TUN.
+fn device_for(address: IpAddr, options: SocketOptions<'_>) -> io::Result<Option<Arc<str>>> {
+    if !crate::dns::is_unicast(address.to_canonical()) {
+        return Ok(None);
+    }
+    let configured = options
+        .interface
+        .filter(|name| !name.is_empty())
+        .map(Arc::from)
+        .or_else(default_interface);
+    if configured.is_some() {
+        return Ok(configured);
+    }
+    let interfaces = INTERFACES.read().unwrap();
+    let Some(interfaces) = &interfaces.active else {
+        return Ok(None);
+    };
+    match interfaces.device(address.to_canonical()) {
+        Some(device) => Ok(Some(device)),
+        None => Err(io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "interface not found",
+        )),
     }
 }
 
@@ -517,41 +551,30 @@ pub(crate) fn configure_socket(
     address: SocketAddr,
     options: SocketOptions<'_>,
 ) -> io::Result<()> {
+    ignore_unreachable_peers(&socket);
     if !crate::dns::is_unicast(address.ip().to_canonical()) {
         return Ok(());
     }
-    let configured = options
-        .interface
-        .filter(|name| !name.is_empty())
-        .map(Arc::from)
-        .or_else(default_interface);
-    #[cfg(target_os = "linux")]
-    {
-        let mark = match (options.mark, linux::routing_mark()) {
-            (0, 0) => default_mark(),
-            (0, mark) | (mark, _) => mark,
-        };
-        if mark != 0 {
-            socket.set_mark(mark)?;
-        }
-        if let Some(name) = configured.or_else(|| interface(address.ip())) {
-            socket.bind_device(Some(name.as_bytes()))?;
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = socket;
-        if configured.is_some() {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
+    platform::mark(&socket, options.mark)?;
+    if let Some(name) = device_for(address.ip(), options)? {
+        platform::bind(&socket, address.ip().to_canonical(), &name)?;
     }
     Ok(())
 }
 
+/// Windows reports a peer that refused a datagram as an error of the whole UDP socket, which
+/// would end all other sessions on it.
+pub(crate) fn ignore_unreachable_peers(socket: &SockRef<'_>) {
+    #[cfg(windows)]
+    platform::ignore_unreachable_peers(socket);
+    #[cfg(not(windows))]
+    let _ = socket;
+}
+
 /// The largest UDP payload that the route to `address` carries in one piece, if known.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn route_payload(address: SocketAddr, options: SocketOptions<'_>) -> Option<usize> {
-    let socket = std::net::UdpSocket::bind(udp_address(address)).ok()?;
+    let socket = std::net::UdpSocket::bind(udp_address(address, options)).ok()?;
     configure_socket(SockRef::from(&socket), address, options).ok()?;
     socket.connect(address).ok()?;
     let (mtu, headers) = if address.is_ipv4() {
@@ -562,230 +585,252 @@ pub(crate) fn route_payload(address: SocketAddr, options: SocketOptions<'_>) -> 
     (mtu as usize).checked_sub(headers)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(crate) fn route_payload(_: SocketAddr, _: SocketOptions<'_>) -> Option<usize> {
     None
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn uses_socket_options() -> bool {
-    default_interface().is_some()
+/// The interfaces that traffic of the proxy itself leaves through while a TUN takes over the
+/// default route.
+static INTERFACES: RwLock<Monitors> = RwLock::new(Monitors {
+    devices: Vec::new(),
+    active: None,
+});
+/// Counts the changes of the default interface.
+static NETWORK: AtomicUsize = AtomicUsize::new(0);
+
+/// Connections that outlive a change of this number may be tied to an interface that is gone.
+pub(crate) fn network_generation() -> usize {
+    NETWORK.load(Ordering::Relaxed)
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) use linux::{
-    Monitor, RoutingMark, default_interface_name, interface, ip, ip_json, uses_socket_options,
-};
+struct Interfaces {
+    routes: Vec<Route>,
+}
 
-#[cfg(target_os = "linux")]
-mod linux {
-    use std::{
-        net::IpAddr,
-        process::{Command, Output},
-        sync::{
-            Arc, RwLock,
-            atomic::{AtomicU32, Ordering},
-        },
-        time::Duration,
-    };
+/// A usable route that does not lead into the TUN or the loopback device.
+struct Route {
+    network: IpNet,
+    device: Arc<str>,
+    metric: u32,
+}
 
-    use ipnet::IpNet;
-    use serde::{Deserialize, de::DeserializeOwned};
+pub(crate) struct Monitor {
+    tun: Arc<str>,
+    detect: bool,
+}
 
-    use super::*;
+/// 顶层 TUN 和具名 TUN 共用出口。只要还有监听器需要自动选路，就不能在其他监听器
+/// 退出时清空路由表。每次刷新都排除全部自有网卡，避免两个 TUN 互选为出口。
+struct Monitors {
+    devices: Vec<(Arc<str>, bool)>,
+    active: Option<Interfaces>,
+}
 
-    static INTERFACES: RwLock<Option<Interfaces>> = RwLock::new(None);
-    static ROUTING_MARK: AtomicU32 = AtomicU32::new(0);
-
-    pub(crate) struct RoutingMark;
-
-    impl RoutingMark {
-        pub(crate) fn new(mark: u32) -> Self {
-            ROUTING_MARK.store(mark, Ordering::Relaxed);
-            Self
+impl Monitors {
+    fn register(&mut self, tun: &Arc<str>, routes: Option<Interfaces>) {
+        self.devices.push((Arc::clone(tun), routes.is_some()));
+        if let Some(routes) = routes {
+            self.update(routes);
+        } else if let Some(active) = &mut self.active {
+            active.routes.retain(|route| &route.device != tun);
         }
     }
 
-    impl Drop for RoutingMark {
-        fn drop(&mut self) {
-            ROUTING_MARK.store(0, Ordering::Relaxed);
+    fn update(&mut self, mut routes: Interfaces) {
+        routes
+            .routes
+            .retain(|route| !self.devices.iter().any(|(tun, _)| *tun == route.device));
+        self.active = Some(routes);
+    }
+
+    fn unregister(&mut self, tun: &Arc<str>) {
+        self.devices.retain(|(device, _)| !Arc::ptr_eq(tun, device));
+        if !self.devices.iter().any(|(_, detect)| *detect) {
+            self.active = None;
         }
     }
+}
 
-    pub(super) fn routing_mark() -> u32 {
-        ROUTING_MARK.load(Ordering::Relaxed)
+impl Interfaces {
+    fn read(tun: &str) -> io::Result<Self> {
+        let mut routes = platform::routes(tun)?;
+        routes.sort_by_key(|route| (std::cmp::Reverse(route.network.prefix_len()), route.metric));
+        Ok(Self { routes })
     }
 
-    pub(crate) struct Monitor {
-        tun: String,
+    fn device(&self, address: IpAddr) -> Option<Arc<str>> {
+        self.routes
+            .iter()
+            .find(|route| route.network.contains(&address))
+            .or_else(|| {
+                self.routes
+                    .iter()
+                    .find(|route| route.network.prefix_len() == 0)
+            })
+            .map(|route| Arc::clone(&route.device))
     }
 
-    struct Interfaces {
-        routes: Vec<Route>,
+    fn default_device(&self) -> Option<Arc<str>> {
+        default_route(&self.routes).map(|route| Arc::clone(&route.device))
+    }
+}
+
+/// 优先选 IPv4，再选度量最小的默认路由。
+fn default_route(routes: &[Route]) -> Option<&Route> {
+    routes
+        .iter()
+        .filter(|route| route.network.prefix_len() == 0)
+        .min_by_key(|route| (route.network.addr().is_ipv6(), route.metric))
+}
+
+pub(crate) fn log_default_interface(name: Option<&str>) {
+    match name {
+        Some(name) => crate::logging::print(
+            crate::config::LogLevel::Warning,
+            &format!("[TUN] default interface changed by monitor, => {name}"),
+        ),
+        None => crate::logging::print(
+            crate::config::LogLevel::Error,
+            "[TUN] default interface lost by monitor",
+        ),
+    }
+}
+
+/// 主路由表中 IPv4 优先、度量最小的默认路由出口，排除 TUN 自身和断开的网卡。
+pub(crate) fn default_interface_name(tun: &str) -> Option<String> {
+    default_route(&platform::routes(tun).ok()?).map(|route| route.device.to_string())
+}
+
+impl Monitor {
+    pub(crate) fn start(tun: &str, detect: bool) -> io::Result<Self> {
+        let routes = detect.then(|| Interfaces::read(tun)).transpose()?;
+        let tun = Arc::from(tun);
+        INTERFACES.write().unwrap().register(&tun, routes);
+        NETWORK.fetch_add(1, Ordering::Relaxed);
+        Ok(Self { tun, detect })
     }
 
-    struct Route {
-        network: IpNet,
-        device: Arc<str>,
-        metric: u32,
-    }
-
-    #[derive(Deserialize)]
-    struct IpRoute {
-        dst: String,
-        dev: Option<String>,
-        #[serde(default)]
-        metric: u32,
-        #[serde(default)]
-        flags: Vec<String>,
-    }
-
-    pub(crate) fn ip(family: &str, arguments: &[&str]) -> io::Result<()> {
-        let output = Command::new("ip").arg(family).args(arguments).output()?;
-        if !output.status.success() {
-            return Err(ip_error(family, arguments, &output));
+    pub(crate) async fn refresh(&self) {
+        if !self.detect {
+            return std::future::pending().await;
         }
-        Ok(())
-    }
-
-    pub(crate) fn ip_json<T: DeserializeOwned>(
-        family: &str,
-        arguments: &[&str],
-    ) -> io::Result<Vec<T>> {
-        let output = Command::new("ip")
-            .args([family, "-j"])
-            .args(arguments)
-            .env("LC_ALL", "C")
-            .output()?;
-        if output.status.success() {
-            return serde_json::from_slice(&output.stdout).map_err(io::Error::other);
-        }
-        if arguments.starts_with(&["route", "show"])
-            && String::from_utf8_lossy(&output.stderr).contains("FIB table does not exist")
-        {
-            return Ok(Vec::new());
-        }
-        Err(ip_error(family, arguments, &output))
-    }
-
-    fn ip_error(family: &str, arguments: &[&str], output: &Output) -> io::Error {
-        io::Error::other(format!(
-            "ip {family} {}: {}",
-            arguments.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
-
-    impl Interfaces {
-        fn read(tun: &str) -> io::Result<Self> {
-            let mut routes = Vec::new();
-            for (family, default) in [("-4", "0.0.0.0/0"), ("-6", "::/0")] {
-                for route in ip_json::<IpRoute>(family, &["route", "show", "table", "main"])? {
-                    let Some(device) = route.dev else { continue };
-                    if device == tun
-                        || device == "lo"
-                        || route.flags.iter().any(|flag| flag == "linkdown")
-                    {
-                        continue;
-                    }
-                    let network = if route.dst == "default" {
-                        default.parse().ok()
-                    } else {
-                        route
-                            .dst
-                            .parse()
-                            .ok()
-                            .or_else(|| route.dst.parse::<IpAddr>().ok().map(IpNet::from))
-                    };
-                    if let Some(network) = network {
-                        routes.push(Route {
-                            network,
-                            device: device.into(),
-                            metric: route.metric,
-                        });
-                    }
-                }
-            }
-            routes
-                .sort_by_key(|route| (std::cmp::Reverse(route.network.prefix_len()), route.metric));
-            Ok(Self { routes })
-        }
-
-        fn device(&self, address: IpAddr) -> Option<Arc<str>> {
-            self.routes
-                .iter()
-                .find(|route| route.network.contains(&address))
-                .or_else(|| {
-                    self.routes
-                        .iter()
-                        .find(|route| route.network.prefix_len() == 0)
-                })
-                .map(|route| Arc::clone(&route.device))
-        }
-    }
-
-    /// 主路由表中 IPv4 优先、度量最小的默认路由出口，排除 TUN 自身和断开的网卡。
-    pub(crate) fn default_interface_name(tun: &str) -> Option<String> {
-        ["-4", "-6"].into_iter().find_map(|family| {
-            ip_json::<IpRoute>(family, &["route", "show", "table", "main", "default"])
-                .ok()?
-                .into_iter()
-                .filter(|route| route.dst == "default")
-                .filter(|route| !route.flags.iter().any(|flag| flag == "linkdown"))
-                .filter_map(|route| Some((route.metric, route.dev?)))
-                .filter(|(_, device)| device != tun)
-                .min_by_key(|(metric, _)| *metric)
-                .map(|(_, device)| device)
-        })
-    }
-
-    impl Monitor {
-        pub(crate) fn start(tun: String) -> io::Result<Self> {
-            let interfaces = Interfaces::read(&tun)?;
-            *INTERFACES.write().unwrap() = Some(interfaces);
-            Ok(Self { tun })
-        }
-
-        pub(crate) async fn refresh(&self) {
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
-            interval.reset();
-            loop {
-                interval.tick().await;
-                let tun = self.tun.clone();
-                if let Ok(Ok(interfaces)) =
-                    tokio::task::spawn_blocking(move || Interfaces::read(&tun)).await
-                {
-                    *INTERFACES.write().unwrap() = Some(interfaces);
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.reset();
+        loop {
+            interval.tick().await;
+            let tun = self.tun.clone();
+            if let Ok(Ok(interfaces)) =
+                tokio::task::spawn_blocking(move || Interfaces::read(&tun)).await
+            {
+                let (previous, current) = {
+                    let mut monitors = INTERFACES.write().unwrap();
+                    let previous = monitors
+                        .active
+                        .as_ref()
+                        .and_then(Interfaces::default_device);
+                    monitors.update(interfaces);
+                    let current = monitors
+                        .active
+                        .as_ref()
+                        .and_then(Interfaces::default_device);
+                    (previous, current)
+                };
+                if previous != current {
+                    log_default_interface(current.as_deref());
+                    NETWORK.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
     }
+}
 
-    impl Drop for Monitor {
-        fn drop(&mut self) {
-            *INTERFACES.write().unwrap() = None;
-        }
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        INTERFACES.write().unwrap().unregister(&self.tun);
+        NETWORK.fetch_add(1, Ordering::Relaxed);
     }
+}
 
-    pub(crate) fn uses_socket_options() -> bool {
-        routing_mark() != 0
-            || default_mark() != 0
-            || default_interface().is_some()
-            || INTERFACES.read().unwrap().is_some()
-    }
+pub(crate) fn uses_socket_options() -> bool {
+    platform::uses_mark()
+        || default_interface().is_some()
+        || INTERFACES.read().unwrap().active.is_some()
+}
 
-    pub(crate) fn interface(address: IpAddr) -> Option<Arc<str>> {
-        let address = address.to_canonical();
-        if !crate::dns::is_unicast(address) {
-            return None;
-        }
-        INTERFACES.read().unwrap().as_ref()?.device(address)
+pub(crate) fn interface(address: IpAddr) -> Option<Arc<str>> {
+    let address = address.to_canonical();
+    if !crate::dns::is_unicast(address) {
+        return None;
     }
+    INTERFACES.read().unwrap().active.as_ref()?.device(address)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sockets_need_an_interface_while_a_tun_takes_over() {
+        let route = |network: &str, device: &str| Route {
+            network: network.parse().unwrap(),
+            device: device.into(),
+            metric: 0,
+        };
+        let public: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let device = |address: SocketAddr| device_for(address.ip(), SocketOptions::default());
+        assert!(device(public).unwrap().is_none());
+
+        let tun = Arc::from("tun0");
+        INTERFACES.write().unwrap().register(
+            &tun,
+            Some(Interfaces {
+                routes: vec![route("10.0.0.0/8", "lan")],
+            }),
+        );
+        let lost = device(public);
+        let loopback = device(local);
+        let lan = device("10.1.2.3:53".parse().unwrap());
+        INTERFACES.write().unwrap().unregister(&tun);
+        assert_eq!(lost.unwrap_err().kind(), io::ErrorKind::NetworkUnreachable);
+        assert!(loopback.unwrap().is_none());
+        assert_eq!(lan.unwrap().as_deref(), Some("lan"));
+    }
+
+    #[test]
+    fn removing_one_tun_preserves_other_monitors() {
+        let mut monitors = Monitors {
+            devices: Vec::new(),
+            active: None,
+        };
+        let routes = || Interfaces {
+            routes: ["tun0", "tun1", "tun2", "wan"]
+                .map(|device| Route {
+                    network: "0.0.0.0/0".parse().unwrap(),
+                    device: device.into(),
+                    metric: 0,
+                })
+                .into(),
+        };
+        let [first, second, passive] = ["tun0", "tun1", "tun2"].map(Arc::from);
+        monitors.register(&first, Some(routes()));
+        monitors.register(&second, Some(routes()));
+        monitors.register(&passive, None);
+        let check = |state: &Monitors| {
+            assert_eq!(
+                state.active.as_ref().unwrap().default_device().as_deref(),
+                Some("wan")
+            );
+        };
+        check(&monitors);
+        monitors.update(routes());
+        check(&monitors);
+        monitors.unregister(&first);
+        check(&monitors);
+        monitors.unregister(&second);
+        assert!(monitors.active.is_none());
+    }
 
     #[test]
     fn ip4p_converts_when_enabled_and_preserves_other_addresses() {

@@ -8,6 +8,7 @@ use tokio::{sync::Mutex, task::JoinHandle};
 use url::{Host, Url};
 
 use crate::{
+    egress::network_generation,
     outbound::quic_dns_config,
     tunnel::{Target, quic},
 };
@@ -34,6 +35,7 @@ struct Session {
     connection: Connection,
     driver: JoinHandle<()>,
     _endpoint: Endpoint,
+    network: usize,
 }
 
 impl Drop for Session {
@@ -177,10 +179,12 @@ impl Client {
         if let Some(session) = &*active
             && session.connection.close_reason().is_none()
             && !session.driver.is_finished()
+            && session.network == network_generation()
         {
             return Ok((Arc::clone(session), true));
         }
         active.take();
+        let network = network_generation();
         let (endpoint, connection) = open().await?;
         let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(connection.clone()))
             .await
@@ -193,6 +197,7 @@ impl Client {
             connection,
             driver,
             _endpoint: endpoint,
+            network,
         });
         *active = Some(Arc::clone(&session));
         Ok((session, false))

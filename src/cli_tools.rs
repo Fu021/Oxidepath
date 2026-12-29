@@ -103,6 +103,9 @@ fn write_file(path: &str, data: &[u8]) -> std::io::Result<()> {
 
 /// Formats an I/O error like Go's `*PathError`.
 fn go_path_error(operation: &str, path: &str, error: &std::io::Error) -> String {
+    if cfg!(windows) {
+        return format!("{operation} {path}: {}", crate::logging::go_errno(error));
+    }
     let message = match error.kind() {
         std::io::ErrorKind::NotFound => "no such file or directory".to_owned(),
         std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),

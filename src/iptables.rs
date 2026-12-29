@@ -58,7 +58,7 @@ impl Plan {
         dns_listen: &str,
         tun_enabled: bool,
     ) -> Self {
-        if !cfg!(target_os = "linux") || !settings.enable {
+        if !cfg!(any(target_os = "linux", target_os = "android")) || !settings.enable {
             return Self::Disabled;
         }
         if tun_enabled {
@@ -428,10 +428,13 @@ fn command(line: &str) -> Result<String, String> {
     // Go's `*exec.ExitError`, then the combined output.
     let status = match output.status.code() {
         Some(code) => format!("exit status {code}"),
+        #[cfg(unix)]
         None => {
             use std::os::unix::process::ExitStatusExt;
             format!("signal: {}", output.status.signal().unwrap_or_default())
         }
+        #[cfg(not(unix))]
+        None => output.status.to_string(),
     };
     Err(format!("{status}, {text}"))
 }

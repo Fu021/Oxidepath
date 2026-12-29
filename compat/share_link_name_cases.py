@@ -23,6 +23,8 @@ from controller_cases import LOOPBACK, SECRET, TIMEOUT, request  # noqa: E402
 from reload_cases import available_ports, wait_for_controller  # noqa: E402
 
 EXPECTED = Path(__file__).resolve().parent / "share_link_name_expected.json"
+# 固定版生成的名称与显式名称相同时会丢掉一个节点（#2931）。Oxidepath 继续编号，四个节点都保留，原因见兼容性矩阵。
+KEPT = {"generated-collision": [[name, "Socks5"] for name in ("A", "A-01", "A-01-01", "A-01-02")]}
 UUID = "20c69ac0-c42a-405d-b78e-4733c4341950"
 SS = "ss://" + base64.urlsafe_b64encode(b"aes-128-gcm:pw").decode().rstrip("=") + "@h.test:8388#A"
 VALID = "socks5://h.test:1080#A"
@@ -101,7 +103,7 @@ def main():
                     json.dumps(observed, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8",
                 )
         if args.candidate is not None:
-            expected = json.loads(EXPECTED.read_text(encoding="utf-8"))
+            expected = json.loads(EXPECTED.read_text(encoding="utf-8")) | KEPT
             actual = json.loads(json.dumps(exercise(args.candidate.resolve())))
             failures = [key for key in expected.keys() | actual.keys() if actual.get(key) != expected.get(key)]
             for key in sorted(failures):

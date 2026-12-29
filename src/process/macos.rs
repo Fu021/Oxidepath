@@ -121,8 +121,62 @@ fn executable(pid: u32) -> io::Result<String> {
     let length =
         unsafe { libc::proc_pidpath(pid as i32, path.as_mut_ptr().cast(), path.len() as u32) };
     if length <= 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        return started_from(pid).ok_or(error);
     }
     path.truncate(length as usize);
     Ok(String::from_utf8_lossy(&path).into_owned())
+}
+
+/// The path that the process was started with, which the system still knows after an update
+/// removed or replaced the file.
+fn started_from(pid: u32) -> Option<String> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
+    let mut size = 0;
+    // SAFETY: the first call only writes the size, the second at most `size` bytes.
+    let data = unsafe {
+        if libc::sysctl(
+            name.as_mut_ptr(),
+            name.len() as u32,
+            ptr::null_mut(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        ) != 0
+        {
+            return None;
+        }
+        let mut data = vec![0u8; size];
+        if libc::sysctl(
+            name.as_mut_ptr(),
+            name.len() as u32,
+            data.as_mut_ptr().cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        ) != 0
+        {
+            return None;
+        }
+        data.truncate(size);
+        data
+    };
+    // The number of arguments comes first, then the path and the arguments, each ending in NUL.
+    let path = CStr::from_bytes_until_nul(data.get(4..)?).ok()?;
+    (!path.is_empty()).then(|| path.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_the_path_a_process_was_started_with() {
+        let started = started_from(std::process::id()).unwrap();
+        let current = std::env::current_exe().unwrap();
+        assert_eq!(
+            std::path::Path::new(&started).file_name(),
+            current.file_name()
+        );
+    }
 }

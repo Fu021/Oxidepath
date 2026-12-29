@@ -6,12 +6,13 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
 
+use portable_atomic::AtomicU64;
 use quinn::{
     AsyncUdpSocket, UdpPoller,
     congestion::{BbrConfig, Controller, ControllerFactory},

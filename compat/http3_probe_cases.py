@@ -26,6 +26,13 @@ from run import ROOT, running_service  # noqa: E402
 from tls_fixtures import certificate_authority, issue_certificate  # noqa: E402
 
 EXPECTED = Path(__file__).resolve().parent / "http3_probe_expected.json"
+# 固定版等目标先发数据才应答，关闭 Fast Open 的客户端此时还在等接通（#3706）。
+# Oxidepath 拨通后先发成功应答，目标保持静默时应答后没有载荷。
+KEPT = {
+    f"{kind}-authentication-relay-{case}": ["relay", 0, "", ""]
+    for kind in ("hysteria2", "hysteria2-file")
+    for case in ("silent", "wait-for-accept")
+}
 FIXTURE = ROOT.parent / "target/debug/examples/http3_probe_fixture"
 NAME = "http3-probe.test"
 PASSWORD = "http3-probe-password"
@@ -272,6 +279,8 @@ def authenticated(origins):
         "relay-echo": [accepted, pause, bi(relay(echo, payload=b"hello"), None)],
         "relay-echo-fin": [accepted, pause, bi(relay(echo, payload=b"hello"))],
         "relay-silent": [accepted, pause, bi(relay(silent, payload=b"hello"), None)],
+        # 未启用 Fast Open 的客户端只写目标地址，等应答后才会发载荷。
+        "relay-wait-for-accept": [accepted, pause, bi(relay(echo), None)],
         "relay-unreachable": [accepted, pause, bi(relay(unreachable), None)],
         "relay-rejected": [accepted, pause, bi(relay(f"{LOOPBACK}:9"), None)],
         "relay-invalid": [accepted, pause, bi(varint(0x401) + b"\1x\0")],
@@ -422,6 +431,8 @@ def main():
             EXPECTED.write_text(text, encoding="utf-8")
     if args.candidate is not None:
         expected = json.loads(EXPECTED.read_text(encoding="utf-8"))
+        for name, reply in KEPT.items():
+            expected[name]["streams"][2]["reply"] = reply
         actual = exercise(args.candidate.resolve())
         failures = sorted(key for key in expected.keys() | actual.keys() if actual.get(key) != expected.get(key))
         for key in failures:

@@ -4,7 +4,7 @@
 测速请求返回 204；设为不可用时直接断开。两个代理组都包含 A、B、C 并使用同一测速地址，一个的
 `tolerance` 为 300 毫秒，另一个使用默认值。每轮先设定各节点延迟，经控制器对两个组测速（固定版
 借此清空选择缓存），再读取组的当前节点。各轮依次覆盖：首次选择、新的最快节点在容差内或超出
-容差、当前节点是列表第一个成员时容差不生效、当前节点不可用、第一个成员不可用、全部不可用，
+容差、当前节点是列表第一个成员、当前节点不可用、第一个成员不可用、全部不可用，
 最后只测单个节点，比较 10 秒选择缓存内外读取的当前节点。
 """
 
@@ -29,6 +29,9 @@ EXPECTED = Path(__file__).resolve().parent / "url_test_tolerance_expected.json"
 TEST_URL = "http://url-test.invalid/generate_204"
 NODES = ("A", "B", "C")
 DEAD = None
+# 固定版不对列表第一个成员应用容差（#2945），延迟稍有起伏就切走。Oxidepath 对任何位置的当前节点都适用，
+# 因此从 `first-member-no-tolerance` 起停在 A，直到它不可用，原因见兼容性矩阵。
+KEPT = {"first-member-no-tolerance": "A", "current-dead": "A", "first-dead": "B"}
 # Phase name and the CONNECT reply delay in milliseconds of A, B and C; None closes the connection.
 PHASES = [
     ("initial", (600, 50, 400)),
@@ -152,6 +155,8 @@ def main():
                 EXPECTED.write_text(json.dumps(observed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         if args.candidate is not None:
             expected = json.loads(EXPECTED.read_text(encoding="utf-8"))
+            for phase, node in KEPT.items():
+                expected[phase]["Tolerant"] = node
             actual = json.loads(json.dumps(exercise(args.candidate.resolve())))
             failures = [key for key in expected.keys() | actual.keys() if actual.get(key) != expected.get(key)]
             for key in sorted(failures):

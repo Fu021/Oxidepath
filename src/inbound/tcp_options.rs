@@ -10,7 +10,7 @@ pub(crate) struct TcpOptions {
 
 impl TcpOptions {
     pub(crate) fn socket(self, domain: Domain, kind: Type) -> io::Result<Socket> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if kind == Type::STREAM {
             let socket = crate::egress::tcp_socket(domain, self.multipath)?;
             if self.fast_open {
@@ -23,7 +23,7 @@ impl TcpOptions {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn enable_fast_open(socket: &Socket) -> io::Result<()> {
     let queue = std::fs::read_to_string("/proc/sys/net/core/somaxconn")
         .ok()

@@ -8,7 +8,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 进程正常退出时，`runtime.rs` 在退出脚本之后同时取消各 QUIC 监听器的 UDP 任务。任务沿用重载时的端点关闭流程，先向客户端发出关闭通知，再回收连接。总等待时间包括取得服务表锁的时间，任务执行期间不持有这把锁。
 
-- `inbound/` 解析入站协议并提取目标，将流量交给 `tunnel/`。Linux REDIRECT 和 TPROXY 从内核取得原始目标。Linux TUN 将接口读入的 IP 包交给 Rust 用户态栈。命中 `dns-hijack` 的 TCP、UDP 查询交给 `dns/`，其余流量复用现有中继。`inbound/tun/route.rs` 管理策略路由，`inbound/tun/redirect.rs` 管理 nftables 自动重定向及规则集更新并复用 REDIRECT TCP 入站，`egress.rs` 为出站、DNS 和下载套接字提供出口选择和标记模式下的绕过标记。
+- `inbound/` 解析入站协议并提取目标，将流量交给 `tunnel/`。Linux REDIRECT 和 TPROXY 从内核取得原始目标。Linux、Android、Windows 和 macOS 的 TUN 共享 Rust 用户态栈。`inbound/tun/{linux,windows,macos}.rs` 负责设备和系统配置，Android 复用 Linux 路由模块并在 `android.rs` 中处理应用筛选。FreeBSD 用 `other.rs` 返回不支持 TUN 的错误。命中 `dns-hijack` 的 TCP、UDP 查询交给 `dns/`，其余流量复用现有中继。`inbound/tun/route.rs` 管理策略路由，`inbound/tun/redirect.rs` 管理 nftables 自动重定向及规则集更新并复用 REDIRECT TCP 入站，`redirect/iptables.rs` 是没有 nftables 时的替代实现，`redirect/fw4.rs` 放行 OpenWrt 防火墙，`inbound/tun/resolved.rs` 配置 systemd-resolved，`egress.rs` 为出站、DNS 和下载套接字提供出口选择和标记模式下的绕过标记。`egress/` 和 `process/` 分别实现各系统的网卡绑定与进程查找。
 - `tunnel/` 统一目标归一化、路由和连接统计。`rules/` 匹配规则并管理规则集，`dns/` 管理解析、缓存和 fake-IP 映射，`outbound/` 处理出站协议、代理组和节点订阅。
 - 配置或订阅中首次出现需要进程随机源的指定出站类型时，`outbound/mod.rs` 的 `prepare_random_source` 在 Tokio 阻塞线程池中调用一次 AWS-LC 的随机数接口。调用只为提前完成库的首次初始化，监听器不会等待它返回。实际拨号仍向库请求新的随机数，并自行处理失败。HTTP、SOCKS5 和 VLESS 出站仅在使用 TLS 时预热。无插件的 Shadowsocks 2022 由上游库自行准备随机源，与同样没有插件的 `cipher: none` 一样，无需额外预热 AWS-LC。
 - 代理订阅、规则集和地理数据库共享下载实现。启动、刷新和重载按对应快照使用出站、规则与 DNS。完整重载与订阅刷新互斥。`runtime.rs` 在初始化订阅前发布新快照并释放监听器锁，允许 PATCH 更新刚发布的配置。新旧快照共享加载状态，以便对新建 TCP 转发和存量 UDP 会话执行相同的暂停策略。
@@ -127,7 +127,7 @@ Hysteria2、TUIC 和 ShadowQUIC 通过 `TransportConfig::receive_window_limits` 
 
 `vendor/netstack-smoltcp/` 来自 `netstack-smoltcp 0.2.4`，上游提交为 `0ec8fde80c775110492e7498e3f5d31a287dbb89`，crate 的 SHA-256 为 `4c38f66cdd673ff0e760752f27c6d34a7e3a140f0b1eea9efae3c46d8867c83d`。仓库通过 Cargo 路径补丁构建并保留上游许可证，未带示例和测试。唯一改动是三次握手完成后才关闭连接：smoltcp 在 SYN-RECEIVED 状态关闭时会算错确认号，不再发送 FIN，命中 `REJECT` 的 TUN 连接因此会一直挂起。
 
-`vendor/quinn-proto/` 来自 `quinn-proto 0.11.19`，上游提交为 `8192ed399a26a6e8f0aba43d10ec8badaa5b905e`，crate 的 SHA-256 为 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`。仓库构建通过 Cargo 路径补丁使用该版本，并保留上游许可证。发布新版到 crates.io 前，需要将此 API 纳入可发布的依赖，供下游构建使用。
+`vendor/quinn-proto/` 来自 `quinn-proto 0.11.19`，上游提交为 `8192ed399a26a6e8f0aba43d10ec8badaa5b905e`，crate 的 SHA-256 为 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`。仓库构建通过 Cargo 路径补丁使用该版本，并保留上游许可证。握手第二次探测超时后，`connection/mod.rs` 将重传数据报限制到配置的最小 MTU，以适应本机路由表看不到的路径限制。
 
 这两份 QUIC 库按 mihomo 所用 quic-go 的线路形态工作。`connection/client_hello.rs` 按 quic-go 的规则切分首个 ClientHello，避免域名完整出现在单个 CRYPTO 帧中，封包时随机排列同一数据报内的 CRYPTO 帧。`transport_parameters.rs` 按 quic-go 的顺序写出并校验传输参数。填充写入 Initial 包，包号至少占两个字节，客户端使用空连接标识，服务端使用 4 字节标识。取得往返时间样本前，重传间隔从 200 毫秒起翻倍。入站收到异常首包时按 quic-go 的层级、错误码和原因关闭，不发送无状态重置。`EndpointConfig::initial_mtu_limit` 让 `tunnel/quic.rs` 按到对端的路由 MTU 限制首包长度。流状态在对端实际打开流时才分配，因此可以公布与 mihomo 相同的极大流数上限。库自带的测试沿用上游默认值，其余默认值与 quic-go 一致。
 
@@ -143,7 +143,7 @@ XHTTP 通过前置节点建立 HTTP/3 会话时，`outbound/xhttp/h3.rs` 的会�
 
 ## 时钟校正
 
-`vendor/shadowsocks/` 来自 `shadowsocks 1.24.0`，上游提交为 `bb276eda014a4717b1315e90462aeeda13e8ff5b`，crate 的 SHA-256 为 `482831bf9d55acf3c98e211b6c852c3dfdf1d1b0d23fdf1d887c5a4b2acad4e4`。仓库通过 Cargo 路径补丁构建，保留上游许可证。新增的 `clock` 模块保存 `ntp.rs` 写入的偏差，AEAD-2022 的 TCP 与 UDP 中继据此生成和校验时间戳，偏差为 0 时与系统时间一致。AEAD-2022 的 TCP 写端在写入受阻后只上报已加密的长度；上游按重试时的缓冲长度上报，转发层在等待期间读入的数据会因此丢失。发布到 crates.io 前需使用提供该接口的可发布依赖。
+`vendor/shadowsocks/` 来自 `shadowsocks 1.24.0`，上游提交为 `bb276eda014a4717b1315e90462aeeda13e8ff5b`，crate 的 SHA-256 为 `482831bf9d55acf3c98e211b6c852c3dfdf1d1b0d23fdf1d887c5a4b2acad4e4`。仓库通过 Cargo 路径补丁构建，保留上游许可证。新增的 `clock` 模块用 `portable-atomic` 兼容没有原生 64 位原子指令的处理器，保存 `ntp.rs` 写入的偏差，AEAD-2022 的 TCP 与 UDP 中继据此生成和校验时间戳，偏差为 0 时与系统时间一致。AEAD-2022 的 TCP 写端在写入受阻后只上报已加密的长度；上游按重试时的缓冲长度上报，转发层在等待期间读入的数据会因此丢失。发布到 crates.io 前需使用提供该接口的可发布依赖。
 
 AEAD-2022 的 UDP 收发在 `vendor/shadowsocks/src/relay/udprelay/aead_2022.rs`。发送空数据报时与普通包一样写入长度为零的可选填充字段，保持固定版逐跳流量统计。接收时继续按包内的填充长度读取。TCP 首包仍按原逻辑填充。
 

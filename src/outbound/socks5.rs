@@ -644,8 +644,16 @@ impl Socks5 {
         stream.flush().await?;
 
         // mihomo reads past the version, status and reserved bytes without checking them, so a
-        // refusal still completes the handshake and the connection fails once it is used.
-        read_full(stream, &mut [0; 3]).await?;
+        // refusal still counts as a usable connection there (#3671). Only the status is checked
+        // here, which makes a refusal retry and count as a failure like any other handshake error.
+        let mut reply = [0; 3];
+        read_full(stream, &mut reply).await?;
+        if reply[1] != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("SOCKS error: {}", reply[1]),
+            ));
+        }
         let mut kind = [0; 1];
         read_full(stream, &mut kind).await?;
         let (ip, port) = match kind[0] {
@@ -949,6 +957,32 @@ mod tests {
         )
         .unwrap();
         bytes
+    }
+
+    #[tokio::test]
+    async fn refused_requests_fail_the_handshake() {
+        let options = serde_json::json!({"name": "S", "server": "127.0.0.1", "port": 1080});
+        let node = Socks5::new(serde_json::from_value(options).unwrap(), Path::new(".")).unwrap();
+        for command in [1, 3] {
+            for status in [0, 1, 7] {
+                let (mut near, mut far) = tokio::io::duplex(256);
+                far.write_all(&[5, 0, 5, status, 0, 1, 127, 0, 0, 1, 0, 80])
+                    .await
+                    .unwrap();
+                let target = Target {
+                    host: "192.0.2.1".into(),
+                    port: 80,
+                };
+                let result = node.handshake(&mut near, command, &target).await;
+                match status {
+                    0 => assert_eq!(result.unwrap(), Some(([127, 0, 0, 1], 80).into())),
+                    _ => assert_eq!(
+                        result.unwrap_err().to_string(),
+                        format!("SOCKS error: {status}")
+                    ),
+                }
+            }
+        }
     }
 
     #[tokio::test]

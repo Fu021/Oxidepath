@@ -2,7 +2,7 @@ use std::{
     error::Error,
     future::Future,
     io,
-    net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
     pin::Pin,
     sync::{Arc, OnceLock, Weak},
@@ -654,6 +654,14 @@ impl Upstreams {
 pub(super) async fn system_query(request: &Message) -> io::Result<Message> {
     let mut servers = system_servers().unwrap_or_default();
     if servers.is_empty() {
+        // The system does have servers, only behind the TUN. Asking public ones instead would
+        // silently break names that only the servers of the local network know.
+        if cfg!(target_os = "macos") && !EXCLUDED_SERVERS.read().unwrap().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no system DNS server besides the TUN",
+            ));
+        }
         servers.extend(
             [[114, 114, 114, 114], [8, 8, 8, 8]].map(|address| SocketAddr::from((address, 53))),
         );
@@ -675,7 +683,156 @@ async fn exchange_plainly(servers: Vec<SocketAddr>, request: &Message) -> io::Re
     .await
 }
 
+/// Servers behind active TUNs, which would only ask this program again. Keep one entry per
+/// registration so that stopping a named TUN cannot undo another TUN's exclusion.
+static EXCLUDED_SERVERS: std::sync::RwLock<Vec<IpAddr>> = std::sync::RwLock::new(Vec::new());
+
+#[must_use]
+pub(crate) struct ExcludedSystemServers(Vec<IpAddr>);
+
+pub(crate) fn exclude_system_servers(servers: Vec<IpAddr>) -> ExcludedSystemServers {
+    EXCLUDED_SERVERS
+        .write()
+        .unwrap()
+        .extend_from_slice(&servers);
+    ExcludedSystemServers(servers)
+}
+
+impl Drop for ExcludedSystemServers {
+    fn drop(&mut self) {
+        let mut excluded = EXCLUDED_SERVERS.write().unwrap();
+        for server in &self.0 {
+            if let Some(index) = excluded.iter().position(|address| address == server) {
+                excluded.swap_remove(index);
+            }
+        }
+    }
+}
+
 fn system_servers() -> io::Result<Vec<SocketAddr>> {
+    let servers = configured_servers().map(without_excluded);
+    #[cfg(target_os = "macos")]
+    if !servers.as_ref().is_ok_and(|servers| !servers.is_empty()) {
+        let primary = primary_servers();
+        if !primary.is_empty() {
+            return Ok(primary);
+        }
+    }
+    servers
+}
+
+fn without_excluded(mut servers: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let excluded = EXCLUDED_SERVERS.read().unwrap();
+    servers.retain(|server| !excluded.contains(&server.ip()));
+    servers
+}
+
+/// The servers of the primary network service. While a TUN provides the resolver, the system
+/// may write only that one to `/etc/resolv.conf`.
+#[cfg(target_os = "macos")]
+fn primary_servers() -> Vec<SocketAddr> {
+    use system_configuration::{
+        core_foundation::{
+            array::CFArray,
+            base::{CFType, TCFType},
+            dictionary::CFDictionary,
+            propertylist::CFPropertyList,
+            string::CFString,
+        },
+        dynamic_store::SCDynamicStoreBuilder,
+    };
+    let Some(store) = SCDynamicStoreBuilder::<()>::new("oxidepath").build() else {
+        return Vec::new();
+    };
+    let value = |key: String, name: &str| {
+        let settings = store
+            .get(key.as_str())
+            .and_then(CFPropertyList::downcast_into::<CFDictionary>)?;
+        let name = CFString::new(name);
+        let value = settings.find(name.as_CFTypeRef())?;
+        // SAFETY: property lists only hold Core Foundation objects, and the wrapper takes its
+        // own reference.
+        Some(unsafe { CFType::wrap_under_get_rule(*value) })
+    };
+    for family in ["IPv4", "IPv6"] {
+        let Some(service) = value(format!("State:/Network/Global/{family}"), "PrimaryService")
+            .and_then(|service| service.downcast::<CFString>())
+        else {
+            continue;
+        };
+        // Servers entered by hand take the place of those from the network.
+        for origin in ["Setup", "State"] {
+            let key = format!("{origin}:/Network/Service/{service}/DNS");
+            let Some(list) =
+                value(key, "ServerAddresses").and_then(|list| list.downcast::<CFArray>())
+            else {
+                continue;
+            };
+            let servers = list
+                .iter()
+                .filter_map(|server| {
+                    // SAFETY: as above.
+                    let server = unsafe { CFType::wrap_under_get_rule(*server) };
+                    parse_zoned(&server.downcast::<CFString>()?.to_string())
+                })
+                .collect();
+            let servers = without_excluded(servers);
+            if !servers.is_empty() {
+                return servers;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// The servers of all connected adapters that lead somewhere.
+#[cfg(windows)]
+fn configured_servers() -> io::Result<Vec<SocketAddr>> {
+    use windows_sys::Win32::NetworkManagement::{
+        IpHelper::{
+            GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+            GAA_FLAG_SKIP_UNICAST,
+        },
+        Ndis::IfOperStatusUp,
+    };
+    let mut servers = Vec::new();
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_UNICAST;
+    crate::egress::adapters(flags, |adapter| {
+        if adapter.OperStatus != IfOperStatusUp || adapter.FirstGatewayAddress.is_null() {
+            return;
+        }
+        let mut current = adapter.FirstDnsServerAddress;
+        // SAFETY: the addresses are linked inside the adapter list. A socket address has the
+        // size that its family requires.
+        while let Some(entry) = unsafe { current.as_ref() } {
+            current = entry.Next;
+            let Some(address) =
+                (unsafe { crate::egress::socket_address(entry.Address.lpSockaddr.cast()) })
+            else {
+                continue;
+            };
+            // Windows fills in site-local servers that do not exist.
+            let placeholder =
+                matches!(address, IpAddr::V6(address) if address.segments()[0] & 0xffc0 == 0xfec0);
+            let server = match address {
+                IpAddr::V6(address) if address.is_unicast_link_local() => {
+                    std::net::SocketAddrV6::new(address, 53, 0, adapter.Ipv6IfIndex).into()
+                }
+                address => SocketAddr::new(address, 53),
+            };
+            if !placeholder && !servers.contains(&server) {
+                servers.push(server);
+            }
+        }
+    })?;
+    Ok(servers)
+}
+
+#[cfg(not(windows))]
+fn configured_servers() -> io::Result<Vec<SocketAddr>> {
     Ok(std::fs::read_to_string("/etc/resolv.conf")?
         .lines()
         .filter_map(|line| {
@@ -689,7 +846,10 @@ fn system_servers() -> io::Result<Vec<SocketAddr>> {
 }
 
 /// Link-local servers carry their interface, as in `fe80::1%eth0`.
+#[cfg(not(windows))]
 fn parse_zoned(address: &str) -> Option<SocketAddr> {
+    use std::net::{Ipv6Addr, ToSocketAddrs};
+
     let Some((ip, _)) = address.split_once('%') else {
         return Some(SocketAddr::new(address.parse().ok()?, 53));
     };
@@ -1080,4 +1240,23 @@ pub(crate) fn parse_response(packet: &[u8], request: &Message) -> io::Result<Mes
 pub(crate) fn parse_datagram(packet: &[u8], request: &Message) -> io::Result<Option<Message>> {
     let response = decode(packet)?;
     Ok((response.metadata.id == request.metadata.id).then_some(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_dns_exclusions_end_with_the_last_tun_using_each_address() {
+        let ipv4: SocketAddr = "203.0.113.241:53".parse().unwrap();
+        let ipv6: SocketAddr = "[2001:db8::241]:53".parse().unwrap();
+        let remaining = || without_excluded(vec![ipv4, ipv6]);
+        let first = exclude_system_servers(vec![ipv4.ip(), ipv6.ip()]);
+        let second = exclude_system_servers(vec![ipv6.ip()]);
+        assert!(remaining().is_empty());
+        drop(first);
+        assert_eq!(remaining(), [ipv4]);
+        drop(second);
+        assert_eq!(remaining(), [ipv4, ipv6]);
+    }
 }

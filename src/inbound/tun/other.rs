@@ -2,9 +2,20 @@
 
 use std::io;
 
-use tun_rs::AsyncDevice;
-
 use super::Config;
+
+/// No such device can be opened.
+pub(super) enum AsyncDevice {}
+
+impl AsyncDevice {
+    pub(super) async fn recv(&self, _: &mut [u8]) -> io::Result<usize> {
+        match *self {}
+    }
+
+    pub(super) async fn send(&self, _: &[u8]) -> io::Result<usize> {
+        match *self {}
+    }
+}
 
 pub(super) struct Routes;
 
@@ -17,7 +28,7 @@ fn unsupported() -> io::Error {
 }
 
 pub(super) fn name(device: &AsyncDevice) -> io::Result<String> {
-    device.name()
+    match *device {}
 }
 
 pub(super) fn open(_: &Config, _: &str, _: u16) -> io::Result<AsyncDevice> {

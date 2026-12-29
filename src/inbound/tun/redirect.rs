@@ -1,9 +1,10 @@
 use std::{
     collections::HashMap,
+    env,
     fmt::Write as _,
     fs,
     io::{self, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     process::{self, Command, Stdio},
     sync::{
         Arc,
@@ -13,28 +14,73 @@ use std::{
 };
 
 use ipnet::IpNet;
-use serde::Deserialize;
 use socket2::{Domain, Socket, Type};
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
 
 use crate::{
     config::LogLevel,
-    dns,
-    egress::ip_json,
-    logging,
+    dns, logging,
+    netlink::{self, Family},
     rules::provider::{RuleProvider, Rules},
     runtime::Runtime,
 };
 
-use super::{Config, MAX_CLIENTS, ServeContext, hijacks_dns, netlink::Changes};
+use super::{Config, MAX_CLIENTS, ServeContext, hijacks_dns, notifications::Changes};
 use crate::inbound::{run, tcp, transparent};
+
+mod fw4;
+mod iptables;
 
 const TABLE_PREFIX: &str = "oxidepath_tun_";
 static NEXT_TABLE: AtomicU32 = AtomicU32::new(0);
 
 pub(super) struct Redirect {
-    table: Table,
+    rules: InstalledRules,
     listener: TcpListener,
+}
+
+enum InstalledRules {
+    Nftables {
+        table: Table,
+        _accepted: Option<fw4::Accepted>,
+    },
+    Iptables(iptables::Chains),
+}
+
+/// The program that manages the rules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Backend {
+    Nftables,
+    Iptables,
+}
+
+impl Backend {
+    /// Prefers nftables like mihomo, which never uses it on Android.
+    pub(super) fn detect() -> io::Result<Self> {
+        let nftables = if cfg!(target_os = "android") {
+            Err(io::ErrorKind::Unsupported.into())
+        } else if env::var("DISABLE_NFTABLES").is_ok_and(|value| go_true(&value)) {
+            Err(io::Error::other("disabled by DISABLE_NFTABLES"))
+        } else {
+            tables()
+        };
+        let Err(nftables) = nftables else {
+            return Ok(Self::Nftables);
+        };
+        match iptables::Chains::supported() {
+            Ok(()) => Ok(Self::Iptables),
+            Err(error) if cfg!(target_os = "android") => Err(error),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                format!("auto-redirect requires nftables ({nftables}) or iptables ({error})"),
+            )),
+        }
+    }
+}
+
+/// The values Go's `strconv.ParseBool` takes for true.
+fn go_true(value: &str) -> bool {
+    matches!(value, "1" | "t" | "T" | "TRUE" | "true" | "True")
 }
 
 struct Table {
@@ -53,32 +99,23 @@ struct RouteSet {
     exclude: bool,
 }
 
-#[derive(Deserialize)]
-struct Interface {
-    #[serde(default)]
-    addr_info: Vec<Address>,
-}
-
-#[derive(Deserialize)]
-struct Address {
-    local: IpAddr,
-    prefixlen: u8,
-}
-
 impl Redirect {
     pub(super) fn install(
         config: &Config,
         device: &str,
         providers: &HashMap<String, RuleProvider>,
+        backend: Backend,
     ) -> io::Result<Self> {
         let ipv6 = !config.ipv6.is_empty();
-        let address = if ipv6 {
+        let address = if cfg!(target_os = "android") {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+        } else if ipv6 {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         } else {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         };
         let socket = Socket::new(Domain::for_address(address), Type::STREAM, None)?;
-        if ipv6 {
+        if address.is_ipv6() {
             socket.set_only_v6(false)?;
         }
         socket.set_nonblocking(true)?;
@@ -87,10 +124,17 @@ impl Redirect {
         let listener = TcpListener::from_std(socket.into())?;
 
         let index = NEXT_TABLE.fetch_add(1, Ordering::Relaxed);
+        let port = listener.local_addr()?.port();
+        if backend == Backend::Iptables {
+            let chains = iptables::Chains::install(config, device, port, index)?;
+            return Ok(Self {
+                rules: InstalledRules::Iptables(chains),
+                listener,
+            });
+        }
         let name = format!("{TABLE_PREFIX}{}_{index}", process::id());
         remove_stale_tables(index == 0)?;
         let local = local_networks(ipv6)?;
-        let port = listener.local_addr()?.port();
         let route_sets = [
             (&config.route_address_set, false),
             (&config.route_exclude_address_set, true),
@@ -111,25 +155,40 @@ impl Redirect {
             &local,
             &route_sets,
         ))?;
+        // Removes the table again if the next step fails.
+        let table = Table {
+            config: config.clone(),
+            device: device.to_owned(),
+            port,
+            name,
+            local,
+            ipv6,
+            route_sets,
+        };
+        let accepted = fw4::Accepted::install(device)?;
         Ok(Self {
-            table: Table {
-                config: config.clone(),
-                device: device.to_owned(),
-                port,
-                name,
-                local,
-                ipv6,
-                route_sets,
+            rules: InstalledRules::Nftables {
+                table,
+                _accepted: accepted,
             },
             listener,
         })
     }
 
-    pub(super) async fn serve(mut self, context: ServeContext) -> io::Result<()> {
+    pub(super) async fn serve(self, context: ServeContext) -> io::Result<()> {
         let runtime = Arc::clone(&context.runtime);
+        let maintain = async {
+            match self.rules {
+                InstalledRules::Nftables {
+                    mut table,
+                    _accepted,
+                } => table.refresh(&runtime).await,
+                InstalledRules::Iptables(chains) => chains.watch().await,
+            }
+        };
         tokio::select! {
             result = serve_tcp(self.listener, context) => result,
-            () = self.table.refresh(&runtime) => unreachable!(),
+            () = maintain => unreachable!(),
         }
     }
 }
@@ -284,18 +343,15 @@ impl Drop for Table {
 
 fn local_networks(ipv6: bool) -> io::Result<Vec<IpNet>> {
     let mut networks = Vec::new();
-    for family in ["-4", "-6"].into_iter().take(if ipv6 { 2 } else { 1 }) {
-        for interface in ip_json::<Interface>(family, &["address", "show", "up"])? {
-            for address in interface.addr_info {
-                let link_local =
-                    matches!(address.local, IpAddr::V6(address) if address.is_unicast_link_local());
-                if !link_local && !address.local.is_unspecified() {
-                    networks.push(
-                        IpNet::new(address.local, address.prefixlen)
-                            .map_err(io::Error::other)?
-                            .trunc(),
-                    );
-                }
+    for family in [Family::V4, Family::V6]
+        .into_iter()
+        .take(if ipv6 { 2 } else { 1 })
+    {
+        for (device, network) in netlink::addresses(family)? {
+            let link_local =
+                matches!(network, IpNet::V6(network) if network.addr().is_unicast_link_local());
+            if !link_local && !network.addr().is_unspecified() && netlink::device_up(device) {
+                networks.push(network.trunc());
             }
         }
     }
@@ -425,13 +481,18 @@ fn marked_ruleset(
         set.write(&mut script, name, ipv6, &set.sources, true);
     }
     let udp_icmp = "{ icmp, udp, ipv6-icmp }";
+    // Tailscale marks its own packets to keep them out of tunnels. A connection has room for one
+    // mark only, so replacing it would route them into the TUN.
+    let foreign = "meta mark & 0xff0000 == 0x80000 return";
     for (chain, selector) in [
         ("output", format!("meta mark {output} return")),
+        ("output", foreign.to_owned()),
         (
             "output_udp_icmp",
             format!("meta l4proto != {udp_icmp} return"),
         ),
         ("output_udp_icmp", format!("meta mark {output} return")),
+        ("output_udp_icmp", foreign.to_owned()),
         ("output_udp_icmp", format!("ct mark {output} return")),
         ("prerouting", format!("iifname {device} return")),
         (
@@ -574,26 +635,22 @@ fn interface_filters(script: &mut String, name: &str, config: &Config) {
     }
 }
 
+/// The address families with the address that takes over DNS queries, if they are to be hijacked.
 fn gateways(config: &Config) -> [(&'static str, &'static str, Option<String>); 2] {
+    let servers = if config.dns_mode_or_default() == "hijack" {
+        config.dns_servers()
+    } else {
+        Vec::new()
+    };
+    let gateway = |ipv4| {
+        servers
+            .iter()
+            .find(|server| server.is_ipv4() == ipv4)
+            .map(ToString::to_string)
+    };
     [
-        (
-            "ip",
-            "ipv4_addr",
-            config
-                .ipv4
-                .first()
-                .and_then(|network| network.addr().to_bits().checked_add(1))
-                .map(|bits| Ipv4Addr::from_bits(bits).to_string()),
-        ),
-        (
-            "ip6",
-            "ipv6_addr",
-            config
-                .ipv6
-                .first()
-                .and_then(|network| network.addr().to_bits().checked_add(1))
-                .map(|bits| Ipv6Addr::from_bits(bits).to_string()),
-        ),
+        ("ip", "ipv4_addr", gateway(true)),
+        ("ip6", "ipv6_addr", gateway(false)),
     ]
 }
 
@@ -601,8 +658,6 @@ fn gateways(config: &Config) -> [(&'static str, &'static str, Option<String>); 2
 /// redirecting connections to a closed port. A container may reuse its process ID, so tables
 /// carrying this ID are stale too until the first one is installed.
 fn remove_stale_tables(first: bool) -> io::Result<()> {
-    let command = |process: &str| fs::read(format!("/proc/{process}/comm")).ok();
-    let own = command("self");
     let mut script = String::new();
     for line in tables()? {
         let Some(name) = line
@@ -615,12 +670,7 @@ fn remove_stale_tables(first: bool) -> io::Result<()> {
             .split('_')
             .next()
             .unwrap_or_default();
-        let stale = if owner == process::id().to_string() {
-            first
-        } else {
-            command(owner).is_none_or(|command| Some(command) != own)
-        };
-        if stale {
+        if is_stale(owner, first) {
             writeln!(script, "delete table inet {name}").unwrap();
         }
     }
@@ -628,6 +678,17 @@ fn remove_stale_tables(first: bool) -> io::Result<()> {
         Ok(())
     } else {
         nft(&script)
+    }
+}
+
+/// Whether the rules of the process ID were left behind. `first` tells that this process has not
+/// installed any yet.
+fn is_stale(owner: &str, first: bool) -> bool {
+    let command = |process: &str| fs::read(format!("/proc/{process}/comm")).ok();
+    if owner == process::id().to_string() {
+        first
+    } else {
+        command(owner).is_none_or(|owner| Some(owner) != command("self"))
     }
 }
 

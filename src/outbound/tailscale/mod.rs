@@ -21,15 +21,13 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{
-        Arc, LazyLock, Mutex as StdMutex, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, LazyLock, Mutex as StdMutex, Weak, atomic::Ordering},
     time::Duration,
 };
 
 use hickory_proto::op::Message;
 use ipnet::IpNet;
+use portable_atomic::AtomicU64;
 use serde::{Deserialize, Deserializer};
 use tokio::{sync::Mutex, time::timeout};
 

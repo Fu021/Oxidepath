@@ -231,7 +231,9 @@ fn pre_resolve(address: &str) -> io::Result<String> {
 pub(crate) async fn bind(tunnel: &Tunnel, tcp_options: TcpOptions) -> io::Result<Bound> {
     let address = pre_resolve(&tunnel.address)?;
     if tunnel.udp {
-        UdpSocket::bind(address.as_str()).await.map(Bound::Udp)
+        let socket = UdpSocket::bind(address.as_str()).await?;
+        crate::egress::ignore_unreachable_peers(&socket2::SockRef::from(&socket));
+        Ok(Bound::Udp(socket))
     } else {
         let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
         for address in lookup_host(address.as_str()).await? {

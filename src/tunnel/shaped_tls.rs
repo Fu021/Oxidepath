@@ -30,7 +30,6 @@ use tokio::{
 use super::{go_error, tls_cbc};
 use crate::outbound::{CertificateCheck, ClientCredentials};
 
-#[cfg(target_os = "linux")]
 use std::io::BufRead;
 
 pub(crate) struct ClientSettings {
@@ -378,7 +377,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin, T: Session> Stream<Io, T> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Stream {
     pub(crate) fn poll_plaintext(&mut self, context: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
         while self.tls.wants_read() {

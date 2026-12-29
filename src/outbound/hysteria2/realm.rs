@@ -134,12 +134,12 @@ impl Client {
     }
 
     pub async fn stun_servers(&self, route: Route<'_>) -> io::Result<Vec<SocketAddr>> {
-        let mut addresses = Vec::new();
+        let resolver = route.resolver.map(Arc::as_ref);
+        let mut resolved = Vec::with_capacity(self.stun.len());
         for server in &self.stun {
-            addresses
-                .extend(resolve_stun(server, route.config, route.resolver.map(Arc::as_ref)).await?);
+            resolved.push(resolve_stun(server, route.config, resolver).await);
         }
-        Ok(addresses)
+        available_servers(resolved)
     }
 
     pub async fn connect(
@@ -363,6 +363,22 @@ impl Client {
     }
 }
 
+/// 跳过解析失败的 STUN 服务器，全部失败时才报错。固定版遇到一个失败就放弃整次连接（#3262）。
+fn available_servers(resolved: Vec<io::Result<Vec<SocketAddr>>>) -> io::Result<Vec<SocketAddr>> {
+    let mut addresses = Vec::new();
+    let mut failure = None;
+    for result in resolved {
+        match result {
+            Ok(found) => addresses.extend(found),
+            Err(error) => failure = Some(error),
+        }
+    }
+    match failure {
+        Some(error) if addresses.is_empty() => Err(error),
+        _ => Ok(addresses),
+    }
+}
+
 async fn resolve_stun(
     server: &str,
     config: &Config,
@@ -379,4 +395,26 @@ async fn resolve_stun(
         None => (server, 3478),
     };
     config.lookup_proxy(host, port, resolver).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_unresolved_stun_server_does_not_stop_the_others() {
+        let address = SocketAddr::from(([192, 0, 2, 1], 3478));
+        let failure = || Err(io::Error::from(io::ErrorKind::NotFound));
+        assert_eq!(
+            available_servers(vec![failure(), Ok(vec![address]), failure()]).unwrap(),
+            [address]
+        );
+        assert_eq!(
+            available_servers(vec![failure(), failure()])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(available_servers(Vec::new()).unwrap().is_empty());
+    }
 }

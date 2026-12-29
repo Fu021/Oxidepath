@@ -126,13 +126,14 @@ class Node(socketserver.BaseRequestHandler):
         stream.sendall(b"\x05\x00\x00\x01" + bytes(6))
         read_head(stream)
         body = f"via {host}:{port}\n".encode()
-        chunk = TUN_CHUNK if host == TUN_LOAD_HOST else b""
-        stream.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % (len(chunk) + len(body)))
-        if chunk:
-            stream.sendall(chunk)
-            # 每个下载都已开始，最后一段等采完内存再发送。
-            self.server.ready.wait()
-            self.server.resume.wait(30)
+        head = b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n"
+        if host != TUN_LOAD_HOST:
+            stream.sendall(head % len(body) + body)
+            return
+        stream.sendall(head % (len(TUN_CHUNK) + len(body)) + TUN_CHUNK)
+        # 每个下载都已开始，最后一段等采完内存再发送。
+        self.server.ready.wait()
+        self.server.resume.wait(30)
         stream.sendall(body)
 
 
@@ -496,15 +497,15 @@ class Smoke:
         deadline = time.monotonic() + 60
         while True:
             try:
-                if self.api("GET", "/version")[0] == 200:
-                    with socket.create_connection(("127.0.0.1", self.mixed), timeout=1):
-                        return
+                # 固定版开放端口后，出站节点可能还未就绪。等一轮真实转发成功再开始检查。
+                if self.api("GET", "/version")[0] == 200 and self.socks_probe("127.0.0.1") == "ok":
+                    return
             except (OSError, ValueError, http.client.HTTPException):
                 pass
             if not self.host.running():
                 raise Failure("the program exited during startup")
             if time.monotonic() > deadline:
-                raise Failure("the program did not open its ports within 60 seconds")
+                raise Failure("the controller and SOCKS5 forwarding were not ready within 60 seconds")
             time.sleep(0.2)
 
     # 代理入站
@@ -677,7 +678,10 @@ class Smoke:
         elif FREEBSD:
             commands = ["netstat -rn", "ifconfig"]
         else:
-            commands = ["ip -o address", "ip rule", "ip route show table all", "nft list tables"]
+            commands = [
+                "ip -o address", "ip rule", "ip -6 rule",
+                "ip route show table all", "ip -6 route show table all", "nft list tables",
+            ]
             if self.openwrt:
                 commands += ["ls /etc/nftables.d", "iptables-save", "nft list ruleset"]
         lines = set()
@@ -693,7 +697,9 @@ class Smoke:
         deadline = time.monotonic() + wait
         while True:
             lines = sorted(
-                line for line in self.network() - self.before if any(marker in line.lower() for marker in markers)
+                line for line in self.network() - self.before
+                if any(marker in line.lower() for marker in markers)
+                or self.host.linux and re.match(r"^90(?:0[0-9]|10):", line)
             )
             if not lines:
                 return "clean"

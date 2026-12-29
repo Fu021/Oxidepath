@@ -5,6 +5,7 @@
 输出文件记下每组用例的行为、耗时和重跑情况。
 
 `compare` 汇总各分片的记录，核对没有漏跑或重复的用例组，再与 `expected.json` 逐项比较。
+已登记的差异仅用于候选，固定版的两轮观测始终与原始基线比较。
 它不启动任何程序，修改基线后可以用同一份记录重新比较。
 
 加上 `--reference` 时另对固定版记录两轮，用于基线、用例或测试夹具有改动的场合。
@@ -27,7 +28,7 @@ import traceback
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from observations import same_value
+from observations import candidate_baseline, same_value
 
 DURATIONS = ROOT / "durations.json"
 SCRIPT = "script:"
@@ -251,6 +252,10 @@ def pool(session, phases, wanted, durations, jobs, directory):
     return records
 
 
+def baseline(golden, phase):
+    return candidate_baseline(golden) if phase.startswith("candidate") else golden
+
+
 def differences(entry, golden):
     if "error" in entry:
         return [entry["error"]]
@@ -290,23 +295,24 @@ def record(args):
         # 并发时的负载可能打乱对时间敏感的用例，与基线不符的组等其他进程结束后单独重跑一次。
         repeated = {}
         for phase in phases:
-            suspects = {key for key, entry in records[phase].items() if differences(entry, golden)}
+            wanted_results = baseline(golden, phase)
+            suspects = {key for key, entry in records[phase].items() if differences(entry, wanted_results)}
             if not suspects:
                 continue
             print(f"Repeating {len(suspects)} {phase} groups alone: {', '.join(sorted(suspects))}", flush=True)
             again = pool(session, [phase], suspects, durations, 1, temporary / f"again-{phase}")[phase]
             for key, entry in again.items():
                 first = records[phase][key]
-                repeated[f"{phase}@{key}"] = differences(first, golden)
+                repeated[f"{phase}@{key}"] = differences(first, wanted_results)
                 if "error" in first:
                     # 独立脚本不记录逐项结果，重跑通过后只能从首次的日志查原因。
                     log = logs / f"{phase}@{key.replace('/', '_')}.log"
                     print(f"::group::{phase} {key} at first")
                     print(failure_log(log, 8000))
                     print("::endgroup::", flush=True)
-                merge_repeat(first, entry, golden)
+                merge_repeat(first, entry, wanted_results)
                 records[phase][key] = entry
-                if differences(entry, golden):
+                if differences(entry, wanted_results):
                     print(f"::group::{phase} {key}")
                     log = temporary / f"again-{phase}" / f"{phase}@{key.replace('/', '_')}.log"
                     print(failure_log(log, 40000))
@@ -353,11 +359,12 @@ def compare(args):
         failures += [f"{phase} {key} was not recorded" for key in expected if key not in groups]
         failures += [f"{phase} {key} was not planned" for key in sorted(groups.keys() - set(expected))]
         failures += [f"{phase} {key} failed: {entry['error']}" for key, entry in groups.items() if "error" in entry]
-        for name in sorted(golden.keys() | observed.keys()):
+        wanted_results = baseline(golden, phase)
+        for name in sorted(wanted_results.keys() | observed.keys()):
             if name not in observed:
                 failures.append(f"{phase} {name} is missing")
-            elif name not in golden or not same_value(golden[name], observed[name]):
-                failures.append(f"{phase} {name}\n  expected {golden.get(name)}\n  observed {observed[name]}")
+            elif name not in wanted_results or not same_value(wanted_results[name], observed[name]):
+                failures.append(f"{phase} {name}\n  expected {wanted_results.get(name)}\n  observed {observed[name]}")
         extra = sum(key.startswith(SCRIPT) for key in groups)
         print(f"{phase}: {len(observed)} scenarios in {len(groups)} groups, {extra} scripts")
     for recording in recordings:
@@ -378,7 +385,7 @@ def compare(args):
         print(failure)
     if failures:
         raise SystemExit(f"{len(failures)} differences")
-    print("Recorded behavior matches the pinned reference.")
+    print("Recorded behavior matches the expected results for each phase.")
 
 
 def main():

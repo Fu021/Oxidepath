@@ -166,6 +166,15 @@ impl<Value: Clone> DomainMap<Value> {
     }
 }
 
+/// Where the system keeps its own names. mihomo reads `/etc/hosts` on Android too.
+fn system_hosts_path() -> PathBuf {
+    if cfg!(windows) {
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        return PathBuf::from(system).join(r"System32\drivers\etc\hosts");
+    }
+    "/etc/hosts".into()
+}
+
 impl Hosts {
     pub fn parse(
         raw: HashMap<String, RawHost>,
@@ -173,7 +182,7 @@ impl Hosts {
     ) -> Result<Self, Box<dyn Error>> {
         let mut hosts = Self {
             root: Node::default(),
-            system: system_hosts.then(|| SystemHosts::new("/etc/hosts")),
+            system: system_hosts.then(|| SystemHosts::new(system_hosts_path())),
         };
         hosts.root.insert(
             &["localhost"],

@@ -12,6 +12,9 @@ use tokio::{
     time::{timeout, timeout_at},
 };
 
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+mod bsd;
+
 const PORT: u16 = 5351;
 const SSDP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
 /// 网关就在本地网络，无应答即视为不支持。
@@ -113,7 +116,13 @@ async fn send(gateway: Ipv4Addr, interface: Option<&str>, request: &[u8]) -> io:
 
 /// 通往 IPv4 外网的网关和本机在该网络上的地址。
 pub(super) fn gateway(interface: Option<&str>) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    #[cfg(windows)]
+    let (name, gateway) = adapter_gateway(interface)?;
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let (name, gateway) = bsd::default_route(interface)?;
+    #[cfg(not(any(windows, target_os = "macos", target_os = "freebsd")))]
     let routes = std::fs::read_to_string("/proc/net/route").ok()?;
+    #[cfg(not(any(windows, target_os = "macos", target_os = "freebsd")))]
     let (name, gateway) = default_route(&routes, interface)?;
     // 公网地址上的网关不会提供端口映射。
     if !gateway.is_private() && !gateway.is_link_local() && !shared(gateway) {
@@ -138,6 +147,46 @@ fn shared(address: Ipv4Addr) -> bool {
     address.octets()[0] == 100 && address.octets()[1] & 0xc0 == 64
 }
 
+#[cfg(windows)]
+fn adapter_gateway(interface: Option<&str>) -> Option<(String, Ipv4Addr)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST,
+    };
+    let name = match interface {
+        Some(name) => name.to_owned(),
+        None => egress::default_interface_name("")?,
+    };
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_SKIP_MULTICAST;
+    let mut gateway = None;
+    egress::adapters(flags, |adapter| {
+        if gateway.is_some() || egress::adapter_name(adapter) != name {
+            return;
+        }
+        let mut current = adapter.FirstGatewayAddress;
+        // SAFETY: the addresses are linked inside the adapter list. A socket address has the
+        // size that its family requires.
+        while let Some(entry) = unsafe { current.as_ref() } {
+            current = entry.Next;
+            if let Some(IpAddr::V4(address)) =
+                unsafe { egress::socket_address(entry.Address.lpSockaddr.cast()) }
+            {
+                gateway = Some(address);
+                break;
+            }
+        }
+    })
+    .ok()?;
+    Some((name, gateway?))
+}
+
+#[cfg_attr(
+    any(windows, target_os = "macos", target_os = "freebsd"),
+    allow(dead_code)
+)]
 fn default_route(routes: &str, interface: Option<&str>) -> Option<(String, Ipv4Addr)> {
     const GATEWAY: u16 = 2;
     routes

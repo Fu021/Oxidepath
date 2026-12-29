@@ -49,6 +49,7 @@ enum Transport {
 }
 
 struct CachedHttp {
+    network: usize,
     interface: Option<Arc<str>>,
     client: Result<Client, String>,
 }
@@ -337,22 +338,24 @@ impl HttpServer {
         bootstrap: Option<&Arc<Bootstrap>>,
         url: Url,
     ) -> io::Result<Vec<u8>> {
-        #[cfg(target_os = "linux")]
         let interface = self
             .address()
             .and_then(|address| egress::interface(address.ip()));
-        #[cfg(not(target_os = "linux"))]
-        let interface = None;
+        let network = egress::network_generation();
         let client = {
             let mut cache = cache.lock().unwrap();
             if cache
                 .as_ref()
-                .is_none_or(|cached| cached.interface != interface)
+                .is_none_or(|cached| cached.network != network || cached.interface != interface)
             {
                 let client = self
                     .build_client(bootstrap, interface.as_deref())
                     .map_err(|error| error.to_string());
-                *cache = Some(CachedHttp { interface, client });
+                *cache = Some(CachedHttp {
+                    network,
+                    interface,
+                    client,
+                });
             }
             cache
                 .as_ref()
@@ -389,12 +392,27 @@ impl HttpServer {
             .http2_keep_alive_timeout(PING_TIMEOUT)
             .http2_keep_alive_while_idle(true)
             .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS));
-        #[cfg(target_os = "linux")]
         if let Some(interface) = interface {
-            builder = builder.interface(interface);
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+            {
+                builder = builder.interface(interface);
+            }
+            // The address of an interface also selects it as the way out.
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+            if let Some(server) = self.address() {
+                let local = egress::interface_networks()
+                    .into_iter()
+                    .find(|(name, network)| {
+                        let link_local = matches!(network, ipnet::IpNet::V6(network)
+                            if network.addr().is_unicast_link_local());
+                        name == interface
+                            && network.addr().is_ipv4() == server.is_ipv4()
+                            && !link_local
+                    })
+                    .map(|(_, network)| network.addr());
+                builder = builder.local_address(local);
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = interface;
         if self.endpoint.scheme() == "https" {
             let tls_config = https_dns_config(
                 self.options.skip_cert_verify,

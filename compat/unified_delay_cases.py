@@ -11,6 +11,7 @@ from reload_cases import available_ports
 
 HEADERS = ("Host", "User-Agent", "Connection", "Accept-Encoding")
 FIRST_DELAY = 0.4
+TIMEOUT = 2.0
 
 
 class KeepAliveOrigin(BaseHTTPRequestHandler):
@@ -34,6 +35,10 @@ class KeepAliveOrigin(BaseHTTPRequestHandler):
             })
         if self.path == "/slow-first" and self.served == 1:
             time.sleep(FIRST_DELAY)
+        if self.path == "/silent-second" and self.served == 2:
+            time.sleep(TIMEOUT + 0.5)
+            self.close_connection = True
+            return
         self.send_response(204)
         if self.path == "/close":
             self.send_header("Connection", "close")
@@ -78,10 +83,10 @@ def exercise_unified_delay(binary, running_service, check_config):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("DIRECT did not finish starting")
                 time.sleep(0.02)
-            for path in ("/slow-first", "/close"):
+            for path in ("/slow-first", "/close", "/silent-second"):
                 with keep_alive_origin() as origin:
                     url = f"http://{LOOPBACK}:{origin.server_port}{path}"
-                    response = request(controller, "/proxies/DIRECT/delay" + delay_query(url, timeout=2000))
+                    response = request(controller, "/proxies/DIRECT/delay" + delay_query(url, timeout=int(TIMEOUT * 1000)))
                     delay = response["body"].get("delay") if response["status"] == 200 else None
                     with origin.lock:
                         requests = list(origin.requests)

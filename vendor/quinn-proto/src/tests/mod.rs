@@ -2504,6 +2504,21 @@ fn connect_too_low_mtu() {
 }
 
 #[test]
+fn handshake_shrinks_to_the_minimum_after_repeated_timeouts() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.initial_mtu(1280).mtu_discovery_config(None);
+    let transport = Arc::new(transport);
+    let mut server = server_config();
+    server.transport = transport.clone();
+    let mut client = client_config();
+    client.transport = transport;
+    let mut pair = Pair::new(Default::default(), server);
+    pair.mtu = 1232;
+    pair.connect_with(client);
+}
+
+#[test]
 fn connect_lost_mtu_probes_do_not_trigger_congestion_control() {
     let _guard = subscribe();
     let mut pair = Pair::default();

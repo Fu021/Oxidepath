@@ -21,7 +21,8 @@ const MAX_IDLE_CONNECTIONS: usize = 8;
 pub(crate) struct TlsServer {
     target: EncryptedTarget,
     client: TlsClient,
-    idle: Mutex<VecDeque<shaped_tls::Stream<Tcp>>>,
+    /// Connections with the network they were opened in.
+    idle: Mutex<VecDeque<(usize, shaped_tls::Stream<Tcp>)>>,
 }
 
 impl PartialEq for TlsServer {
@@ -94,8 +95,13 @@ impl TlsServer {
         Fut: Future<Output = io::Result<Tcp>>,
     {
         loop {
+            let network = egress::network_generation();
             let idle = (!self.target.options.disable_reuse)
-                .then(|| self.idle.lock().unwrap().pop_back())
+                .then(|| {
+                    let mut idle = self.idle.lock().unwrap();
+                    idle.retain(|(opened, _)| *opened == network);
+                    idle.pop_back().map(|(_, stream)| stream)
+                })
                 .flatten();
             let reused = idle.is_some();
             let mut stream = match idle {
@@ -109,7 +115,7 @@ impl TlsServer {
                         if idle.len() == MAX_IDLE_CONNECTIONS {
                             idle.pop_front();
                         }
-                        idle.push_back(stream);
+                        idle.push_back((network, stream));
                     }
                     return Ok(response);
                 }

@@ -23,6 +23,12 @@ from reload_cases import available_ports, wait_for_controller  # noqa: E402
 from run import LOOPBACK, install_reference, running_service, socks_address  # noqa: E402
 
 EXPECTED = Path(__file__).resolve().parent / "udp_nat_shared_expected.json"
+# 固定版的端口转发会沿用同一客户端先前会话的出站，绕过自己的 `proxy`（#3052）。Oxidepath 按转发分别建会话，
+# 指向 `REJECT` 的转发始终丢弃数据报，原因见兼容性矩阵。
+KEPT = {
+    "direct-first": [["tunnel-direct", "X:one"], None, ["tunnel-direct", "X:three"]],
+    "socks-then-tunnel": [["mixed", "socks:y:Y:one"], None, ["mixed", "socks:y:Y:three"]],
+}
 WAIT = 1.5
 
 
@@ -185,7 +191,7 @@ def main():
             if args.update:
                 EXPECTED.write_text(json.dumps(observed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         if args.candidate is not None:
-            expected = json.loads(EXPECTED.read_text(encoding="utf-8"))
+            expected = json.loads(EXPECTED.read_text(encoding="utf-8")) | KEPT
             actual = exercise(args.candidate.resolve())
             failures = [key for key in expected.keys() | actual.keys() if actual.get(key) != expected.get(key)]
             for key in sorted(failures):

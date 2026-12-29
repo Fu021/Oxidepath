@@ -416,6 +416,9 @@ pub(super) fn save(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut file = crate::files::temporary_for(path, crate::files::DATABASE_MODE)?;
     file.write_all(contents)?;
     file.as_file().sync_all()?;
+    #[cfg(windows)]
+    crate::files::replace_mapped(file, path)?;
+    #[cfg(not(windows))]
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
 }

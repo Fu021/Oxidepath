@@ -10,14 +10,12 @@ use std::{
     net::IpAddr,
     ops::Range,
     pin::Pin,
-    sync::{
-        Arc, Mutex, Once, RwLock, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, Once, RwLock, Weak, atomic::Ordering},
     task::{Context, Poll},
     time::Duration,
 };
 
+use portable_atomic::AtomicU64;
 use tokio::{
     io::{
         AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, ReadHalf, WriteHalf, duplex,

@@ -61,7 +61,7 @@ def exercise_tcp_retry(binary, running_service):
     results = {}
     with stream_origin() as ready:
         for kind in ("http", "socks5", "gost-relay"):
-            # A complete SOCKS5 refusal and a truncated reply have distinct outcomes.
+            # The reference accepts a complete SOCKS5 refusal as success, but retries a truncated reply.
             socks = kind == "socks5"
             cases = [
                 ("refused" if socks else "recover", 2, False),

@@ -41,7 +41,7 @@ use crate::{
 use super::{Binding, Listener, Peer, Protocol, transparent, tunnel::Tunnel};
 
 const MAX_PACKET: usize = u16::MAX as usize;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 解析目标或建立出站会话的总时限。
 const ASSOCIATE_TIMEOUT: Duration = Duration::from_secs(10);
 const QUEUE_SIZE: usize = 128;
@@ -400,9 +400,20 @@ impl Drop for ShortcutOwner {
 
 type Sessions = Mutex<HashMap<SocketAddr, Session>>;
 
-/// mihomo 的 UDP NAT 表只按客户端地址区分。同一客户端发往不同 SOCKS5 或端口转发入站的数据报
-/// 共用首个会话的出站与连接记录，回包从最近一次收包的入站发出。TProxy 仍按监听器分别建会话。
+/// mihomo 的 UDP NAT 表只按客户端地址区分。同一客户端发往不同 SOCKS5 入站的数据报共用首个会话的
+/// 出站与连接记录，回包从最近一次收包的入站发出。
 static SHARED_SESSIONS: LazyLock<Arc<Sessions>> = LazyLock::new(Arc::default);
+
+/// TProxy 与端口转发按监听器分别建会话。固定版的端口转发也共用上面的表，因此源端口相同时，
+/// 后一个转发会沿用前一个的出站，绕过自己的 `proxy`（#3052）。
+fn sessions_for(source: &Source) -> Arc<Sessions> {
+    match source {
+        Source::Binding(binding) if binding.protocol != Protocol::Tproxy => {
+            Arc::clone(&SHARED_SESSIONS)
+        }
+        _ => Arc::default(),
+    }
+}
 
 struct Relay {
     sessions: Arc<Sessions>,
@@ -440,11 +451,7 @@ pub(super) async fn listen_source(
     let transparent =
         matches!(&source, Source::Binding(binding) if binding.protocol == Protocol::Tproxy);
     let relay = Relay {
-        sessions: if transparent {
-            Arc::default()
-        } else {
-            Arc::clone(&SHARED_SESSIONS)
-        },
+        sessions: sessions_for(&source),
         slots: Arc::new(Semaphore::new(MAX_CLIENTS)),
         listener: Arc::new(socket),
         source,
@@ -680,6 +687,7 @@ async fn send_direct(
     socket: &mut Option<Arc<UdpSocket>>,
     registration: &mut Option<crate::outbound::loopback::Registration>,
     detector: Option<&Arc<crate::outbound::loopback::Detector>>,
+    source: SocketAddr,
     address: SocketAddr,
     payload: &[u8],
     options: egress::SocketOptions<'_>,
@@ -687,7 +695,7 @@ async fn send_direct(
     let socket = match socket {
         Some(socket) => socket,
         None => {
-            let opened = egress::udp_dual_stack_with(address, options).await?;
+            let opened = egress::udp_direct_with(address, source.port(), options).await?;
             *registration =
                 detector.and_then(|detector| detector.register_port(opened.local_addr()));
             socket.insert(Arc::new(opened))
@@ -1244,7 +1252,7 @@ async fn serve_session(
                         .unwrap_or_default();
                     let Ok(ip) = send_direct(
                         &mut direct, &mut direct_loopback, loopback.as_ref(),
-                        address, &packet.payload, options,
+                        inbound.source, address, &packet.payload, options,
                     ).await else {
                         continue;
                     };
@@ -1448,6 +1456,39 @@ mod tests {
         }
         encode(&mut data, "127.0.0.1:53".parse().unwrap(), b"4");
         assert_eq!(parse(&data, &mut ip), Some(("127.0.0.1", 53, &b"4"[..])));
+    }
+
+    #[test]
+    fn port_forwards_do_not_share_sessions() {
+        let forward = |proxy: &str| {
+            Source::Tunnel(Arc::new(Tunnel {
+                udp: true,
+                address: "127.0.0.1:0".into(),
+                target: Target {
+                    host: "127.0.0.1".into(),
+                    port: 53,
+                },
+                proxy: proxy.into(),
+                rule: String::new(),
+                name: "".into(),
+            }))
+        };
+        let binding = |protocol| {
+            let address = "127.0.0.1:0".parse().unwrap();
+            Source::Binding(Binding::default_listener(address, protocol))
+        };
+        let (direct, reject) = (forward("DIRECT"), forward("REJECT"));
+        let socks = sessions_for(&binding(Protocol::Socks5));
+        assert!(!Arc::ptr_eq(&sessions_for(&direct), &sessions_for(&reject)));
+        assert!(!Arc::ptr_eq(&sessions_for(&direct), &socks));
+        assert!(Arc::ptr_eq(
+            &sessions_for(&binding(Protocol::Mixed)),
+            &socks
+        ));
+        assert!(!Arc::ptr_eq(
+            &sessions_for(&binding(Protocol::Tproxy)),
+            &socks
+        ));
     }
 
     #[tokio::test]

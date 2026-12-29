@@ -140,6 +140,9 @@ impl AsyncUdpSocket for Socket {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(egress::udp_address(self.remote))
+        Ok(egress::udp_address(
+            self.remote,
+            egress::SocketOptions::default(),
+        ))
     }
 }

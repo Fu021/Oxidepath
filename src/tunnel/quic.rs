@@ -132,7 +132,7 @@ pub(crate) fn udp_socket_with(
     address: SocketAddr,
     options: egress::SocketOptions<'_>,
 ) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(egress::udp_address(address))?;
+    let socket = UdpSocket::bind(egress::udp_address(address, options))?;
     egress::configure_socket(SockRef::from(&socket), address, options)?;
     Ok(socket)
 }

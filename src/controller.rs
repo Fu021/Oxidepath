@@ -33,6 +33,8 @@ mod lists;
 mod logs;
 mod methods;
 mod names;
+#[cfg(windows)]
+mod pipe;
 mod proxy_view;
 pub(crate) mod server;
 pub(crate) mod storage;
@@ -184,7 +186,6 @@ async fn configs(Extension(runtime): Extension<Arc<Runtime>>) -> Json<Value> {
     }
     fields.insert("inbound-tfo".into(), json!(config.inbound_tcp.fast_open));
     fields.insert("inbound-mptcp".into(), json!(config.inbound_tcp.multipath));
-    #[cfg(target_os = "linux")]
     fields.insert(
         "tun".into(),
         config

@@ -425,6 +425,54 @@
         "rule-priorities": []
       }
     },
+    "named-gateway-next": {
+      "4": [
+        [
+          "198.51.100.0/24",
+          "198.19.0.2",
+          "oxide-tun0"
+        ]
+      ],
+      "6": [
+        [
+          "2001:db8:2::/64",
+          "fdfe:dcba:9877::2",
+          "oxide-tun0"
+        ]
+      ]
+    },
+    "named-gateway-single": {
+      "4": [
+        [
+          "198.51.100.0/24",
+          null,
+          "oxide-tun0"
+        ]
+      ],
+      "6": [
+        [
+          "2001:db8:2::/64",
+          null,
+          "oxide-tun0"
+        ]
+      ]
+    },
+    "named-gateway-last": {
+      "4": [
+        [
+          "198.51.100.0/24",
+          null,
+          "oxide-tun0"
+        ]
+      ],
+      "6": [
+        [
+          "2001:db8:2::/64",
+          null,
+          "oxide-tun0"
+        ]
+      ]
+    },
     "filters-include-interface": {
       "config": {
         "include-interface": [
@@ -1085,7 +1133,161 @@
       "",
       "",
       ""
-    ]
+    ],
+    "iptables-rules": {
+      "iptables": [
+        "filter -A FORWARD -j own-FORWARD",
+        "filter -A INPUT -j own-INPUT",
+        "filter -A own-FORWARD -i oxide-tun0 -j ACCEPT",
+        "filter -A own-FORWARD -o oxide-tun0 -j ACCEPT",
+        "filter -A own-INPUT -i oxide-tun0 -j ACCEPT",
+        "filter -A own-INPUT -o oxide-tun0 -j ACCEPT",
+        "filter -N own-FORWARD",
+        "filter -N own-INPUT",
+        "nat -A OUTPUT -j own-OUTPUT",
+        "nat -A PREROUTING -j own-PREROUTING",
+        "nat -A own-OUTPUT -o oxide-tun0 -p tcp -j REDIRECT --to-ports PORT",
+        "nat -A own-PREROUTING -d 203.0.113.0/24 -j RETURN",
+        "nat -A own-PREROUTING -i oxide-tun0 -j RETURN",
+        "nat -A own-PREROUTING -i unused0 -j RETURN",
+        "nat -A own-PREROUTING -m addrtype --dst-type LOCAL -j RETURN",
+        "nat -A own-PREROUTING -p tcp -j REDIRECT --to-ports PORT",
+        "nat -A own-PREROUTING -p udp -m udp --dport 53 -j DNAT --to-destination 198.18.0.2",
+        "nat -N own-OUTPUT",
+        "nat -N own-PREROUTING"
+      ],
+      "ip6tables": [
+        "filter -A FORWARD -j own-FORWARD",
+        "filter -A INPUT -j own-INPUT",
+        "filter -A own-FORWARD -i oxide-tun0 -j ACCEPT",
+        "filter -A own-FORWARD -o oxide-tun0 -j ACCEPT",
+        "filter -A own-INPUT -i oxide-tun0 -j ACCEPT",
+        "filter -A own-INPUT -o oxide-tun0 -j ACCEPT",
+        "filter -N own-FORWARD",
+        "filter -N own-INPUT",
+        "nat -A OUTPUT -j own-OUTPUT",
+        "nat -A PREROUTING -j own-PREROUTING",
+        "nat -A own-OUTPUT -o oxide-tun0 -p tcp -j REDIRECT --to-ports PORT",
+        "nat -A own-PREROUTING -d 2001:db8:ffff::/48 -j RETURN",
+        "nat -A own-PREROUTING -i oxide-tun0 -j RETURN",
+        "nat -A own-PREROUTING -i unused0 -j RETURN",
+        "nat -A own-PREROUTING -m addrtype --dst-type LOCAL -j RETURN",
+        "nat -A own-PREROUTING -p tcp -j REDIRECT --to-ports PORT",
+        "nat -A own-PREROUTING -p udp -m udp --dport 53 -j DNAT --to-destination fdfe:dcba:9876::2",
+        "nat -N own-OUTPUT",
+        "nat -N own-PREROUTING"
+      ]
+    },
+    "iptables-ipv4-local-tcp": {
+      "metadata": {
+        "type": "Redir",
+        "inboundName": "DEFAULT-TUN",
+        "inboundIP": "127.0.0.1",
+        "sourceIP": "198.18.0.1",
+        "destinationIP": "192.0.2.2",
+        "network": "tcp"
+      },
+      "egress": "10.90.0.1 echo",
+      "chains": [
+        "DIRECT"
+      ]
+    },
+    "iptables-ipv4-forwarded-tcp": {
+      "metadata": {
+        "type": "Redir",
+        "inboundName": "DEFAULT-TUN",
+        "inboundIP": "10.92.0.1",
+        "sourceIP": "10.92.0.2",
+        "destinationIP": "192.0.2.2",
+        "network": "tcp"
+      },
+      "egress": "10.90.0.1 echo",
+      "chains": [
+        "DIRECT"
+      ]
+    },
+    "iptables-ipv4-local-udp": "10.90.0.1 echo",
+    "iptables-ipv6-local-tcp": {
+      "metadata": {
+        "type": "Redir",
+        "inboundName": "DEFAULT-TUN",
+        "inboundIP": "::1",
+        "sourceIP": "fdfe:dcba:9876::1",
+        "destinationIP": "2001:db8::2",
+        "network": "tcp"
+      },
+      "egress": "fd90::1 echo",
+      "chains": [
+        "DIRECT"
+      ]
+    },
+    "iptables-ipv6-forwarded-tcp": {
+      "metadata": {
+        "type": "Redir",
+        "inboundName": "DEFAULT-TUN",
+        "inboundIP": "fd92::1",
+        "sourceIP": "fd92::2",
+        "destinationIP": "2001:db8::2",
+        "network": "tcp"
+      },
+      "egress": "fd90::1 echo",
+      "chains": [
+        "DIRECT"
+      ]
+    },
+    "iptables-ipv6-local-udp": "fd90::1 echo",
+    "iptables-forwarded-dns": {
+      "source": [
+        "10.92.0.1",
+        53
+      ],
+      "response": {
+        "flags": "8580",
+        "answers": [
+          [
+            "tun-origin.test.",
+            1,
+            1,
+            1,
+            "192.0.2.2"
+          ]
+        ]
+      }
+    },
+    "iptables-rules-after-exit": {
+      "iptables": [],
+      "ip6tables": []
+    },
+    "iptables-rules-after-kill": {
+      "iptables": 1,
+      "ip6tables": 1
+    },
+    "iptables-dns-mode-disabled": [],
+    "iptables-dns-mode-native": [],
+    "iptables-dns-mode-hijack": [
+      "nat -A own-PREROUTING -p udp -m udp --dport 53 -j DNAT --to-destination 198.18.0.2",
+      "nat -A own-PREROUTING -p udp -m udp --dport 53 -j DNAT --to-destination fdfe:dcba:9876::2"
+    ],
+    "system-ipv6-none": {
+      "tun": null,
+      "answers": 0
+    },
+    "system-ipv6-link-local": {
+      "tun": null,
+      "answers": 0
+    },
+    "system-ipv6-skipped": {
+      "tun": [
+        "fd99::1/126"
+      ],
+      "answers": 1
+    },
+    "system-ipv6-public": {
+      "tun": [
+        "fd99::1/126"
+      ],
+      "answers": 1
+    }
   },
   "stacks": {
     "gvisor": {

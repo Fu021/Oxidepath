@@ -6,6 +6,8 @@
 
 从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.13) 下载与 `uname -m` 一致的 Linux 预览包及对应的 `.sha256` 文件，按[预览包说明](../packaging/linux/README.md)校验、安装并启动。
 
+下文新增的平台功能适用于 `main` 开发版。各架构构建方式、包名及验证步骤见[多平台安装包](../packaging/platforms/README.md)。
+
 使用 Rust 1.95 或更高版本，从本仓库安装开发版。构建时需要支持 proto3 可选字段的 `protoc`，建议使用 3.15 或更高版本。Ubuntu 22.04 自带的 3.12 需[通过 `PROTOC` 包装脚本](../.github/workflows/linux-packages.yml)启用 `--experimental_allow_proto3_optional`。
 
 ```sh
@@ -188,7 +190,7 @@ skip-auth-prefixes: [192.168.1.20/32]
 - `keep-alive-idle` 和 `keep-alive-interval` 的单位均为秒。在 Linux 上，零使用 15 秒默认值，负值保留系统的对应设置。`disable-keep-alive: true` 关闭 TCP 保活。
 - Linux 上的 `inbound-tfo` 和 `inbound-mptcp` 分别为新建的代理、DNS 和端口转发 TCP 监听启用 TCP Fast Open 和 Multipath TCP，两项默认关闭。内核无法创建 MPTCP 套接字时使用普通 TCP。`PUT /configs?force=true` 应用配置后已有监听保留原套接字选项。
 - `interface-name` 和 `routing-mark` 分别设置 Linux 出站的默认网卡和套接字标记。回环连接跳过这些选项。
-- `unified-delay: true` 在支持连接复用的测速源站上测量第二次 HEAD 请求的耗时。第二次请求立即失败时沿用首次响应。
+- `unified-delay: true` 在支持连接复用的测速源站上测量第二次 HEAD 请求的耗时。第二次请求失败或超时未应答时沿用首次响应。
 - `experimental.dialer-ip4p-convert: true` 在 TCP 拨号及解析 Shadowsocks、ShadowsocksR、SOCKS5、Hysteria 与 WireGuard 的 UDP 服务器地址时把 IP4P 地址（`2001::/32` 中按 `2001:0:0:0:0:端口:IPv4` 编码）转换为对应的 IPv4 地址和端口，作用于直连目标、DNS AAAA 结果和代理节点地址。`experimental.quic-go-disable-ecn` 默认为 `true`，此时所有 QUIC 出站、入站和 DNS 上游的报文都不带 ECN 标记，设为 `false` 后标记 ECT(0)。`quic-go-disable-gso: true` 关闭 QUIC 的 UDP 分段卸载。与 mihomo 设置 quic-go 环境变量的做法相同，这两项一旦在任一次加载的配置中为真，进程内后续配置无法再打开；启动前将 `QUIC_GO_DISABLE_ECN` 或 `QUIC_GO_DISABLE_GSO` 环境变量设为真也会关闭对应功能。`fingerprints` 可通过配置检查，mihomo 同样不使用其值。
 - `tls.custom-certifactes`（沿用 mihomo 的拼写）列出额外信任的 PEM 或 DER 证书，与系统根证书及程序内嵌的 Mozilla 根证书共同用于校验代理节点、DoT/DoH 上游和规则集等 HTTPS 下载。无法解析的条目会被忽略。重新加载配置后信任库随之更新，删除的证书立即失效。系统根证书遵循 `SSL_CERT_FILE` 和 `SSL_CERT_DIR`；环境变量 `DISABLE_SYSTEM_CA=true` 或 `DISABLE_EMBED_CA=true` 分别去掉系统根证书或内嵌根证书，取值按 Go `strconv.ParseBool` 解析（`1`、`t`、`true` 等），无法解析时视为未设置。
 
@@ -228,7 +230,7 @@ TCP 连接经规则选中 HTTP CONNECT 或 SOCKS5 出站时，如果上游在握
 
 HTTP CONNECT、SOCKS5 CONNECT 和 SOCKS5 UDP ASSOCIATE 的首次拨号和后续重试共用 5 秒，含重试间隔。GOST Relay 的中继回复没有单独的超时，可以随目标的首批数据一起到达。如果上游保持连接却一直不回复，该连接可能长期占用资源。UDP 关联仍受会话空闲时限约束。
 
-SOCKS5 出站建立 UDP 关联时，如果方法协商中断、回复被截断或地址类型无效，客户端也会重试。关联建立后，首个数据报才会发给上游，后续发往其他目标的数据报可复用该关联。
+SOCKS5 出站建立 UDP 关联时，如果方法协商中断、服务端拒绝请求、回复被截断或地址类型无效，客户端也会重试。关联建立后，首个数据报才会发给上游，后续发往其他目标的数据报可复用该关联。
 
 握手成功后，即使对端收到应用数据后立刻断开，也不会自动重发这些数据。
 
@@ -389,7 +391,7 @@ tuic-server:
 
 三者的入站名称分别是 `DEFAULT-SHADOWSOCKS`、`DEFAULT-VMESS` 和 `DEFAULT-TUIC`，可用于 `IN-NAME` 规则。它们与默认端口一样，普通 `PUT /configs` 不会改动，需要强制重载、`SIGHUP` 或 `PATCH /configs` 才会更新；设置未变化的入站保持运行。`PATCH /configs` 的 `tuic-server` 中未给出的字段沿用上次的值，`enable` 省略时视为 `false`。`GET /configs` 以 mihomo 的格式返回运行中的入站，未运行时 `ss-config` 和 `vmess-config` 为空字符串。URL 或证书无效、端口被占用时，配置检查仍会通过，入站不启动并在日志中报告原因。
 
-配置中的 `clash-for-android` 和 `external-controller-pipe` 可以通过检查，但不会生效。
+`clash-for-android` 只做配置检查。`external-controller-pipe` 仅在 Windows 生效，详见[其他平台的系统接入](#其他平台的系统接入)。
 
 ## Linux 透明代理
 
@@ -432,7 +434,7 @@ iptables:
 
 ## Linux TUN
 
-Linux TUN 转发经接口收到的 IPv4 和 IPv6 TCP、UDP。进程需要可访问 `/dev/net/tun`，并在对应网络命名空间中拥有 `CAP_NET_ADMIN`。自动路由和出口接口探测需要 iproute2 的 `ip` 命令，启用 TUN 时两项都默认开启。
+Linux TUN 转发经接口收到的 IPv4 和 IPv6 TCP、UDP。进程需要可访问 `/dev/net/tun`，并在对应网络命名空间中拥有 `CAP_NET_ADMIN`。自动路由和出口接口探测通过 Netlink 读取和修改路由，启用 TUN 时两项都默认开启。
 
 ```yaml
 tun:
@@ -455,23 +457,49 @@ rules:
 
 控制器可以在 TUN 关闭时保存 UID 范围。启用前请确认范围有效，空字符串或倒序区间会阻止启动。分步修改后可用 `GET /configs` 核对当前内容。
 
-在 Linux 上可配合 `auto-route: true` 启用 `auto-redirect: true`，需要安装 `nft` 并加载 nftables 的 NAT 和连接跟踪支持。它将选中的本机及转发 TCP 连接送入透明监听器，并将来自本地网段的转发 DNS 查询交给 TUN。本机发出的 TCP DNS 查询经监听器到达时，同样按 `dns-hijack` 处理。其他 UDP 数据报沿用自动路由。`route-address-set` 和 `route-exclude-address-set` 可引用 IP CIDR 规则集，启用基于标记的路由；规则集更新后 nftables 集合随之更新。可通过 `auto-redirect-input-mark`、`auto-redirect-output-mark` 和 `auto-redirect-iproute2-fallback-rule-index` 覆盖标记及回退规则优先级。重载关闭功能或正常退出时会清理 Oxidepath 创建的规则和 nftables 表。
+在 Linux 上可配合 `auto-route: true` 启用 `auto-redirect: true`，优先使用 `nft`，需要加载 nftables 的 NAT 和连接跟踪支持。`nft` 不可用或设置了环境变量 `DISABLE_NFTABLES=1` 时改用 `iptables` 和 `ip6tables`，旧版 OpenWrt 与 Android 走这一路径。它将选中的本机及转发 TCP 连接送入透明监听器，并将来自本地网段的转发 DNS 查询交给 TUN。本机发出的 TCP DNS 查询经监听器到达时，同样按 `dns-hijack` 处理。其他 UDP 数据报沿用自动路由。`route-address-set` 和 `route-exclude-address-set` 可引用 IP CIDR 规则集，启用基于标记的路由，这两项只在使用 nftables 时有效，改用 iptables 时会记录警告并忽略，全部流量仍进入 TUN；规则集更新后 nftables 集合随之更新。可通过 `auto-redirect-input-mark`、`auto-redirect-output-mark` 和 `auto-redirect-iproute2-fallback-rule-index` 覆盖标记及回退规则优先级。重载关闭功能或正常退出时会清理 Oxidepath 创建的规则、nftables 表和 iptables 链。
 
-顶层 `tun` 与 mihomo 一致，不读取 `inet4-address`：TUN 的 IPv4 地址取 `dns.fake-ip-range` 首个地址的 `/30`，IPv6 地址使用 `inet6-address`（默认 `fdfe:dcba:9876::1/126`，`ipv6: false` 时不分配）。需要自定义 IPv4 地址时使用命名 TUN 监听器。`gso`、`exclude-src-port`、`exclude-dst-port`、`loopback-address`、`include-package`、`udp-timeout`、`congestion-controller`、`file-descriptor`、`recvmsgx` 等选项按 mihomo 的类型校验并在 `GET /configs` 中回显，在 Linux 上不改变转发。
+在使用 fw4 防火墙的 OpenWrt（22.03 及以后）上，程序会写入 `/etc/nftables.d/0-oxidepath-<设备>-auto-redirect.nft` 并执行 `fw4 reload`，放行经 TUN 网卡转发的流量，退出时删除该文件并再次重载。
+
+启用自动路由时，Linux 的 `dns-mode` 默认为 `hijack`，把转发来的 DNS 查询改投 TUN。设为 `native` 或 `disabled` 时不安装这些改投规则。除 `disabled` 外，存在 `resolvectl` 时还会把 systemd-resolved 的默认解析指向 TUN，退出时还原。
+
+顶层 `tun` 与 mihomo 一致，不读取 `inet4-address`：TUN 的 IPv4 地址取 `dns.fake-ip-range` 首个地址的 `/30`，IPv6 地址使用 `inet6-address`（默认 `fdfe:dcba:9876::1/126`）。关闭顶层 `ipv6` 或系统检测不到可用的 IPv6 单播地址时，不分配 TUN IPv6 地址，也不启用 IPv6 fake-IP。环境变量 `SKIP_SYSTEM_IPV6_CHECK=1` 可跳过系统探测。需要自定义 IPv4 地址时使用命名 TUN 监听器。`gso`、`exclude-src-port`、`exclude-dst-port`、`loopback-address`、`include-package`、`udp-timeout`、`congestion-controller`、`file-descriptor`、`recvmsgx` 等选项按 mihomo 的类型校验并在 `GET /configs` 中回显，在 Linux 上不改变转发。
 
 出口探测从主路由表选取接口，并在路由变化后更新新建连接的出口。重载、关闭 TUN 和正常退出会清理本进程安装的路由和策略规则。进程被强制终止时规则会遗留，下次以 `auto-route` 启动会先清除规则优先级区间（默认 `9000` 至 `9010`）内 IPv4 和 IPv6 的全部规则，`auto-redirect` 遗留的 nftables 表也会一并删除，再重新安装。与 mihomo 相同，这一区间内由其他程序添加的规则也会被删除，请避免占用。
 
-运行中若有其他程序清空了策略规则或 nftables 规则集，或者 TUN 网卡被关闭后重新启用，程序会在约一秒内补回接管所需的路由、规则和重定向表，并记录 `[TUN] routing was removed by another program, restoring it` 之类的警告。例如 `systemd-networkd` 重启时默认会删除外来的策略规则，`nftables` 服务重启时通常会清空整个规则集。补回之前的这段时间内，新连接可能直接外发。规则优先级区间内出现其他程序的规则时，视为对方已接管，不再补回。
+运行中若有其他程序清空了策略规则或 nftables 规则集，或者 TUN 网卡被关闭后重新启用，程序会在约一秒内补回接管所需的路由、规则和重定向表，并记录 `[TUN] routing was removed by another program, restoring it` 之类的警告。使用 iptables 时每 10 秒检查一次。例如 `systemd-networkd` 重启时默认会删除外来的策略规则，`nftables` 服务重启时通常会清空整个规则集。补回之前的这段时间内，新连接可能直接外发。规则优先级区间内出现其他程序的规则时，视为对方已接管，不再补回。
 
 手动部署时可关闭 `auto-route` 和 `auto-detect-interface`，再用 `ip link show dev oxidepath0` 确认接口已创建，并把所需的目的网段路由到该接口。使用默认 IPv4 fake-IP 地址池时，可添加 `ip route add 198.18.0.0/16 dev oxidepath0`。使用 IPv6 fake-IP 时，把 `dns.fake-ip-range6` 对应网段也路由到该接口。若捕获范围包含真实目标地址，请用策略路由排除 Oxidepath 的出站连接。
 
 `dns-hijack` 将经 TUN 到达匹配目的地址和端口的 TCP、UDP DNS 查询交给同一个解析器。可填写明确的 `IP:端口` 或 `[IPv6]:端口`，也可用 `any:53` 匹配任意地址的 53 端口。省略该列表时默认匹配任意地址的 53 端口。列表为空时仍会处理送往各 TUN 接口地址的下一个 IP 的 53 端口查询，例如默认 IPv4 下的 `198.18.0.2:53`。仅通过 TUN 提供 DNS 时，启用 `dns.enable` 即可省略 `dns.listen`。解析器关闭时，被截获的请求收到 `SERVFAIL`。
 
-`gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、接口和 UID 筛选、出口切换和配置重载。长期运行留待实网验证。
+`gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、接口和 UID 筛选、出口切换和配置重载。网卡意外消失后，程序每秒尝试重建一次，关闭 TUN 或停止程序会取消重试。恢复期间系统流量可能绕过代理。
 
 `PATCH /configs` 的 `tun` 字段可在运行中启用、关闭或改写顶层 TUN。未给出的字段沿用当前值，`enable` 省略时视为 `false`，因此 `{"tun": {}}` 会关闭 TUN。更换 `device`、`stack` 或 `mtu` 时先移除旧接口再创建新接口；`stack` 无效时返回 400，运行中的 TUN 保持不变。只修改 `mode` 等其他字段不会重建 TUN。配置文件未写 `tun` 时也可以这样启用，`GET /configs` 随即回显新的设置。
 
 也可在 `listeners` 中声明 `type: tun` 的命名 TUN 监听器，独立配置 `device`、`inet4-address`、`inet6-address`、`dns-hijack`、`proxy`、`rule` 和 `IN-NAME`。命名 TUN 监听器默认关闭 `auto-route` 与 `auto-detect-interface`，不写入顶层 `GET /configs` 的 `tun` 字段，支持普通 `PUT /configs` 热重载增删和更新。
+
+## 其他平台的系统接入
+
+下列功能在 `main` 上开发，已发布的 alpha.13 只提供 Linux 版本。先用 `oxidepath -t -f config.yaml` 检查配置。检查通过后仍需确认进程有权操作网卡和路由，并在日志中核实 TUN 已启动。
+
+| 平台 | 使用方式与限制 |
+| --- | --- |
+| Windows | 以管理员权限运行。程序内置与架构对应的 Wintun 库。开启 `auto-route` 后按网段安装路由，`strict-route` 还通过 Windows 筛选平台限制其他程序绕过 TUN，会影响绑定其他网卡的应用。 |
+| macOS | 创建网卡和调整路由需要相应权限。省略 `device` 时自动选择空闲的 `utunN`，指定时请使用如 `utun8` 的名称。默认 `dns-mode: disabled`，需要设置系统 DNS 时显式启用 `native` 或 `hijack`。 |
+| Android | 提供命令行程序。自行创建设备和安装路由需要系统权限。`include-android-user`、`include-package` 和 `exclude-package` 按用户和应用 UID 筛选，按包名筛选需要读取 `/data/system/packages.xml`。自动重定向使用 iptables。 |
+| FreeBSD | 可使用常规代理端口，不提供 TUN。进程查找只在 64 位系统上启用。指定出口网卡时使用该网卡上与目标地址族相同的本地地址。 |
+| OpenWrt | 选择与 CPU 架构匹配的 Linux musl 包。确认内核支持 TUN，自动重定向所需的防火墙组件见 [Linux TUN](#linux-tun)。 |
+
+Android 和 macOS 的宿主程序可通过 `tun.file-descriptor` 传入当前进程已有的 TUN 描述符。宿主负责路由，且要在运行和重载期间保持原描述符有效。oxidepath 校验并使用独立副本，关闭设备时只关闭副本。填 `0` 表示自行创建设备。Android 宿主使用 VpnService 接管流量时，建议关闭 `auto-route`、`auto-detect-interface` 和 `auto-redirect`，由宿主排除代理自身的出站连接，避免流量绕回 TUN。
+
+Windows 可用以下配置提供本机控制器，管道名用 YAML 单引号保留反斜杠。
+
+```yaml
+external-controller-pipe: '\\.\pipe\oxidepath'
+```
+
+该管道允许本机 Users 组和 SYSTEM 访问，不校验控制器的 `secret`。多人共用的电脑如需限制控制权限，请关闭管道，使用设置了 `secret` 的回环 TCP 控制器。
 
 ## 配置端口转发
 
@@ -503,7 +531,7 @@ listeners:
     target: example.com:22
 ```
 
-转发不检查局域网来源限制和入站认证，监听地址请按需写成回环地址。监听主机留空时监听所有地址，`localhost` 按 `127.0.0.1` 处理，其他主机名会使该转发无法监听。UDP 按客户端地址建立会话，回包从监听端口发回，空数据报也会转发。与 mihomo 相同，会话表在端口转发与 SOCKS5、混合端口的 UDP 之间共用：同一客户端地址先后发往多个入站时，后到的数据报沿用首个会话的出站与连接记录，目标仍按各自的入站确定，回包从最近一次收包的入站按其格式发出。不同客户端地址各自建会话。通过 `PUT /configs` 重载时，未变化的转发保持运行，删除或修改的转发关闭监听端口，已建立的 TCP 连接不受影响。某个转发无法监听或目标无效时只记录错误，不影响其他入站。
+转发不检查局域网来源限制和入站认证，监听地址请按需写成回环地址。监听主机留空时监听所有地址，`localhost` 按 `127.0.0.1` 处理，其他主机名会使该转发无法监听。UDP 按客户端地址建立会话，回包从监听端口发回，空数据报也会转发。每个转发单独建立会话，同一客户端地址先后发往多个转发时，各自的出站互不影响。与 mihomo 相同，SOCKS5 与混合端口的 UDP 之间共用会话：同一客户端地址先后发往多个入站时，后到的数据报沿用首个会话的出站与连接记录，回包从最近一次收包的入站发出。UDP 会话只按首个数据报匹配规则，之后同一会话发往其他目标的数据报不再匹配，即使目标本应命中 `REJECT` 也会送出（mihomo #3395）。通过 `PUT /configs` 重载时，未变化的转发保持运行，删除或修改的转发关闭监听端口，已建立的 TCP 连接不受影响。某个转发无法监听或目标无效时只记录错误，不影响其他入站。
 
 ## 配置 VLESS 入站
 
@@ -1113,7 +1141,7 @@ mekya-opts:
   kcp: {tti: 20}
 ```
 
-节点仍向 `server` 和 `port` 拨号。`url` 控制请求的主机、路径和查询参数，省略时使用节点地址构造 HTTPS URL。客户端用 `max-write-delay` 控制首包后的合并时间，用 `polling-interval-initial` 控制没有新数据时的轮询间隔，两者均以毫秒计。服务端的 `max-write-duration-ms` 限制单次响应持续时间。请求和响应的大小以字节计。
+节点仍向 `server` 和 `port` 拨号。`url` 控制请求的主机、路径和查询参数，省略时使用节点地址构造 HTTPS URL。客户端用 `max-write-delay` 控制首包后的合并时间，用 `polling-interval-initial` 控制没有新数据时的轮询间隔，省略或设为 0 时为 200，两者均以毫秒计。服务端的 `max-write-duration-ms` 限制单次响应持续时间。请求和响应的大小以字节计。
 
 两端把 mKCP 参数写在各自的 `kcp` 下。监听器不要同时启用独立的 `mkcp-config`、`ws-path` 或 `grpc-service-name`。已测试普通 TLS、JLS 和 TLSMirror 组合。使用 JLS 或 TLSMirror 时请按对应章节设置外层认证，移除监听器本地证书和私钥。
 
@@ -1672,7 +1700,7 @@ Hysteria2 使用 `dialer-proxy` 时，初始端口也从 `ports` 选取。经 SO
 
 `realm-opts.sni` 和证书验证设置用于 HTTPS 信令服务，节点自身的 `sni` 和证书验证设置用于 QUIC 数据端。
 
-文件和远程订阅可导入 `hysteria2+realm://` 与 `hy2+realm://` 分享链接。链接的用户信息是信令令牌，主机与端口组成 HTTPS 信令地址，路径是 Realm 名称。用 `auth` 指定数据端密码，用多个 `stun` 参数指定不同的 STUN 服务器。
+文件和远程订阅可导入 `hysteria2+realm://` 与 `hy2+realm://` 分享链接。链接的用户信息是信令令牌，主机与端口组成 HTTPS 信令地址，路径是 Realm 名称。用 `auth` 指定数据端密码，用多个 `stun` 参数指定不同的 STUN 服务器，解析失败的服务器会被跳过。
 
 `cwnd` 设置认证后 BBR 的初始拥塞窗口，单位为包，每包按 1280 字节计算。省略或设为零时使用 32 包。Oxidepath 将非零且小于 4 的值按 4 包处理，并限制极大值以避免溢出。
 
@@ -1911,11 +1939,11 @@ rules:
 
 `nodes.yaml` 放在配置目录中，包含 `proxies` 列表，节点格式与主配置的 `proxies` 相同。将 `type` 改为 `http` 并提供 `url`，可从 HTTP(S) 地址下载订阅。通过 `proxy` 指定节点或代理组，`DIRECT` 表示直连；不指定时按当前模式和规则选路。`path` 指定本地缓存，`interval` 指定刷新秒数。`type: inline` 则在 `payload` 中直接填写节点。
 
-文件和 HTTP(S) 订阅也可使用逐行节点链接，支持明文和整份标准 Base64 编码。开发版支持 SOCKS、HTTP(S)、Shadowsocks、ShadowsocksR、AnyTLS、Trojan、Hysteria v1、Hysteria2、VLESS、VMess、TUIC v4/v5 和 Mieru（`mierus://`）链接。节点按链接片段命名，同名链接会加 `-01`、`-02` 等后缀。`mierus://` 链接按成对的 `port` 与 `protocol` 查询参数展开为多个节点（支持端口范围），默认名称按 `#片段`、`profile`、服务器地址的优先级拼成 `<基名>:<端口>/<协议>`，支持 `multiplexing`、`handshake-mode` 与 `traffic-pattern`。其他协议仍可使用 YAML 配置已支持的出站。
+文件和 HTTP(S) 订阅也可使用逐行节点链接，支持明文和整份标准 Base64 编码。开发版支持 SOCKS、HTTP(S)、Shadowsocks、ShadowsocksR、AnyTLS、Trojan、Hysteria v1、Hysteria2、VLESS、VMess、TUIC v4/v5 和 Mieru（`mierus://`）链接。节点按链接片段命名，同名链接会加 `-01`、`-02` 等后缀，后缀已被占用时继续编号。`mierus://` 链接按成对的 `port` 与 `protocol` 查询参数展开为多个节点（支持端口范围），默认名称按 `#片段`、`profile`、服务器地址的优先级拼成 `<基名>:<端口>/<协议>`，支持 `multiplexing`、`handshake-mode` 与 `traffic-pattern`。其他协议仍可使用 YAML 配置已支持的出站。
 
-链接按 Go `net/url` 的规则解析，解析失败的行被跳过。`ss://` 链接的用户信息建议使用无填充的 URL 安全 Base64（SIP002）。与固定版相同，长度不是 4 的倍数且含 `+` 或 `/` 的无填充标准 Base64 会截掉密码末尾的字节，带填充且含 `-` 或 `_` 的编码也会截断密码，节点因此无法连接或整份订阅加载失败。
+链接按 Go `net/url` 的规则解析，解析失败的行被跳过。`ss://` 链接的用户信息建议使用无填充的 URL 安全 Base64（SIP002）。与固定版相同，长度不是 4 的倍数且含 `+` 或 `/` 的无填充标准 Base64 会截掉密码末尾的字节，带填充且含 `-` 或 `_` 的编码也会截断密码，节点因此无法连接或整份订阅加载失败。整段编码的旧式 `ss://` 链接接受标准和 URL 安全两种字母表，可带填充。
 
-Trojan 链接支持 TCP、WebSocket、HTTP Upgrade 和 gRPC，可通过查询参数配置 SNI、TLS 选项、路径或服务名。Hysteria v1 的 `hysteria://` 链接需要明确端口，可配置 `peer`、`auth`、`protocol`、`obfs`、`alpn`、`insecure` 和 `up`、`down`。省略 `up` 或 `down` 时可分别使用 `upmbps`、`downmbps`。Hysteria2 链接支持 `hysteria2://` 和 `hy2://`，省略端口时使用 `443`。IPv4 地址、域名和带方括号的 IPv6 地址都可使用逗号分隔的端口列表或端口范围。认证信息按 URL 转义解码，例如 `%40` 表示 `@`。转义无效的链接会被跳过。查询参数支持 `obfs`、`obfs-password`、`sni`、`insecure`、`pinSHA256`、`alpn`、`up` 和 `down`。
+Trojan 链接支持 TCP、WebSocket、HTTP Upgrade 和 gRPC，可通过查询参数配置 SNI、TLS 选项、路径或服务名，`host` 设置 WebSocket 与 HTTP Upgrade 的 `Host` 请求头。Hysteria v1 的 `hysteria://` 链接需要明确端口，可配置 `peer`、`auth`、`protocol`、`obfs`、`alpn`、`insecure` 和 `up`、`down`。省略 `up` 或 `down` 时可分别使用 `upmbps`、`downmbps`。Hysteria2 链接支持 `hysteria2://` 和 `hy2://`，省略端口时使用 `443`。IPv4 地址、域名和带方括号的 IPv6 地址都可使用逗号分隔的端口列表或端口范围。认证信息按 URL 转义解码，例如 `%40` 表示 `@`。转义无效的链接会被跳过。查询参数支持 `obfs`、`obfs-password`、`sni`、`insecure`、`pinSHA256`、`alpn`、`up` 和 `down`。
 
 VLESS 链接支持 TCP、WebSocket、HTTP Upgrade、gRPC、HTTP、HTTP/2 和 XHTTP 的传输选项。`type=tcp&headerType=http` 使用 HTTP 传输，`type=http` 使用 HTTP/2。WebSocket 的 `ed` 和 `eh` 配置早期数据，HTTP Upgrade 的 `ed` 启用 Fast Open。XHTTP 的 `extra` JSON 可配置请求布局、连接复用和独立下载端点。
 
@@ -1923,7 +1951,7 @@ VMess 链接支持 Base64 JSON 格式和 Xray AEAD URI 格式；JSON 链接使�
 
 TUIC 链接同时支持 v5（`UUID:密码`）与 v4（单个 `token`）；查询参数支持 `congestion_control`、`alpn`、`sni`、`disable_sni` 和 `udp_relay_mode`。
 
-订阅和组支持 `filter`、`exclude-filter` 与 `exclude-type`；组也可用 `include-all-providers: true` 引入所有订阅。文件变化会触发刷新，也可通过 `PUT /providers/proxies/nodes` 手动刷新。无效内容不会替换已加载的节点。
+订阅和组支持 `filter`、`exclude-filter` 与 `exclude-type`；组也可用 `include-all-providers: true` 引入所有订阅。订阅尚未加载或筛选后没有节点的组默认直连，可能暴露真实 IP（mihomo #2828），不希望直连时给组设置 `empty-fallback: REJECT`。文件变化会触发刷新，也可通过 `PUT /providers/proxies/nodes` 手动刷新。无效内容不会替换已加载的节点。
 
 在订阅中添加 `override` 可批量改名和覆写节点选项。下面的配置可以加在 `nodes` 下。
 
@@ -1974,7 +2002,7 @@ rules:
   - MATCH,Egress
 ```
 
-健康检查使用 HTTP HEAD，`interval` 以秒计、`timeout` 以毫秒计。`lazy: true` 时，首次检查后仅在近期有流量使用该组或订阅时定期检查。`fallback` 优先选择第一个健康成员；`url-test` 依据测速结果选择，并支持 `tolerance`（毫秒，默认 0）：当前节点仍可用且延迟不超过最快节点加容差时保持不变；当前节点是组内第一个成员时，与 mihomo 一样不适用容差，出现更快的节点即切换。选择结果缓存 10 秒，`GET /group/{name}/delay` 会清空缓存和固定选择。可通过 `GET /proxies/{name}/delay`、`GET /group/{name}/delay` 和订阅的 `healthcheck` 接口手动触发检查。当前已验证的范围和仍待实现的边界见[兼容性矩阵](../compat/README.md)。
+健康检查使用 HTTP HEAD，`interval` 以秒计、`timeout` 以毫秒计。`lazy: true` 时，首次检查后仅在近期有流量使用该组或订阅时定期检查。`fallback` 优先选择第一个健康成员；`url-test` 依据测速结果选择，并支持 `tolerance`（毫秒，默认 0）：当前节点仍可用且延迟不超过最快节点加容差时保持不变。mihomo 对组内第一个成员不适用容差，Oxidepath 对所有成员都适用。选择结果缓存 10 秒，`GET /group/{name}/delay` 会清空缓存和固定选择。可通过 `GET /proxies/{name}/delay`、`GET /group/{name}/delay` 和订阅的 `healthcheck` 接口手动触发检查。当前已验证的范围和仍待实现的边界见[兼容性矩阵](../compat/README.md)。
 
 同一订阅的主测速地址和各组附加的地址共用 10 个并发名额。多个组共用同一个附加地址时，匹配任意一组非空 `filter` 表达式的节点只测一次。测速时会去掉每项前后的空白并忽略空项，所有表达式都为空时检查全部节点。组内成员排序仍按原始表达式处理。新一轮检查与上一轮结束至少间隔 1 秒，期间更新订阅或手动触发整个订阅的检查都不会重复请求。需要立即查看新节点的测速结果时，可在冷却结束后调用 `GET /providers/proxies/{name}/healthcheck`。
 

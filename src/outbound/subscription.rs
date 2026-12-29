@@ -1,4 +1,8 @@
-use std::{borrow::Cow, collections::HashMap, io};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    io,
+};
 
 use serde_json::{Map, Value, json};
 
@@ -7,7 +11,11 @@ use crate::go_url::{self, Url};
 use super::disguise;
 
 fn decode(value: &str, url_safe: bool) -> Option<String> {
-    let bytes = crate::go_base64::RAW_STD
+    String::from_utf8(decode_bytes(value, url_safe)?).ok()
+}
+
+fn decode_bytes(value: &str, url_safe: bool) -> Option<Vec<u8>> {
+    crate::go_base64::RAW_STD
         .decode(value)
         .or_else(|_| crate::go_base64::STD.decode(value))
         .or_else(|error| {
@@ -19,14 +27,14 @@ fn decode(value: &str, url_safe: bool) -> Option<String> {
                 Err(error)
             }
         })
-        .ok()?;
-    String::from_utf8(bytes).ok()
+        .ok()
 }
 
 pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
     let decoded = decode(contents, false);
     let text = decoded.as_deref().unwrap_or(contents);
     let mut names = HashMap::<String, usize>::new();
+    let mut taken = HashSet::<String>::new();
     let mut nodes = Vec::new();
     for line in text.split('\n') {
         let line = line.trim_end_matches([' ', '\r']);
@@ -53,13 +61,21 @@ pub(super) fn parse(contents: &str) -> io::Result<Vec<Value>> {
             };
             // `uniqueName`: a rejected link that already took its name still counts.
             let count = names.entry(name.clone()).or_default();
-            let unique = if *count == 0 {
-                name
-            } else {
-                format!("{name}-{count:02}")
+            // 固定版只按原名计数，生成的名称可能与别的节点重名，后一个会被丢弃（#2931）。
+            // 这里继续往后编号，直到名称没人用过。
+            let unique = loop {
+                let unique = if *count == 0 {
+                    name.clone()
+                } else {
+                    format!("{name}-{count:02}")
+                };
+                *count += 1;
+                if !taken.contains(&unique) {
+                    break unique;
+                }
             };
-            *count += 1;
             if let Some(mut node) = node {
+                taken.insert(unique.clone());
                 node.insert("name".into(), unique.into());
                 nodes.push(Value::Object(node));
             }
@@ -194,8 +210,9 @@ fn convert_link(
     ports: Option<&str>,
 ) -> Option<Map<String, Value>> {
     if scheme == "ss" && parsed.port().is_empty() {
-        // The reference decodes the legacy whole-link form with unpadded standard Base64 only.
-        let decoded = crate::go_base64::RAW_STD.decode(&parsed.host).ok()?;
+        // The reference decodes the legacy whole-link form with unpadded standard Base64 only and
+        // drops links that are padded or URL-safe (#3649).
+        let decoded = decode_bytes(&parsed.host, true)?;
         parsed = Url::parse(&format!("ss://{}", String::from_utf8_lossy(&decoded)))?;
     }
     if scheme == "vless"
@@ -615,7 +632,12 @@ fn parse_trojan(url: &Url, node: &mut Map<String, Value>) {
     match network.as_str() {
         "ws" | "httpupgrade" => {
             node.insert("network".into(), "ws".into());
-            let headers = json!({"User-Agent": disguise::user_agent()});
+            let mut headers = json!({"User-Agent": disguise::user_agent()});
+            // 固定版忽略 `host`，经 CDN 的节点会用错虚拟主机（#3674）。
+            let host = query("host");
+            if !host.is_empty() {
+                headers["Host"] = host.into_owned().into();
+            }
             let options =
                 websocket_options(&query("path"), headers, network == "httpupgrade", None, "");
             node.insert("ws-opts".into(), options);
@@ -1170,5 +1192,58 @@ mod tests {
         assert_eq!(nodes[0]["ports"], "11000-11005,12000");
         assert_eq!(nodes[1]["port"], "443");
         assert!(nodes[1].get("ports").is_none());
+    }
+
+    fn names(links: &[&str]) -> Vec<String> {
+        parse(&links.join("\n"))
+            .unwrap()
+            .iter()
+            .map(|node| node["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn generated_names_do_not_collide_with_explicit_ones() {
+        let link = |name: &str| format!("socks5://h.test:1080#{name}");
+        let (a, first) = (link("A"), link("A-01"));
+        assert_eq!(names(&[&a, &a, &a]), ["A", "A-01", "A-02"]);
+        assert_eq!(
+            names(&[&a, &a, &first, &first]),
+            ["A", "A-01", "A-01-01", "A-01-02"]
+        );
+        assert_eq!(names(&[&first, &a, &a]), ["A-01", "A", "A-02"]);
+        // 取名后才发现无效的链接仍占用一次计数，但不占用名称。
+        assert_eq!(
+            names(&["vmess://id@h.test#A", &a, &first]),
+            ["A-01", "A-01-01"]
+        );
+    }
+
+    #[test]
+    fn trojan_websocket_links_keep_the_host() {
+        for network in ["ws", "httpupgrade"] {
+            let nodes = parse(&format!(
+                "trojan://pw@h.test:443?type={network}&host=cdn.test#A\n\
+                 trojan://pw@h.test:443?type={network}#B"
+            ))
+            .unwrap();
+            assert_eq!(nodes[0]["ws-opts"]["headers"]["Host"], "cdn.test");
+            assert!(nodes[1]["ws-opts"]["headers"].get("Host").is_none());
+        }
+    }
+
+    #[test]
+    fn legacy_shadowsocks_links_accept_padding_and_the_url_safe_alphabet() {
+        for encoded in [
+            "YWVzLTEyOC1nY206cHdAaC50ZXN0OjgzODg",
+            "YWVzLTEyOC1nY206cHdAaC50ZXN0OjgzODg=",
+            "YWVzLTEyOC1nY206fnB-QGgudGVzdDo4Mzg4",
+        ] {
+            let nodes = parse(&format!("ss://{encoded}#A")).unwrap();
+            assert_eq!(nodes[0]["cipher"], "aes-128-gcm");
+            assert_eq!(nodes[0]["server"], "h.test");
+            assert_eq!(nodes[0]["port"], "8388");
+        }
+        assert!(parse("ss://abc!#A").is_err());
     }
 }

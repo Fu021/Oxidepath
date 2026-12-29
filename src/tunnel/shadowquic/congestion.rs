@@ -2,13 +2,11 @@
 //! exchange can switch that connection to BBR or a paced Brutal sender.
 use std::{
     any::Any,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
+use portable_atomic::AtomicU64;
 use quinn_jls::{
     Connection, TransportConfig,
     congestion::{

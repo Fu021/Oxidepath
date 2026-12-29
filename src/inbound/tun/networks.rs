@@ -4,7 +4,9 @@ use ipnet::IpNet;
 
 use super::Config;
 
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub(super) const DEFAULT_TABLE: u32 = 2022;
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub(super) const DEFAULT_PRIORITY: u32 = 9000;
 pub(super) const PRIORITY_SPAN: u32 = 10;
 const MAX_UID: u32 = u32::MAX - 1;
@@ -19,6 +21,9 @@ pub(super) fn routed(config: &Config, ipv4: bool) -> Vec<IpNet> {
         .collect::<Vec<_>>();
     if networks.is_empty() {
         networks.push(if ipv4 { "0.0.0.0/0" } else { "::/0" }.parse().unwrap());
+    } else if cfg!(target_os = "macos") {
+        // Darwin needs explicit routes for the TUN's own networks. Exclusions also apply to them.
+        networks.extend(own_networks(config).filter(|net| net.addr().is_ipv4() == ipv4));
     }
     for exclusion in &config.route_exclude_address {
         networks = networks
@@ -27,6 +32,14 @@ pub(super) fn routed(config: &Config, ipv4: bool) -> Vec<IpNet> {
             .collect();
     }
     IpNet::aggregate(&networks)
+}
+
+pub(super) fn own_networks(config: &Config) -> impl Iterator<Item = IpNet> {
+    let ipv4 = config.ipv4.iter().copied().map(IpNet::V4);
+    let ipv6 = config.ipv6.iter().copied().map(IpNet::V6);
+    ipv4.chain(ipv6)
+        .filter(|network| network.prefix_len() < network.max_prefix_len())
+        .map(|network| network.trunc())
 }
 
 pub(super) fn uid_exclusions(

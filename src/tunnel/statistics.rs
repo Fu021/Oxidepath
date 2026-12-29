@@ -6,12 +6,13 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, SystemTime},
 };
 
+use portable_atomic::AtomicU64;
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use crate::{
@@ -228,16 +229,66 @@ pub fn make_id() -> String {
     id
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn resident_memory() -> Option<u64> {
     let stat = std::fs::read_to_string("/proc/self/statm").ok()?;
     let pages: u64 = stat.split_ascii_whitespace().nth(1)?.parse().ok()?;
     pages.checked_mul(rustix::param::page_size() as u64)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn resident_memory() -> Option<u64> {
-    None
+    // SAFETY: all-zero is a valid value, and the call writes at most `size` bytes.
+    unsafe {
+        let mut usage: libc::proc_taskinfo = std::mem::zeroed();
+        let size = std::mem::size_of_val(&usage) as libc::c_int;
+        let written = libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&raw mut usage).cast(),
+            size,
+        );
+        (written == size).then_some(usage.pti_resident_size)
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+fn resident_memory() -> Option<u64> {
+    // SAFETY: all-zero is a valid value, and the call writes at most `size` bytes.
+    unsafe {
+        let query = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_PID,
+            libc::getpid(),
+        ];
+        let mut process: libc::kinfo_proc = std::mem::zeroed();
+        let mut size = std::mem::size_of_val(&process);
+        let result = libc::sysctl(
+            query.as_ptr(),
+            query.len() as _,
+            (&raw mut process).cast(),
+            &mut size,
+            std::ptr::null(),
+            0,
+        );
+        let page = u64::try_from(libc::sysconf(libc::_SC_PAGESIZE)).ok()?;
+        (result == 0).then_some(process.ki_rssize as u64 * page)
+    }
+}
+
+#[cfg(windows)]
+fn resident_memory() -> Option<u64> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+    let mut usage = PROCESS_MEMORY_COUNTERS::default();
+    let size = std::mem::size_of_val(&usage) as u32;
+    // SAFETY: the structure has the size passed along.
+    let found = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut usage, size) };
+    (found != 0).then_some(usage.WorkingSetSize as u64)
 }
 
 fn log_source(source: SocketAddr, owner: Option<&Owner>) -> String {

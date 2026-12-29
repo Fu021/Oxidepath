@@ -4,7 +4,7 @@ use hickory_proto::op::Message;
 use quinn::{Connection, Endpoint, TransportConfig, VarInt, crypto::rustls::QuicClientConfig};
 use tokio::sync::Mutex;
 
-use crate::{outbound::quic_dns_config, tunnel::quic};
+use crate::{egress::network_generation, outbound::quic_dns_config, tunnel::quic};
 
 use super::{MAX_DNS_PACKET, encrypted::EncryptedTarget, parse_response, route::Dialer};
 
@@ -15,6 +15,7 @@ const QUIC_INTERNAL_ERROR: VarInt = VarInt::from_u32(1);
 struct ActiveConnection {
     _endpoint: Endpoint,
     connection: Connection,
+    network: usize,
 }
 
 pub(crate) struct QuicServer {
@@ -140,16 +141,19 @@ impl QuicServer {
         let mut guard = self.active.lock().await;
         if let Some(active) = guard.as_ref()
             && active.connection.close_reason().is_none()
+            && active.network == network_generation()
         {
             return Ok((active.connection.clone(), true));
         }
         if let Some(stale) = guard.take() {
             stale.connection.close(QUIC_NO_ERROR, b"");
         }
+        let network = network_generation();
         let (endpoint, connection) = open().await?;
         *guard = Some(ActiveConnection {
             _endpoint: endpoint,
             connection: connection.clone(),
+            network,
         });
         Ok((connection, false))
     }

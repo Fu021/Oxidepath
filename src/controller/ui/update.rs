@@ -201,7 +201,12 @@ fn entry_path(root: &Path, name: &Path) -> io::Result<PathBuf> {
     let mut path = root.to_owned();
     for component in name.components() {
         match component {
-            Component::Normal(value) => path.push(value),
+            // Windows would take the part before a colon for a drive and leave the directory.
+            Component::Normal(value)
+                if !cfg!(windows) || !value.to_string_lossy().contains(':') =>
+            {
+                path.push(value);
+            }
             Component::CurDir => {}
             Component::ParentDir if path != root => {
                 path.pop();

@@ -4,14 +4,12 @@ use std::{
     io,
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, RwLock, atomic::Ordering},
 };
 
 use ipnet::IpNet;
 use maxminddb::{PathElement, Reader};
+use portable_atomic::AtomicU64;
 use serde::Deserialize;
 
 use super::{Contents, Fields, Loader, find_group, read_database};

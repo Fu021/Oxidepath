@@ -509,14 +509,12 @@ impl ShadowsocksAssociation {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn oversized_datagram(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(libc::EMSGSIZE)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn oversized_datagram(_: &io::Error) -> bool {
-    false
+    #[cfg(unix)]
+    use libc::EMSGSIZE;
+    #[cfg(windows)]
+    use windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE as EMSGSIZE;
+    error.raw_os_error() == Some(EMSGSIZE)
 }
 
 pub(crate) struct LegacyAssociation {

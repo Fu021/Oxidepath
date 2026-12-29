@@ -7,11 +7,12 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
+use portable_atomic::AtomicU64;
 use rand::Rng;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, split},

@@ -14,7 +14,7 @@ pub(super) fn count(configured: i64) -> io::Result<usize> {
     // A configuration must not be able to spawn an unbounded number of tasks.
     match configured {
         0 => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             if let Ok(set) = rustix::thread::sched_getaffinity(None)
                 && set.count() > 0
             {

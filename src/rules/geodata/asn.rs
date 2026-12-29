@@ -5,11 +5,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
 use maxminddb::{PathElement, Reader};
+use portable_atomic::AtomicU64;
 
 use super::{Contents, Loader, read_database};
 

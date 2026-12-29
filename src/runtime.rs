@@ -51,12 +51,27 @@ pub struct Scripts {
     pub post_down: Option<String>,
 }
 
-/// mihomo's `cmd.ExecShell`: `sh -c`, with the combined output in errors.
+/// mihomo's `cmd.ExecShell`: `sh -c`, or `cmd.exe /C` on Windows, with the combined output in errors.
 async fn shell(script: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&script)
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = std::process::Command::new("sh");
+            command.arg("-c").arg(&script);
+            command
+        };
+        #[cfg(windows)]
+        let mut command = {
+            use std::os::windows::process::CommandExt;
+            let mut command = std::process::Command::new("cmd.exe");
+            // With /S the interpreter only drops the outer quotes and keeps those of the script.
+            command
+                .args(["/S", "/C"])
+                .raw_arg(format!("\"{script}\""))
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            command
+        };
+        let output = command
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|error| error.to_string())?;
@@ -91,8 +106,24 @@ pub async fn run(
         };
         (shutdown, signal(SignalKind::hangup())?)
     };
-    #[cfg(not(unix))]
-    let shutdown = std::future::pending::<()>();
+    #[cfg(windows)]
+    let shutdown = {
+        use tokio::signal::windows;
+        let mut interrupt = windows::ctrl_c()?;
+        let mut terminate = windows::ctrl_break()?;
+        let mut close = windows::ctrl_close()?;
+        let mut logoff = windows::ctrl_logoff()?;
+        let mut system = windows::ctrl_shutdown()?;
+        async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+                _ = close.recv() => {}
+                _ = logoff.recv() => {}
+                _ = system.recv() => {}
+            }
+        }
+    };
     tokio::pin!(shutdown);
     let startup_tcp = TcpOptions::default();
     let tcp_controller = Servers::bind_tcp(&config, startup_tcp).await;
@@ -185,7 +216,6 @@ pub async fn run(
     ticker.abort();
     releases.abort();
     drop(controllers);
-    #[cfg(target_os = "linux")]
     {
         let mut services = runtime.services.lock().await;
         if let Some(service) = services.tun.take() {
@@ -366,30 +396,24 @@ struct Services {
     legacy_orphans: Vec<(Arc<str>, Arc<NamedListener>)>,
     inbounds: HashMap<Binding, InboundService>,
     tunnels: HashMap<Tunnel, TunnelService>,
-    #[cfg(target_os = "linux")]
     tun: Option<TunService>,
-    #[cfg(target_os = "linux")]
     named_tuns: HashMap<Arc<str>, NamedTunService>,
     dns: Option<(dns::ListenAddress, Vec<JoinHandle<()>>)>,
     providers: JoinSet<()>,
 }
 
-#[cfg(target_os = "linux")]
 struct TunService {
     config: crate::inbound::tun::Config,
-    device: Option<String>,
     stop: CancellationToken,
     task: JoinHandle<()>,
 }
 
-#[cfg(target_os = "linux")]
 struct NamedTunService {
     proxy: String,
     rule: String,
     service: TunService,
 }
 
-#[cfg(target_os = "linux")]
 impl TunService {
     async fn stop(self) {
         self.stop.cancel();
@@ -443,7 +467,6 @@ pub struct Runtime {
     /// 控制器回显的地理数据自动更新开关与间隔。mihomo 在订阅全部加载后才写入，客户端可据此判断配置已生效。
     geo_updates: std::sync::Mutex<(bool, i64)>,
     /// 运行中的顶层 TUN 网卡名，供控制器回显。
-    #[cfg(target_os = "linux")]
     tun_device: std::sync::Mutex<Option<String>>,
     ntp: std::sync::Mutex<Option<ntp::Service>>,
     pub(crate) storage: Arc<Store>,
@@ -454,7 +477,6 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    #[cfg(target_os = "linux")]
     pub(crate) fn tun_device(&self) -> Option<String> {
         self.tun_device.lock().unwrap().clone()
     }
@@ -480,9 +502,7 @@ impl Runtime {
                 legacy_orphans: Vec::new(),
                 inbounds: HashMap::new(),
                 tunnels: HashMap::new(),
-                #[cfg(target_os = "linux")]
                 tun: None,
-                #[cfg(target_os = "linux")]
                 named_tuns: HashMap::new(),
                 dns: None,
                 providers: JoinSet::new(),
@@ -491,7 +511,6 @@ impl Runtime {
             provider_updates: Arc::default(),
             ui_updates: Mutex::default(),
             geo_updates: std::sync::Mutex::default(),
-            #[cfg(target_os = "linux")]
             tun_device: std::sync::Mutex::default(),
             ntp: std::sync::Mutex::default(),
             storage,
@@ -519,6 +538,13 @@ impl Runtime {
         {
             let _loading = LoadingGuard::begin(&snapshot.loading);
             snapshot.initialize_providers().await;
+            // 规则集加载前，引用它的 DNS 分流规则不会命中。固定版把那时的结果一直缓存到
+            // 过期（#2780、#3293），这里加载完就清掉。
+            if !snapshot.config.rule_providers.is_empty()
+                && let (Some(resolver), Some(dns)) = (&snapshot.resolver, &snapshot.config.dns)
+            {
+                resolver.clear_cache(dns);
+            }
         }
         self.watch_providers(&mut *self.services.lock().await, snapshot);
         *self.geo_updates.lock().unwrap() = (
@@ -611,7 +637,6 @@ impl Runtime {
                 .settings
                 .patched(std::mem::take(&mut patch.legacy));
             pending.extend(bind_legacy(&mut services, config, &runtime.directory, legacy).await);
-            #[cfg(target_os = "linux")]
             if let Some(tun_patch) = patch.tun.take() {
                 let next = config.tun.read().unwrap().patched(tun_patch);
                 match next {
@@ -862,7 +887,6 @@ impl Runtime {
         let config = &snapshot.config;
         self.replace_dns(services, config).await;
         self.replace_tunnels(services).await;
-        #[cfg(target_os = "linux")]
         self.replace_tun(services).await;
         services.providers = JoinSet::new();
     }
@@ -1082,7 +1106,6 @@ impl Runtime {
         }
     }
 
-    #[cfg(target_os = "linux")]
     async fn replace_tun(self: &Arc<Self>, services: &mut Services) {
         let snapshot = self.snapshot();
         let tun = snapshot.config.tun.read().unwrap().clone();
@@ -1091,13 +1114,10 @@ impl Runtime {
             if let Some(service) = services.tun.take() {
                 service.stop().await;
             }
+            *self.tun_device.lock().unwrap() = None;
             if let Some(config) = config {
                 services.tun = self.start_tun(config, &snapshot, None);
             }
-            *self.tun_device.lock().unwrap() = services
-                .tun
-                .as_ref()
-                .and_then(|service| service.device.clone());
         }
         let stale = services
             .named_tuns
@@ -1147,7 +1167,18 @@ impl Runtime {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    fn report_tun(&self, bound: &crate::inbound::tun::Bound, listener: Option<&str>) {
+        let address = bound.address();
+        let message = match listener {
+            Some(name) => format!("Tun[{name}] proxy listening at: {address}"),
+            None => {
+                *self.tun_device.lock().unwrap() = bound.device_name().ok();
+                format!("[TUN] Tun adapter listening at: {address}")
+            }
+        };
+        logging::print(LogLevel::Info, &message);
+    }
+
     fn start_tun(
         self: &Arc<Self>,
         config: &crate::inbound::tun::Config,
@@ -1156,37 +1187,42 @@ impl Runtime {
     ) -> Option<TunService> {
         match crate::inbound::tun::bind(config, &snapshot.config.rule_providers) {
             Ok(bound) => {
-                let device = bound.device_name().ok();
-                logging::print(
-                    LogLevel::Info,
-                    &match &listener_name {
-                        Some(name) => {
-                            format!("Tun[{name}] proxy listening at: {}", bound.address())
-                        }
-                        None => format!("[TUN] Tun adapter listening at: {}", bound.address()),
-                    },
-                );
+                self.report_tun(&bound, listener_name.as_deref());
                 let stop = CancellationToken::new();
                 let cancelled = stop.clone();
                 let runtime = Arc::clone(self);
                 let manager = Arc::clone(&self.manager);
-                let events = self.events.clone();
+                let reopened = config.clone();
                 let task = tokio::spawn(async move {
-                    if let Err(error) = crate::inbound::tun::serve(
+                    let mut bound = bound;
+                    // The device may disappear while the system sleeps or because of another
+                    // program. Without a TUN all traffic would go out directly, so open it again.
+                    while let Err(error) = crate::inbound::tun::serve(
                         bound,
-                        runtime,
-                        manager,
-                        listener_name,
-                        cancelled,
+                        Arc::clone(&runtime),
+                        Arc::clone(&manager),
+                        listener_name.clone(),
+                        cancelled.child_token(),
                     )
                     .await
                     {
-                        let _ = events.send(RuntimeEvent::Failure(error));
+                        logging::print(
+                            LogLevel::Error,
+                            &format!("[TUN] stopped: {error}, opening it again"),
+                        );
+                        if listener_name.is_none() {
+                            *runtime.tun_device.lock().unwrap() = None;
+                        }
+                        bound = tokio::select! {
+                            biased;
+                            () = cancelled.cancelled() => return,
+                            bound = runtime.reopen_tun(&reopened) => bound,
+                        };
+                        runtime.report_tun(&bound, listener_name.as_deref());
                     }
                 });
                 Some(TunService {
                     config: config.clone(),
-                    device,
                     stop,
                     task,
                 })
@@ -1200,6 +1236,24 @@ impl Runtime {
                     },
                 );
                 None
+            }
+        }
+    }
+
+    async fn reopen_tun(&self, config: &crate::inbound::tun::Config) -> crate::inbound::tun::Bound {
+        let mut reported = false;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            match crate::inbound::tun::bind(config, &self.snapshot().config.rule_providers) {
+                Ok(bound) => return bound,
+                Err(error) if !reported => {
+                    logging::print(
+                        LogLevel::Error,
+                        &format!("Start TUN listening error: {error}"),
+                    );
+                    reported = true;
+                }
+                Err(_) => {}
             }
         }
     }
@@ -1619,12 +1673,15 @@ pub(crate) fn bind_marked_socket(
     tcp_options: TcpOptions,
 ) -> io::Result<Socket> {
     let socket = listener_socket(address, kind, tcp_options)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if mark != 0 {
         socket.set_mark(mark)?;
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = mark;
+    if kind == Type::DGRAM {
+        crate::egress::ignore_unreachable_peers(&socket2::SockRef::from(&socket));
+    }
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
     Ok(socket)

@@ -254,7 +254,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn direct_socket(&self) -> Option<&Io> {
         if self.write_mode != Mode::Direct || !self.outgoing.is_empty() || self.switch_after_flush {
             return None;
@@ -271,7 +271,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
         (!wants_write).then_some(socket)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn direct_read_socket(&self) -> Option<&Io> {
         let record = match &self.tls {
             OuterStream::ClientTls(tls) => match tls.as_ref() {
@@ -289,7 +289,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Stream<Io> {
             .then_some(&record.socket)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn continues_tls(&self) -> bool {
         self.read_mode == Mode::Tls || self.write_mode == Mode::Tls
     }

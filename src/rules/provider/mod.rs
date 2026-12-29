@@ -733,7 +733,16 @@ impl Store {
         if let Some(root) = &self.root {
             ensure_no_symlinks(root, &self.path).await?;
         }
+        #[cfg(not(windows))]
         let file = fs::File::open(&self.path).await?.into_std().await;
+        // Windows refuses to change the time of a file that is only open for reading.
+        #[cfg(windows)]
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .await?
+            .into_std()
+            .await;
         file.set_modified(SystemTime::now())
     }
 }

@@ -127,14 +127,12 @@ enum Token {
 
 pub(crate) enum RawListener {
     Standard(Box<StandardListener>),
-    #[cfg(target_os = "linux")]
     Tun(Box<super::tun::RawNamedTun>),
 }
 
 impl<'de> Deserialize<'de> for RawListener {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut value = serde_json::Value::deserialize(deserializer)?;
-        #[cfg(target_os = "linux")]
         if value.get("type").and_then(serde_json::Value::as_str) == Some("tun") {
             structure::listener(&mut value, false).map_err(serde::de::Error::custom)?;
             let tun = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
@@ -281,7 +279,6 @@ pub(crate) struct NamedListener {
     pub(crate) protocol: Protocol,
     udp: bool,
     pub(crate) tunnels: Vec<Tunnel>,
-    #[cfg(target_os = "linux")]
     pub(crate) tun: Option<super::tun::Config>,
     /// A setting mihomo only rejects when the listener starts, so `-t` still passes.
     pub(crate) start_error: Option<String>,
@@ -322,7 +319,6 @@ impl NamedListener {
     fn parse(raw: RawListener, directory: &Path) -> Result<Self, String> {
         let mut raw = match raw {
             RawListener::Standard(standard) => *standard,
-            #[cfg(target_os = "linux")]
             RawListener::Tun(tun) => return Self::parse_tun(*tun),
         };
         let address = match raw.listen.as_deref().filter(|listen| !listen.is_empty()) {
@@ -1198,14 +1194,12 @@ impl NamedListener {
                 || udp_only
                 || protocol.supports_udp() && raw.udp.unwrap_or(default_udp),
             tunnels: Vec::new(),
-            #[cfg(target_os = "linux")]
             tun: None,
             start_error,
             start_warnings: Vec::new(),
         })
     }
 
-    #[cfg(target_os = "linux")]
     fn parse_tun(raw: super::tun::RawNamedTun) -> Result<Self, String> {
         let name: Arc<str> = raw.name.clone().into();
         let proxy = raw.proxy.clone();
@@ -1297,7 +1291,6 @@ impl NamedListener {
             protocol: Protocol::Mixed,
             udp: false,
             tunnels,
-            #[cfg(target_os = "linux")]
             tun: None,
             start_error,
             start_warnings,
@@ -1330,16 +1323,12 @@ impl NamedListener {
     }
 
     pub(crate) fn same_binding(&self, other: &Self) -> bool {
-        #[cfg(target_os = "linux")]
-        let same_tun = self.tun == other.tun;
-        #[cfg(not(target_os = "linux"))]
-        let same_tun = true;
         self.bindings().eq(other.bindings())
             && self.proxy == other.proxy
             && self.rule == other.rule
             && self.users == other.users
             && self.tls.is_some() == other.tls.is_some()
-            && same_tun
+            && self.tun == other.tun
     }
 
     pub(crate) fn same_realm(&self, previous: &Self) -> bool {

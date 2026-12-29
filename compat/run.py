@@ -37,7 +37,7 @@ from provider_group_cases import exercise_provider_group_changes
 from provider_health_cases import exercise_provider_health_batch, exercise_provider_health_refresh
 from asn_cases import exercise_asn
 from assets import cached_archive, verify_archive
-from observations import same_value
+from observations import candidate_baseline, same_value
 from datagram_socket_cases import exercise_datagram_socket_options
 from dial_families_cases import exercise_dial_families
 from dial_retry_cases import exercise_dial_retry
@@ -1755,8 +1755,8 @@ def main():
                 compare({key: value for key, value in golden.items() if key.startswith(args.subset + "-")}, observed, "reference")
                 print(f"Reference repeated consistently on {len(observed)} {args.subset} scenarios.")
             if args.candidate:
-                compare(observed, observe(args.candidate.resolve()), "candidate")
-                print(f"Candidate matches reference on {len(observed)} {args.subset} scenarios.")
+                compare(candidate_baseline(observed), observe(args.candidate.resolve()), "candidate")
+                print(f"Candidate passed {len(observed)} {args.subset} scenarios.")
                 if args.subset == "named-switch":
                     verify_partial_removal(args.candidate.resolve(), reference, running_process)
                     print("Confirmed both partial listeners close on removal in the candidate only.")
@@ -1796,10 +1796,10 @@ def main():
         if args.candidate:
             candidate = args.candidate.resolve()
             compare(
-                observed, exercise(candidate, mrs, reference, fixture, doq_fixture, doh_h2_fixture, hysteria_v1, wireguard_fixture),
+                candidate_baseline(observed), exercise(candidate, mrs, reference, fixture, doq_fixture, doh_h2_fixture, hysteria_v1, wireguard_fixture),
                 "candidate",
             )
-            print(f"Candidate matches reference on {len(observed)} scenarios.")
+            print(f"Candidate passed {len(observed)} scenarios.")
             verify_http_interop(candidate, reference)
             verify_http_interop(reference, candidate)
             print("HTTP CONNECT interoperation matches in both directions.")

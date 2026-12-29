@@ -35,7 +35,7 @@ impl<Io> Opening<Io> {
     }
 
     /// 请求头已全部交给内层连接时返回内层连接，供绕过本层的快速路径使用。
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn opened(&mut self) -> Option<&mut Io> {
         (self.state == State::Open).then_some(&mut self.stream)
     }

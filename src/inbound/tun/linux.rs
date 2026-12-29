@@ -1,6 +1,6 @@
 use std::io;
 
-use tun_rs::AsyncDevice;
+pub(super) use tun_rs::AsyncDevice;
 
 use super::Config;
 
@@ -17,20 +17,7 @@ pub(super) fn name(device: &AsyncDevice) -> io::Result<String> {
 
 #[cfg(target_os = "android")]
 pub(super) fn name(device: &AsyncDevice) -> io::Result<String> {
-    // SAFETY: all-zero is a valid value, and the kernel only writes the request in the call.
-    let request = unsafe {
-        let mut request: libc::ifreq = std::mem::zeroed();
-        let descriptor = std::os::fd::AsRawFd::as_raw_fd(device);
-        if libc::ioctl(descriptor, libc::TUNGETIFF as _, &raw mut request) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        request
-    };
-    let name = request.ifr_name.iter().map(|&byte| byte as u8);
-    Ok(
-        String::from_utf8_lossy(&name.take_while(|&byte| byte != 0).collect::<Vec<_>>())
-            .into_owned(),
-    )
+    super::descriptor::name(std::os::fd::AsRawFd::as_raw_fd(device))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -58,11 +45,8 @@ pub(super) fn open(config: &Config, name: &str, mtu: u16) -> io::Result<AsyncDev
 
     use crate::netlink;
 
-    let provided = i32::try_from(config.extra.file_descriptor).unwrap_or_default();
-    if provided > 0 {
-        // The caller handed the descriptor over to this process, like `VpnService` does.
-        // SAFETY: the configuration names an open TUN descriptor that nothing else uses.
-        return unsafe { AsyncDevice::from_fd(provided) };
+    if let Some(device) = super::descriptor::open(config.extra.file_descriptor)? {
+        return Ok(device);
     }
     // SAFETY: the path is NUL-terminated, and the new descriptor has no other owner.
     let device = unsafe {

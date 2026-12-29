@@ -52,11 +52,19 @@ use crate::{
 };
 use fake_ip_filter::{Filter, FilterMode};
 use hosts::{HostValue, Hosts};
+pub(crate) use upstream::{ExcludedSystemServers, exclude_system_servers};
 pub(crate) use upstream::{
     HttpServer as DohServer, QuicServer as DoqServer, TlsServer as DotServer, UpstreamWrapper,
     exchange_frame, first_response, parse_datagram, proxy_datagram_exchange,
 };
 use upstream::{RawFallbackFilter, RawPolicy, Upstreams};
+
+#[cfg(unix)]
+use libc::{EAFNOSUPPORT as NO_FAMILY, EPROTONOSUPPORT as NO_PROTOCOL};
+#[cfg(windows)]
+use windows_sys::Win32::Networking::WinSock::{
+    WSAEAFNOSUPPORT as NO_FAMILY, WSAEPROTONOSUPPORT as NO_PROTOCOL,
+};
 
 /// Whether the last applied `dns` section used `/etc/hosts`, which stays in force once a reload
 /// disables that section.
@@ -239,13 +247,7 @@ impl ListenAddress {
         let unavailable = matches!(
             error.kind(),
             io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
-        );
-        #[cfg(unix)]
-        let unavailable = unavailable
-            || matches!(
-                error.raw_os_error(),
-                Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
-            );
+        ) || matches!(error.raw_os_error(), Some(NO_FAMILY | NO_PROTOCOL));
         if self.address.is_ipv6() && self.address.ip().is_unspecified() && unavailable {
             bind((Ipv4Addr::UNSPECIFIED, self.address.port()).into())
         } else {
@@ -273,6 +275,10 @@ struct FakeIpConfig {
 }
 
 impl RawDnsConfig {
+    pub(crate) fn clear_fake_ip_range6(&mut self) {
+        self.fake_ip_range6.clear();
+    }
+
     pub(crate) fn enabled(&self) -> bool {
         self.enable
     }
@@ -296,7 +302,6 @@ impl RawDnsConfig {
         })
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn tun_address(&self) -> Result<std::net::Ipv4Addr, String> {
         match self.fake_ip_range.parse::<IpNet>() {
             Ok(IpNet::V4(network)) => Ok(network.addr()),
@@ -818,6 +823,8 @@ pub(crate) struct QueryCache(Arc<Mutex<Queries>>);
 struct Queries {
     answers: LruCache<CacheKey, Cached>,
     flights: HashMap<CacheKey, Flight>,
+    /// 清空前的查询仍要应答原来的调用者，但不能再影响新查询和缓存。
+    generation: u64,
 }
 
 type Outcome = Option<Result<Message, (io::ErrorKind, String)>>;
@@ -832,11 +839,15 @@ impl QueryCache {
         Self(Arc::new(Mutex::new(Queries {
             answers: LruCache::new(capacity),
             flights: HashMap::new(),
+            generation: 0,
         })))
     }
 
     fn clear(&self) {
-        self.0.lock().unwrap().answers.clear();
+        let mut queries = self.0.lock().unwrap();
+        queries.answers.clear();
+        queries.flights.clear();
+        queries.generation = queries.generation.wrapping_add(1);
     }
 
     /// Answers from the cache or exchanges the request. Callers asking the same question share
@@ -911,6 +922,7 @@ impl QueryCache {
             flight.shared = true;
             return flight.outcome.clone();
         }
+        let generation = queries.generation;
         let (mut sender, outcome) = queries.start(&key);
         drop(queries);
         let queries = Arc::clone(&self.0);
@@ -924,14 +936,18 @@ impl QueryCache {
                 let result = exchange(Arc::clone(&request)).await;
                 let next = {
                     let mut queries = queries.lock().unwrap();
-                    if let Ok(response) = &result {
-                        queries.store(&key, response);
+                    if queries.generation != generation {
+                        None
+                    } else {
+                        let shared = queries
+                            .flights
+                            .remove(&key)
+                            .is_some_and(|flight| flight.shared);
+                        if let Ok(response) = &result {
+                            queries.store(&key, response);
+                        }
+                        (result.is_err() && !shared && !retried).then(|| queries.start(&key).0)
                     }
-                    let shared = queries
-                        .flights
-                        .remove(&key)
-                        .is_some_and(|flight| flight.shared);
-                    (result.is_err() && !shared && !retried).then(|| queries.start(&key).0)
                 };
                 sender.send_replace(Some(
                     result.map_err(|error| (error.kind(), error.to_string())),
@@ -2348,6 +2364,87 @@ mod tests {
         assert!(fresh.answers[0].ttl > 1);
         assert_eq!(built.load(Ordering::Relaxed), 1);
     }
+
+    #[tokio::test]
+    async fn an_exchange_running_while_the_cache_is_cleared_is_not_cached() {
+        use std::sync::atomic::AtomicUsize;
+        let (cache, request) = cache_fixture();
+        let built = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&built);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let released = Arc::clone(&gate);
+        let exchange = move |request: Arc<Message>| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let released = Arc::clone(&released);
+            async move {
+                released.notified().await;
+                Ok(answer(&request))
+            }
+        };
+        let mut first = std::pin::pin!(cache.query(&request, exchange.clone()));
+        assert!(first.as_mut().now_or_never().is_none());
+        cache.clear();
+        gate.notify_one();
+        assert_eq!(first.await.unwrap().answers.len(), 1);
+        for _ in 0..2 {
+            gate.notify_one();
+            let reply = cache.query(&request, exchange.clone()).await.unwrap();
+            assert_eq!(reply.answers.len(), 1);
+        }
+        assert_eq!(built.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn clearing_the_cache_separates_overlapping_queries_of_the_same_name() {
+        use tokio::sync::Notify;
+
+        let paused = |gate: &Arc<Notify>, fail: bool| {
+            let gate = Arc::clone(gate);
+            move |request: Arc<Message>| {
+                let gate = Arc::clone(&gate);
+                async move {
+                    gate.notified().await;
+                    if fail {
+                        return Err(deadline_exceeded());
+                    }
+                    Ok(answer(&request))
+                }
+            }
+        };
+        for fail in [false, true] {
+            let (cache, request) = cache_fixture();
+            let current = || {
+                cache
+                    .0
+                    .lock()
+                    .unwrap()
+                    .flights
+                    .values()
+                    .next()
+                    .unwrap()
+                    .outcome
+                    .clone()
+            };
+            let old = Arc::new(Notify::new());
+            let mut first = std::pin::pin!(cache.query(&request, paused(&old, fail)));
+            assert!(first.as_mut().now_or_never().is_none());
+            cache.clear();
+
+            let new = Arc::new(Notify::new());
+            let mut second = std::pin::pin!(cache.query(&request, paused(&new, false)));
+            assert!(second.as_mut().now_or_never().is_none());
+            let active = current();
+            old.notify_one();
+            assert_eq!(first.await.is_err(), fail);
+            assert!(second.as_mut().now_or_never().is_none());
+            assert!(cache.0.lock().unwrap().answers.is_empty());
+            assert!(current().same_channel(&active));
+            new.notify_one();
+            assert_eq!(second.await.unwrap().answers.len(), 1);
+            assert_eq!(cache.0.lock().unwrap().answers.len(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn an_immediate_dns_answer_still_dispatches_the_query_to_every_server() {
         let (_, request) = cache_fixture();

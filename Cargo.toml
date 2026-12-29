@@ -54,6 +54,7 @@ des = "0.9"
 easytier-core = { git = "https://github.com/EasyTier/EasyTier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, features = ["aes-gcm", "management", "proxy-smoltcp-stack", "tcp-hole-punch"] }
 easytier-proto = { git = "https://github.com/EasyTier/EasyTier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, features = ["core"] }
 ed25519-dalek = "3"
+etherparse = "0.16"
 flate2 = "1"
 futures-util = "0.3"
 granit-parser = { version = "2.0", default-features = false, features = ["std", "error_messages"] }
@@ -78,9 +79,11 @@ kcp = "0.6"
 md5-digest = { package = "md-5", version = "0.10" }
 md5 = "0.8"
 ml-kem = { version = "0.3.7", default-features = false }
+netstack-smoltcp = "=0.2.4"
 pem = "4"
 percent-encoding = "2"
 poly1305 = "0.8"
+portable-atomic = "1"
 psl = "=2.1.261"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-jls = { version = "0.4.1", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
@@ -125,12 +128,39 @@ zstd = { version = "0.14", default-features = false }
 yamux = "0.13.10"
 tokio_smux = "0.2.0"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-etherparse = "0.16"
-libc = "0.2"
-netstack-smoltcp = "=0.2.4"
-rustix = { version = "1.1", features = ["net", "param", "pipe", "thread"] }
+# 没有 64 位原子指令的系统要改用带锁的实现，该依赖自身只识别其中一部分。
+# FreeBSD 与 mihomo 一样没有 TUN。
+[target.'cfg(not(target_os = "freebsd"))'.dependencies]
 tun-rs = { version = "=2.8.13", features = ["async_tokio"] }
+
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+atomic-shim = { version = "0.2", features = ["mutex"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1.1", features = ["net", "param", "pipe", "thread"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+system-configuration = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Rpc",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [patch.crates-io]
 boringtun = { path = "vendor/boringtun" }

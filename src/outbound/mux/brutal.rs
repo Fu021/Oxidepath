@@ -42,11 +42,12 @@ pub(super) async fn capture<T>(
         .await
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn enable(socket: &Socket, rate: u64) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     const TCP_BRUTAL_PARAMS: libc::c_int = 23301;
-    socket.set_tcp_congestion(b"brutal").map_err(|error| {
+    rustix::net::sockopt::set_tcp_congestion(socket, "brutal").map_err(|error| {
+        let error = io::Error::from(error);
         let message = match error.kind() {
             io::ErrorKind::NotFound => "no such file or directory".to_owned(),
             _ => error.to_string(),
@@ -76,7 +77,7 @@ fn enable(socket: &Socket, rate: u64) -> Result<(), String> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn enable(_socket: &Socket, _rate: u64) -> Result<(), String> {
     Err("TCP Brutal is only supported on Linux".into())
 }

@@ -96,7 +96,6 @@ struct RawConfig {
     #[serde(deserialize_with = "raw_list")]
     listeners: Vec<serde_json::Value>,
     tunnels: Vec<RawTunnel>,
-    #[cfg(target_os = "linux")]
     tun: crate::inbound::tun::RawTun,
     find_process_mode: FindMode,
     allow_lan: bool,
@@ -166,8 +165,7 @@ struct RawConfig {
     iptables: crate::iptables::Settings,
     #[serde(rename = "clash-for-android")]
     _clash_for_android: RawClashForAndroid,
-    #[serde(rename = "external-controller-pipe")]
-    _external_controller_pipe: String,
+    external_controller_pipe: String,
 }
 
 // mihomo accepts these sections on every platform. Oxidepath parses them
@@ -223,6 +221,23 @@ fn configure_quic((gso, ecn): (bool, bool)) {
 pub(crate) const DEFAULT_USER_AGENT: &str = "clash.meta/v1.19.35";
 
 /// A boolean where null reads as `false`.
+/// Like mihomo, does without IPv6 in the TUN and in fake-ip if no interface has a public address.
+/// Assigning one could fail, and applications would prefer addresses that lead nowhere.
+fn system_has_ipv6() -> bool {
+    let skip = std::env::var("SKIP_SYSTEM_IPV6_CHECK")
+        .is_ok_and(|value| matches!(value.as_str(), "1" | "t" | "T" | "TRUE" | "true" | "True"));
+    // The tests have to give the same results on every machine.
+    if skip || cfg!(test) {
+        return true;
+    }
+    let networks = crate::egress::interface_networks();
+    // Some versions of Android do not tell.
+    networks.is_empty()
+        || networks.iter().any(|(_, network)| {
+            network.addr().is_ipv6() && crate::dns::is_unicast(network.addr().to_canonical())
+        })
+}
+
 fn yaml_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
 }
@@ -323,7 +338,6 @@ pub struct Config {
     pub(crate) ntp: crate::ntp::Settings,
     pub(crate) iptables: crate::iptables::Plan,
     pub(crate) tunnels: Vec<Tunnel>,
-    #[cfg(target_os = "linux")]
     pub(crate) tun: RwLock<crate::inbound::tun::Config>,
     pub inbound: Access,
     pub(crate) inbound_tcp: TcpOptions,
@@ -333,6 +347,8 @@ pub struct Config {
     pub controller: Option<String>,
     pub(crate) controller_tls: Option<crate::controller::tls::Endpoint>,
     pub(crate) controller_unix: Option<PathBuf>,
+    /// Only used on Windows, as in mihomo.
+    pub(crate) controller_pipe: String,
     pub(crate) controller_routing_mark: u32,
     pub(crate) controller_cors: CorsSettings,
     pub(crate) controller_doh: String,
@@ -381,7 +397,6 @@ pub struct SettingsPatch {
     pub(crate) listeners: ListenerPatch,
     #[serde(flatten)]
     pub(crate) legacy: legacy::Patch,
-    #[cfg(target_os = "linux")]
     pub(crate) tun: Option<crate::inbound::tun::Patch>,
     mode: Option<Mode>,
     find_process_mode: Option<FindMode>,
@@ -397,6 +412,7 @@ pub(crate) struct ControllerOverrides {
     pub address: Option<String>,
     pub tls_address: Option<String>,
     pub unix_path: Option<PathBuf>,
+    pub pipe: Option<String>,
     pub ui_path: Option<PathBuf>,
     pub routing_mark: Option<i64>,
     pub secret: Option<String>,
@@ -424,6 +440,9 @@ impl Config {
                 raw.external_controller_unix
                     .clone_from(&overrides.unix_path);
             }
+            if let Some(pipe) = &overrides.pipe {
+                raw.external_controller_pipe.clone_from(pipe);
+            }
             if let Some(secret) = &overrides.secret {
                 raw.secret.clone_from(secret);
             }
@@ -441,7 +460,7 @@ impl Config {
     }
 
     fn from_raw(
-        raw: RawConfig,
+        mut raw: RawConfig,
         directory: &Path,
         geodata: Geodata,
     ) -> Result<Self, Box<dyn Error>> {
@@ -548,6 +567,10 @@ impl Config {
         let sniffer = raw.sniffer.parse(sources)?;
         let sniffing = sniffer.enabled;
         let ipv6 = raw.ipv6.unwrap_or(true);
+        let system_ipv6 = ipv6 && system_has_ipv6();
+        if !system_ipv6 {
+            raw.dns.clear_fake_ip_range6();
+        }
         let controller = (!raw.external_controller.is_empty()).then_some(raw.external_controller);
         let controller_ui = crate::controller::ui::configured_path(
             directory,
@@ -575,12 +598,8 @@ impl Config {
             .collect::<Vec<_>>();
         named_tunnels.sort_by(|left, right| left.name.cmp(&right.name));
         tunnels.extend(named_tunnels);
-        #[cfg(target_os = "linux")]
-        let tun = raw.tun.parse(&raw.dns, ipv6)?;
-        #[cfg(target_os = "linux")]
+        let tun = raw.tun.parse(&raw.dns, system_ipv6)?;
         let tun_enabled = tun.enable;
-        #[cfg(not(target_os = "linux"))]
-        let tun_enabled = false;
         let iptables = crate::iptables::Plan::new(
             raw.iptables,
             raw.tproxy_port,
@@ -619,7 +638,6 @@ impl Config {
                 orphans: Vec::new(),
             }),
             tunnels,
-            #[cfg(target_os = "linux")]
             tun: RwLock::new(tun),
             inbound,
             sniffer,
@@ -633,6 +651,11 @@ impl Config {
                     material: raw.tls,
                 }
             }),
+            controller_pipe: if cfg!(windows) {
+                raw.external_controller_pipe
+            } else {
+                String::new()
+            },
             controller_unix: raw
                 .external_controller_unix
                 .filter(|path| !path.as_os_str().is_empty())

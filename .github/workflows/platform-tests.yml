@@ -99,9 +99,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/rust
+        id: rust
         with:
           patch: ${{ inputs.patch }}
+      - name: Clippy
+        shell: bash
+        run: |
+          rustup component add clippy
+          cargo clippy --locked --all-targets -- -D warnings
       - name: Test
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
         run: cargo test --locked --no-fail-fast
 
   host:

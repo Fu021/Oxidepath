@@ -66,7 +66,11 @@ impl Servers {
         runtime: &Arc<Runtime>,
         manager: &Arc<Manager>,
     ) {
-        if tcp.is_none() && config.controller_tls.is_none() && config.controller_unix.is_none() {
+        if tcp.is_none()
+            && config.controller_tls.is_none()
+            && config.controller_unix.is_none()
+            && config.controller_pipe.is_empty()
+        {
             return;
         }
         let router = super::router(Arc::clone(runtime), Arc::clone(manager));
@@ -107,6 +111,30 @@ impl Servers {
                         ),
                     );
                 }
+            }
+        }
+        #[cfg(windows)]
+        if !config.controller_pipe.is_empty() {
+            let path = &config.controller_pipe;
+            // Go strings compare exactly, so the prefix is case-sensitive.
+            let bound = if path.starts_with(r"\\.\pipe\") {
+                super::pipe::bind(path).map_err(|error| error.to_string())
+            } else {
+                Err(r#"windows namedpipe must start with "\\.\pipe\""#.to_owned())
+            };
+            match bound {
+                Ok(listener) => {
+                    logging::print(
+                        LogLevel::Info,
+                        &format!("RESTful API pipe listening at: {path}"),
+                    );
+                    let service = super::endpoint(router.clone(), Arc::clone(&config), false);
+                    self.spawn(listener, service, None);
+                }
+                Err(error) => logging::print(
+                    LogLevel::Error,
+                    &format!("External controller pipe listen error: {error}"),
+                ),
             }
         }
         #[cfg(unix)]

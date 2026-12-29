@@ -485,6 +485,11 @@ impl Connection {
         }
         // The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
         let min_mtu = Ord::min(self.config.min_mtu, self.path.current_mtu());
+        if self.state.is_handshake() && self.pto_count > 1 {
+            // Unlike quic-go, which repeats full datagrams, assume from the second timeout on that
+            // the path cannot carry them. Until then the handshake looks the same.
+            segment_size = segment_size.min(min_mtu.into());
+        }
 
         if let Some(challenge) = self.send_path_challenge(now, buf) {
             return Some(challenge);

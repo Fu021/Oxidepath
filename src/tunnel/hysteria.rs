@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod faketcp;
 mod hop;
 mod obfs;
@@ -139,7 +139,7 @@ impl Dialer {
         relay: Option<Arc<dyn AsyncUdpSocket>>,
     ) -> io::Result<Session> {
         let supported = matches!(self.protocol.as_str(), "udp" | "wechat-video")
-            || self.protocol == FAKE_TCP && cfg!(target_os = "linux");
+            || self.protocol == FAKE_TCP && cfg!(any(target_os = "linux", target_os = "android"));
         if !supported {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -175,7 +175,7 @@ impl Dialer {
             None => quic::endpoint_config(self.dialing.socket_options()),
         };
         let mut socket = match relay {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             _ if self.protocol == FAKE_TCP => {
                 faketcp::open(address, self.dialing.socket_options()).await?
             }

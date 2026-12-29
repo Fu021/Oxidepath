@@ -3,7 +3,8 @@
 固定版用 Go 的 `net/url` 解析分享链接，解析失败的行被跳过。用例覆盖主机名中的非 ASCII 字符与
 百分号转义、端口的前导零、超出范围与非数字、IPv6 与区域标识、用户信息中的非法字符、片段的转义、
 控制字符、路径与查询、前后空白及多个冒号，以及 SSR 链接查询串中的 `;` 与无效转义。
-XHTTP 链接的 `extra` 另测多层嵌套的 JSON，订阅内容不能让进程退出。每条链接放在单独的文件订阅中，记录控制器列出的节点名；
+XHTTP 链接的 `extra` 另测多层嵌套的 JSON，订阅内容不能让进程退出。整段 Base64 的旧式
+Shadowsocks 链接另测填充与 URL 安全字母表。每条链接放在单独的文件订阅中，记录控制器列出的节点名；
 SOCKS 链接没有片段时节点名取自 `主机:端口`，可以直接看出解析结果。
 """
 
@@ -22,6 +23,9 @@ from controller_cases import LOOPBACK, SECRET, request  # noqa: E402
 from reload_cases import available_ports, wait_for_controller  # noqa: E402
 
 EXPECTED = Path(__file__).resolve().parent / "share_link_url_expected.json"
+# 固定版的整段 Base64 旧式 Shadowsocks 链接只认不带填充的标准字母表，其余被跳过（#3649）。Oxidepath 都接受，
+# 原因见兼容性矩阵。
+KEPT = {name: [[name, "Shadowsocks"]] for name in ("ss-legacy-padded", "ss-legacy-url-safe")}
 
 
 def ssr(query):
@@ -78,6 +82,9 @@ LINKS = {
     "ssr-semicolon": ssr("remarks=UjE&x=a;b"),
     "ssr-bad-escape": ssr("remarks=UjE&x=%zz"),
     "ssr-large-port": "ssr://" + base64.urlsafe_b64encode(b"h.test:70000:origin:aes-128-cfb:plain:cHc/?remarks=UjI").decode().rstrip("="),
+    "ss-legacy-plain": "ss://YWVzLTEyOC1nY206cHdAaC50ZXN0OjgzODg#ss-legacy-plain",
+    "ss-legacy-padded": "ss://YWVzLTEyOC1nY206cHdAaC50ZXN0OjgzODg=#ss-legacy-padded",
+    "ss-legacy-url-safe": "ss://YWVzLTEyOC1nY206fnB-QGgudGVzdDo4Mzg4#ss-legacy-url-safe",
     "xhttp-extra-nested": nested_extra(2),
     "xhttp-extra-deep": nested_extra(200),
 }
@@ -124,7 +131,7 @@ def main():
                     json.dumps(observed, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8",
                 )
         if args.candidate is not None:
-            expected = json.loads(EXPECTED.read_text(encoding="utf-8"))
+            expected = json.loads(EXPECTED.read_text(encoding="utf-8")) | KEPT
             actual = json.loads(json.dumps(exercise(args.candidate.resolve())))
             failures = [key for key in expected.keys() | actual.keys() if actual.get(key) != expected.get(key)]
             for key in sorted(failures):

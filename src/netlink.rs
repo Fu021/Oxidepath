@@ -45,6 +45,12 @@ const RTNH_F_LINKDOWN: u32 = 16;
 pub(crate) const MAIN_TABLE: u32 = 254;
 
 const FIB_RULE_INVERT: u32 = 2;
+const FR_ACT_TO_TBL: u8 = 1;
+
+/// The bits of the marks of Android that name a network, and the one that a VPN app sets on its
+/// own sockets to keep them out of its VPN.
+const ANDROID_NETWORK_MASK: u32 = 0xffff;
+pub(crate) const ANDROID_PROTECTED: u32 = 0x20000;
 const ATTEMPTS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +117,8 @@ pub(crate) struct Rule {
     pub to: Option<IpNet>,
     pub input: Option<String>,
     pub mark: Option<u32>,
+    /// The bits of the mark to compare, all of them if there is only a mark.
+    pub mask: Option<u32>,
     pub port: Option<u16>,
     pub uids: Option<(u32, u32)>,
     pub suppress_prefix: Option<u32>,
@@ -409,10 +417,87 @@ pub(crate) fn rule_priorities(family: Family) -> io::Result<Vec<u32>> {
     })
 }
 
+/// What a policy rule of Android says about the network it leads to.
+struct NetworkRule {
+    mask: u32,
+    uids: bool,
+    table: u32,
+}
+
+/// The network that Android currently uses by default.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct AndroidNetwork {
+    /// Every network has a table of its own. The main table stays empty.
+    pub table: Option<u32>,
+    /// Whether an app provides a VPN.
+    pub vpn: bool,
+}
+
+impl AndroidNetwork {
+    /// The rules have to be in the order of their priorities.
+    fn select(rules: impl IntoIterator<Item = NetworkRule>, use_vpn: bool) -> Self {
+        let mut network = Self::default();
+        for rule in rules {
+            if rule.mask == ANDROID_PROTECTED && rule.uids {
+                network.vpn = true;
+                // A rule without a table only blocks apps while their VPN is not connected.
+                if use_vpn && rule.table != 0 {
+                    network.table = Some(rule.table);
+                    break;
+                }
+            } else if rule.mask == ANDROID_NETWORK_MASK && rule.table != 0 {
+                network.table = Some(rule.table);
+                break;
+            }
+        }
+        network
+    }
+}
+
+pub(crate) fn android_network() -> io::Result<AndroidNetwork> {
+    let mut rules = network_rules(Family::V4)?;
+    rules.extend(network_rules(Family::V6)?);
+    Ok(AndroidNetwork::select(rules, uses_android_vpn()))
+}
+
+/// Whether to leave through the VPN of another app, which mihomo does unless told otherwise.
+pub(crate) fn uses_android_vpn() -> bool {
+    !std::env::var("DISABLE_OVERRIDE_ANDROID_VPN")
+        .is_ok_and(|value| matches!(value.as_str(), "1" | "t" | "T" | "TRUE" | "true" | "True"))
+}
+
+fn network_rules(family: Family) -> io::Result<Vec<NetworkRule>> {
+    let mut header = [0; 12];
+    header[0] = family.number();
+    Request::new(RTM_GETRULE, NLM_F_DUMP, &header).dump(|data| {
+        let (header, rest) = data.split_first_chunk::<12>()?;
+        if header[0] != family.number() {
+            return None;
+        }
+        let mut rule = NetworkRule {
+            mask: 0,
+            uids: false,
+            table: u32::from(header[4]),
+        };
+        for (kind, value) in attributes(rest) {
+            match kind {
+                15 => rule.table = number(value)?,
+                16 => rule.mask = number(value)?,
+                20 => rule.uids = true,
+                _ => {}
+            }
+        }
+        if header[7] != FR_ACT_TO_TBL {
+            rule.table = 0;
+        }
+        Some(rule)
+    })
+}
+
 impl Rule {
     fn request(&self, kind: u16, flags: u16, family: Family) -> Request {
         let (action, table) = match self.action {
-            Action::Lookup(table) => (1, table),
+            Action::Lookup(table) => (FR_ACT_TO_TBL, table),
             Action::Goto(_) => (2, 0),
             Action::Nop => (3, 0),
             Action::Unreachable => (7, 0),
@@ -444,6 +529,9 @@ impl Rule {
         }
         if let Some(mark) = self.mark {
             request.number(10, mark);
+        }
+        if let Some(mask) = self.mask {
+            request.number(16, mask);
         }
         if table != 0 {
             request.number(15, table);
@@ -563,6 +651,28 @@ mod tests {
     }
 
     #[test]
+    fn selects_the_table_of_the_current_android_network() {
+        let select = |rules: &[(u32, bool, u32)], use_vpn| {
+            let rules = rules
+                .iter()
+                .map(|&(mask, uids, table)| NetworkRule { mask, uids, table });
+            let network = AndroidNetwork::select(rules, use_vpn);
+            (network.table, network.vpn)
+        };
+        let wifi = (0xffff, false, 1021);
+        let vpn = (0x20000, true, 1035);
+        assert_eq!(select(&[(0, false, 255), wifi], true), (Some(1021), false));
+        assert_eq!(select(&[vpn, wifi], true), (Some(1035), true));
+        assert_eq!(select(&[vpn, wifi], false), (Some(1021), true));
+        // Our own rule has no UIDs, and one that blocks apps without a VPN has no table.
+        let own = (0x20000, false, 0);
+        assert_eq!(select(&[own, wifi], true), (Some(1021), false));
+        let blocking = (0x20000, true, 0);
+        assert_eq!(select(&[blocking, wifi], true), (Some(1021), true));
+        assert_eq!(select(&[(0, false, 254)], true), (None, false));
+    }
+
+    #[test]
     fn encodes_rule_selectors_as_the_kernel_expects() {
         let rule = Rule {
             priority: 9001,
@@ -571,6 +681,7 @@ mod tests {
             port: Some(53),
             suppress_prefix: Some(0),
             input: Some("lo".into()),
+            mask: Some(ANDROID_PROTECTED),
             ..Rule::default()
         };
         let request = rule.request(RTM_NEWRULE, 0, Family::V4);
@@ -582,6 +693,8 @@ mod tests {
         assert!(attributes.contains(&(6, &9001u32.to_ne_bytes())));
         assert!(attributes.contains(&(15, &2022u32.to_ne_bytes())));
         assert!(attributes.contains(&(14, &[0; 4])));
+        assert!(attributes.contains(&(16, &ANDROID_PROTECTED.to_ne_bytes())));
+        assert!(attributes.iter().all(|(kind, _)| *kind != 10));
         assert!(attributes.contains(&(3, b"lo\0")));
         assert!(attributes.contains(&(24, &[53u16.to_ne_bytes(), 53u16.to_ne_bytes()].concat())));
     }

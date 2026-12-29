@@ -755,7 +755,7 @@ impl AsyncRead for UnpaddedStream {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl UnpaddedStream {
     pub(crate) fn reality_tcp(
         &mut self,

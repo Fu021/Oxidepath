@@ -184,7 +184,6 @@ impl Session {
         if kind == Some(server::TCP_REQUEST)
             && let Some(user) = self.user.get()
         {
-            // 应答随首段数据一起发出。
             let stream = Raw::new(send, reader, server::accepted);
             return forward_tcp(stream, &self.peer, &self.snapshot, &self.manager, user).await;
         }
@@ -235,9 +234,12 @@ async fn forward_tcp(
     user: &str,
 ) -> io::Result<()> {
     let target = server::read_tcp(&mut stream).await?;
+    // 官方客户端收到应答才让应用发数据。固定版把应答留到目标有数据时再发，由客户端先说话的
+    // 协议因此一直等待（#3706）。这里拨通就应答，嗅探要等客户端数据时提前到拨号之前。
     if crate::tunnel::uot::Version::for_host(&target.host).is_some()
         || peer.mux_padding(&target).is_some()
     {
+        stream.greet().await?;
         return uot::dispatch(
             stream,
             target,
@@ -247,6 +249,14 @@ async fn forward_tcp(
             (INBOUND_TYPE, user),
         )
         .await;
+    }
+    let config = &snapshot.config;
+    let resolver = snapshot.resolver.as_deref();
+    if config
+        .sniffer
+        .awaits_client(&target, peer.source.ip(), config, resolver)
+    {
+        stream.greet().await?;
     }
     let mut prefix = Vec::new();
     let origin = peer
@@ -259,6 +269,9 @@ async fn forward_tcp(
             &mut prefix,
         )
         .await?;
+    if !crate::tunnel::is_rejected(&origin.stream) {
+        stream.greet().await?;
+    }
     relay_opened(&mut stream, origin, &prefix).await
 }
 

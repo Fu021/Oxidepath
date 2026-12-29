@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     pin::pin,
-    sync::{Mutex, RwLock},
+    sync::{Mutex, OnceLock, RwLock},
     time::Duration,
 };
 
@@ -17,8 +17,9 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     sync::Notify,
-    time::{self, Instant, MissedTickBehavior, timeout},
+    time::{self, Instant, MissedTickBehavior, error::Elapsed, timeout},
 };
 use tokio_util::either::Either;
 use url::{Position, Url};
@@ -277,18 +278,12 @@ impl Probe<'_> {
         let result = if self.timeout.is_zero() {
             Err(ProbeError::Timeout)
         } else {
-            match timeout(self.timeout, http_head(snapshot, &member, self.url)).await {
-                Ok(Ok((status, second))) => {
-                    let elapsed = second
-                        .unwrap_or(start)
-                        .elapsed()
-                        .as_millis()
-                        .clamp(1, u16::MAX.into()) as u16;
-                    Ok((elapsed, self.expected.matches(status)))
-                }
-                Ok(Err(_)) => Err(ProbeError::Failed),
-                Err(_) => Err(ProbeError::Timeout),
-            }
+            let first = OnceLock::new();
+            let head = http_head(snapshot, &member, self.url, start, &first);
+            settle(timeout(self.timeout, head).await, &first).map(|(status, delay)| {
+                let delay = delay.as_millis().clamp(1, u16::MAX.into()) as u16;
+                (delay, self.expected.matches(status))
+            })
         };
         let (delay, expected) = result.as_ref().copied().unwrap_or_default();
         let outbounds = &snapshot.config.outbounds;
@@ -356,13 +351,32 @@ impl Probe<'_> {
     }
 }
 
-/// Sends the probe HEAD request. With `unified-delay`, a second request on the
-/// same connection is timed instead, and its start instant is returned.
+/// 一次应答的状态码和延迟。
+type Measured = (u16, Duration);
+
+/// 首次请求有应答就说明节点可用。`unified-delay` 的第二次请求出错或等到超时，改用首次的延迟。
+/// 固定版此时把等待第二次请求的时间也算进延迟，结果接近测速时限（#3612）。
+fn settle(
+    result: Result<io::Result<Measured>, Elapsed>,
+    first: &OnceLock<Measured>,
+) -> Result<Measured, ProbeError> {
+    match (result, first.get()) {
+        (Ok(Ok(measured)), _) => Ok(measured),
+        (_, Some(measured)) => Ok(*measured),
+        (Ok(Err(_)), None) => Err(ProbeError::Failed),
+        (Err(_), None) => Err(ProbeError::Timeout),
+    }
+}
+
+/// Sends the probe HEAD request and measures it from `start`. With `unified-delay`,
+/// a second request on the same connection is timed instead.
 async fn http_head(
     snapshot: &Snapshot,
     member: &Member<'_>,
     url: &str,
-) -> io::Result<(u16, Option<Instant>)> {
+    start: Instant,
+    first: &OnceLock<Measured>,
+) -> io::Result<Measured> {
     let url = Url::parse(url).map_err(invalid)?;
     let tls = match url.scheme() {
         "http" => false,
@@ -406,7 +420,7 @@ async fn http_head(
             .body(Empty::<Bytes>::new())
             .map_err(invalid)
     };
-    let first = request()?;
+    let initial = request()?;
     let (stream, _) = dial_policy(
         &policy,
         &target,
@@ -419,20 +433,32 @@ async fn http_head(
     } else {
         Either::Left(Quiet::new(stream))
     };
+    let repeat = snapshot.config.unified_delay.then_some(request);
+    exchange(stream, initial, repeat, start, first).await
+}
+
+/// 在已建立的连接上发出首次请求，把结果记入 `first`。有 `repeat` 时再请求一次，改用第二次的延迟。
+async fn exchange(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    initial: Request<Empty<Bytes>>,
+    repeat: Option<impl Fn() -> io::Result<Request<Empty<Bytes>>>>,
+    start: Instant,
+    first: &OnceLock<Measured>,
+) -> io::Result<Measured> {
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await
         .map_err(io::Error::other)?;
-    let unified = snapshot.config.unified_delay;
     let mut exchange = pin!(async move {
         let status = sender
-            .send_request(first)
+            .send_request(initial)
             .await
             .map_err(io::Error::other)?
             .status()
             .as_u16();
-        if !unified {
-            return Ok((status, None));
-        }
+        let measured = *first.get_or_init(|| (status, start.elapsed()));
+        let Some(request) = repeat else {
+            return Ok(measured);
+        };
         let second = Instant::now();
         let repeated = async {
             sender.ready().await.map_err(io::Error::other)?;
@@ -442,13 +468,83 @@ async fn http_head(
                 .map_err(io::Error::other)
         };
         Ok(match repeated.await {
-            Ok(response) => (response.status().as_u16(), Some(second)),
-            Err(_) => (status, None),
+            Ok(response) => (response.status().as_u16(), second.elapsed()),
+            Err(_) => measured,
         })
     });
     tokio::select! {
         biased;
         result = &mut exchange => result,
         _ = connection => exchange.await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_millis(500);
+
+    /// 源站只应答前 `answers` 次请求，之后按 `close` 关闭连接或一直不回复。
+    async fn probe(answers: usize, close: bool, unified: bool) -> Result<Measured, ProbeError> {
+        let (client, server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut server = BufReader::new(server);
+            let mut line = String::new();
+            for _ in 0..answers {
+                loop {
+                    line.clear();
+                    if server.read_line(&mut line).await.unwrap() == 0 {
+                        return;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                time::sleep(Duration::from_millis(50)).await;
+                let reply = b"HTTP/1.1 204 No Content\r\n\r\n";
+                server.write_all(reply).await.unwrap();
+            }
+            if !close {
+                std::future::pending::<()>().await;
+            }
+        });
+        let request = || {
+            Request::head("/")
+                .body(Empty::<Bytes>::new())
+                .map_err(invalid)
+        };
+        let first = OnceLock::new();
+        let run = exchange(
+            client,
+            request().unwrap(),
+            unified.then_some(request),
+            Instant::now(),
+            &first,
+        );
+        settle(timeout(LIMIT, run).await, &first)
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_second_request_keeps_the_first_delay() {
+        for close in [false, true] {
+            let Ok((status, delay)) = probe(1, close, true).await else {
+                panic!("the first reply was dropped");
+            };
+            assert_eq!(status, 204);
+            assert!(delay >= Duration::from_millis(50) && delay < LIMIT);
+        }
+        assert!(probe(2, false, true).await.is_ok());
+        assert!(probe(1, false, false).await.is_ok());
+        assert!(matches!(
+            probe(0, false, true).await,
+            Err(ProbeError::Timeout)
+        ));
+        assert!(matches!(
+            probe(0, true, true).await,
+            Err(ProbeError::Failed)
+        ));
     }
 }

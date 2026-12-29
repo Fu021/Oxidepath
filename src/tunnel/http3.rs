@@ -658,7 +658,7 @@ impl Drop for Body {
     }
 }
 
-/// 一条未经 HTTP/3 分帧的双向流，首次写出时先发出 `greeting` 给出的内容。
+/// 一条未经 HTTP/3 分帧的双向流。`greeting` 给出的内容由 `greet` 发出，没有调用时与首段数据同行。
 pub(crate) struct Raw {
     send: SendStream,
     reader: Reader,
@@ -674,6 +674,14 @@ impl Raw {
             greeting: Some(greeting),
             head: Bytes::new(),
         }
+    }
+
+    /// 不等首段数据，立即发出开头的内容。
+    pub(crate) async fn greet(&mut self) -> io::Result<()> {
+        if let Some(greeting) = self.greeting.take() {
+            self.head = greeting().into();
+        }
+        poll_fn(|cx| poll_head(&mut self.send, &mut self.head, cx)).await
     }
 }
 
@@ -818,5 +826,50 @@ mod tests {
         ] {
             assert_eq!(check_settings(payload).is_ok(), valid, "{payload:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn raw_streams_can_greet_before_any_data() {
+        use quinn::{ClientConfig, Endpoint, ServerConfig};
+        use tokio::io::AsyncWriteExt;
+        use tokio_rustls::rustls::{RootCertStore, pki_types::PrivatePkcs8KeyDer};
+
+        let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let certificate = pair.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der());
+        let config = ServerConfig::with_single_cert(vec![certificate.clone()], key.into()).unwrap();
+        let address = "127.0.0.1:0".parse().unwrap();
+        let server = Endpoint::server(config, address).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let mut client = Endpoint::client(address).unwrap();
+        let config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        client.set_default_client_config(config);
+
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let (near, far) = tokio::join!(connecting, async { server.accept().await.unwrap().await });
+        let (near, far) = (near.unwrap(), far.unwrap());
+        let (mut request, mut reply) = near.open_bi().await.unwrap();
+        request.write_all(b"request").await.unwrap();
+        let (send, receive) = far.accept_bi().await.unwrap();
+        let mut stream = Raw::new(send, Reader::new(receive), || b"accepted".to_vec());
+
+        let mut buffer = [0; 8];
+        stream.greet().await.unwrap();
+        // 对端在应答到达前不会发送数据，此时必须已经能读到。
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reply.read_exact(&mut buffer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buffer, b"accepted");
+        stream.greet().await.unwrap();
+        stream.write_all(b"payload.").await.unwrap();
+        reply.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(&buffer, b"payload.");
     }
 }

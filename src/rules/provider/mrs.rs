@@ -182,7 +182,7 @@ impl IpRanges {
 
     /// Sorted ranges with overlaps joined, for consumers such as nftables
     /// that reject overlapping intervals.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn normalized(&self) -> Vec<RangeInclusive<IpAddr>> {
         let mut ranges: Vec<_> = self
             .0

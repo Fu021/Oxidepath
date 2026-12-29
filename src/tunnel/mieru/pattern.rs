@@ -260,7 +260,18 @@ pub(crate) fn fixed_int(n: i64, hint: &str) -> i64 {
 
 /// A seed stable for this host, like mieru's `rng.FixedIntVH`.
 fn host_seed() -> i64 {
+    #[cfg(target_os = "linux")]
     let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let host = {
+        let mut name = [0u8; 256];
+        // SAFETY: the name takes up at most the given size, and the last byte stays zero.
+        unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
+        let length = name.iter().position(|byte| *byte == 0).unwrap_or(0);
+        String::from_utf8_lossy(&name[..length]).into_owned()
+    };
+    #[cfg(windows)]
+    let host = std::env::var("COMPUTERNAME").unwrap_or_default();
     fixed_int(
         i64::from(i32::MAX),
         &format!("oxidepath-mieru:{}", host.trim()),

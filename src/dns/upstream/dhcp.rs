@@ -203,7 +203,7 @@ async fn discover(name: &str) -> io::Result<Vec<SocketAddr>> {
     socket
         .send_to(
             &discovery(transaction, &hardware),
-            SocketAddr::from((Ipv4Addr::BROADCAST, 67)),
+            SocketAddr::from((interface::broadcast(name)?, 67)),
         )
         .await?;
     let mut buffer = vec![0; 1500];
@@ -222,113 +222,192 @@ async fn discover(name: &str) -> io::Result<Vec<SocketAddr>> {
     }
 }
 
-#[cfg(target_os = "linux")]
 mod interface {
-    use std::{ffi::CStr, io, net::Ipv4Addr};
+    use std::{io, net::Ipv4Addr};
 
-    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, Type};
     use tokio::net::UdpSocket;
 
-    fn with_addresses<T>(
-        name: &str,
-        mut visit: impl FnMut(&libc::ifaddrs) -> Option<T>,
-    ) -> io::Result<Option<T>> {
+    use crate::egress;
+
+    fn not_found(name: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("interface {name} not found"),
+        )
+    }
+
+    pub(super) fn ipv4(name: &str) -> io::Result<Ipv4Addr> {
+        egress::interface_networks()
+            .into_iter()
+            .filter(|(device, _)| device == name)
+            .find_map(|(_, network)| match network.addr() {
+                std::net::IpAddr::V4(address) => Some(address),
+                std::net::IpAddr::V6(_) => None,
+            })
+            .ok_or_else(|| {
+                if exists(name) {
+                    io::Error::new(io::ErrorKind::AddrNotAvailable, "no IPv4 address")
+                } else {
+                    not_found(name)
+                }
+            })
+    }
+
+    #[cfg(unix)]
+    fn exists(name: &str) -> bool {
+        // SAFETY: 名称以 NUL 结尾，调用期间有效。
+        std::ffi::CString::new(name)
+            .is_ok_and(|name| unsafe { libc::if_nametoindex(name.as_ptr()) } != 0)
+    }
+
+    #[cfg(windows)]
+    fn exists(name: &str) -> bool {
+        egress::interface_index(name).is_ok()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn hardware(name: &str) -> io::Result<Vec<u8>> {
         let mut list = std::ptr::null_mut();
         // SAFETY: getifaddrs 成功时返回的链表由 freeifaddrs 释放。
         if unsafe { libc::getifaddrs(&mut list) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut found = false;
         let mut result = None;
         let mut current = list;
         while !current.is_null() {
-            // SAFETY: current 指向 getifaddrs 返回的有效节点。
+            // SAFETY: current 指向 getifaddrs 返回的有效节点，ifa_name 以 NUL 结尾。
             let entry = unsafe { &*current };
             current = entry.ifa_next;
-            // SAFETY: ifa_name 是以 NUL 结尾的网卡名。
-            if unsafe { CStr::from_ptr(entry.ifa_name) }.to_bytes() != name.as_bytes() {
+            let device = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) };
+            if device.to_bytes() != name.as_bytes() {
                 continue;
             }
-            found = true;
-            if result.is_none() {
-                result = visit(entry);
-            }
+            // SAFETY: 地址指针来自同一节点，可能为空。
+            let address = unsafe { link_address(entry.ifa_addr) };
+            result = result.or(address);
         }
         // SAFETY: list 由上面的 getifaddrs 分配。
         unsafe { libc::freeifaddrs(list) };
-        if !found {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("interface {name} not found"),
-            ));
+        match result {
+            None if !exists(name) => Err(not_found(name)),
+            result => Ok(result.unwrap_or_default()),
         }
-        Ok(result)
     }
 
-    pub(super) fn ipv4(name: &str) -> io::Result<Ipv4Addr> {
-        with_addresses(name, |entry| {
-            let address = entry.ifa_addr;
-            // SAFETY: 地址族为 AF_INET 时 ifa_addr 指向 sockaddr_in。
-            (!address.is_null() && i32::from(unsafe { (*address).sa_family }) == libc::AF_INET)
-                .then(|| {
-                    let address = unsafe { &*address.cast::<libc::sockaddr_in>() };
-                    Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr))
-                })
-        })?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no IPv4 address"))
+    /// # Safety
+    ///
+    /// `address` 为空，或指向与其地址族相符的结构。
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn link_address(address: *const libc::sockaddr) -> Option<Vec<u8>> {
+        // SAFETY: 地址族为 AF_PACKET 时指向 sockaddr_ll。
+        unsafe {
+            if address.is_null() || i32::from((*address).sa_family) != libc::AF_PACKET {
+                return None;
+            }
+            let link = &*address.cast::<libc::sockaddr_ll>();
+            Some(link.sll_addr[..usize::from(link.sll_halen).min(8)].to_vec())
+        }
     }
 
+    /// # Safety
+    ///
+    /// `address` 为空，或指向与其地址族相符的结构。
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    unsafe fn link_address(address: *const libc::sockaddr) -> Option<Vec<u8>> {
+        // SAFETY: 地址族为 AF_LINK 时指向 sockaddr_dl，名称之后是硬件地址，总长为 sdl_len。
+        unsafe {
+            if address.is_null() || i32::from((*address).sa_family) != libc::AF_LINK {
+                return None;
+            }
+            let link = &*address.cast::<libc::sockaddr_dl>();
+            let start =
+                std::mem::offset_of!(libc::sockaddr_dl, sdl_data) + usize::from(link.sdl_nlen);
+            let length = usize::from(link.sdl_alen).min(8);
+            let bytes = std::slice::from_raw_parts(address.cast::<u8>(), link.sdl_len.into());
+            bytes.get(start..start + length).map(<[u8]>::to_vec)
+        }
+    }
+
+    #[cfg(windows)]
     pub(super) fn hardware(name: &str) -> io::Result<Vec<u8>> {
-        Ok(with_addresses(name, |entry| {
-            let address = entry.ifa_addr;
-            // SAFETY: 地址族为 AF_PACKET 时 ifa_addr 指向 sockaddr_ll。
-            (!address.is_null() && i32::from(unsafe { (*address).sa_family }) == libc::AF_PACKET)
-                .then(|| {
-                    let link = unsafe { &*address.cast::<libc::sockaddr_ll>() };
-                    link.sll_addr[..usize::from(link.sll_halen).min(8)].to_vec()
-                })
-        })?
-        .unwrap_or_default())
+        let mut result = None;
+        egress::adapters(0, |adapter| {
+            if egress::adapter_name(adapter) == name {
+                let length = adapter.PhysicalAddressLength.min(8) as usize;
+                result = Some(adapter.PhysicalAddress[..length].to_vec());
+            }
+        })?;
+        result.ok_or_else(|| not_found(name))
     }
 
-    /// 绑定网卡和 255.255.255.255:68，才能收到服务器广播的 OFFER。
+    /// DISCOVER 的目标地址。FreeBSD 不能绑定网卡，只能用网卡的子网广播地址指明出口，
+    /// 内核按 `IP_ONESBCAST` 改写为 255.255.255.255。
+    pub(super) fn broadcast(name: &str) -> io::Result<Ipv4Addr> {
+        if cfg!(not(target_os = "freebsd")) {
+            return Ok(Ipv4Addr::BROADCAST);
+        }
+        let address = ipv4(name)?;
+        Ok(egress::interface_networks()
+            .into_iter()
+            .find_map(|(device, network)| match network {
+                ipnet::IpNet::V4(network) if device == name && network.addr() == address => {
+                    Some(network.broadcast())
+                }
+                _ => None,
+            })
+            .unwrap_or(Ipv4Addr::BROADCAST))
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn send_to_all_ones(socket: &Socket) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        /// `netinet/in.h`，`libc` 没有定义。
+        const IP_ONESBCAST: libc::c_int = 23;
+        let enabled: libc::c_int = 1;
+        // SAFETY: 选项值是调用期间有效的整数，长度一并传入。
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                IP_ONESBCAST,
+                (&raw const enabled).cast(),
+                size_of_val(&enabled) as libc::socklen_t,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// 绑定网卡和 68 端口。Linux 须绑定广播地址才能收到服务器广播的 OFFER。BSD 则须绑定
+    /// 0.0.0.0，mihomo 在 FreeBSD 上绑定网卡地址，因此收不到 OFFER。
     pub(super) fn dhcp_socket(name: &str) -> io::Result<UdpSocket> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_reuse_address(true)?;
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        socket.set_reuse_port(true)?;
         socket.set_broadcast(true)?;
-        socket.bind_device(Some(name.as_bytes()))?;
         socket.set_nonblocking(true)?;
-        socket.bind(&SockAddr::from(std::net::SocketAddr::from((
-            Ipv4Addr::BROADCAST,
-            68,
-        ))))?;
+        let local = if cfg!(any(target_os = "linux", target_os = "android")) {
+            egress::bind_device(&SockRef::from(&socket), name)?;
+            Ipv4Addr::BROADCAST
+        } else if cfg!(target_os = "macos") {
+            egress::bind_device(&SockRef::from(&socket), name)?;
+            Ipv4Addr::UNSPECIFIED
+        } else if cfg!(target_os = "freebsd") {
+            #[cfg(target_os = "freebsd")]
+            send_to_all_ones(&socket)?;
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            // Windows 上绑定 0.0.0.0 无法选定网卡，mihomo 同样改为绑定网卡地址。
+            ipv4(name)?
+        };
+        socket.bind(&SockAddr::from(std::net::SocketAddr::from((local, 68))))?;
         UdpSocket::from_std(socket.into())
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-mod interface {
-    use std::{io, net::Ipv4Addr};
-
-    use tokio::net::UdpSocket;
-
-    fn unsupported() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "DHCP DNS is only supported on Linux",
-        )
-    }
-
-    pub(super) fn ipv4(_: &str) -> io::Result<Ipv4Addr> {
-        Err(unsupported())
-    }
-
-    pub(super) fn hardware(_: &str) -> io::Result<Vec<u8>> {
-        Err(unsupported())
-    }
-
-    pub(super) fn dhcp_socket(_: &str) -> io::Result<UdpSocket> {
-        Err(unsupported())
     }
 }
 

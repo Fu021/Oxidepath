@@ -1,6 +1,7 @@
 from collections import Counter
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import select
 import socket
@@ -166,6 +167,38 @@ def wait_for_egress(port, expected, *, target=IPV4):
             return response
         time.sleep(0.05)
     raise TimeoutError(f"TUN did not echo from {expected!r} for {target}:{port}")
+
+
+def gateway_cases(binary, settings, mixed, controller):
+    """命名 TUN 的下一地址必须仍在本前缀中，否则只指定设备。"""
+    import run
+
+    result = {}
+    for label, ipv4, ipv6 in (
+        ("next", "198.19.0.1/30", "fdfe:dcba:9877::1/126"),
+        ("single", "198.19.0.1/32", "fdfe:dcba:9877::1/128"),
+        ("last", "198.19.0.3/30", "fdfe:dcba:9877::3/126"),
+    ):
+        listener = {
+            "name": "gateway", "type": "tun", "device": DEVICE, "stack": "gvisor",
+            "inet4-address": [ipv4], "inet6-address": [ipv6], "dns-mode": "disabled",
+            "auto-route": True, "auto-detect-interface": True,
+            "route-address": ["198.51.100.0/24", "2001:db8:2::/64"],
+        }
+        config = settings | {"tun": {"enable": False}, "listeners": [listener]}
+        with run.running_service(binary, json.dumps(config), mixed):
+            wait_for_controller(controller)
+            state = wait_for_routes(2022, 9000)
+            result[f"named-gateway-{label}"] = {
+                family: values["routes"] for family, values in state.items()
+            }
+            # 固定版直接退出会留下命名 TUN 的策略规则，先卸载监听器再退出。
+            response = update(controller, payload=json.dumps(config | {"listeners": []}))
+            assert response["status"] == 204, response
+        assert routing(2022, 9000) == {
+            family: {"routes": [], "rule-priorities": []} for family in ("4", "6")
+        }
+    return result
 
 
 def route_filter_cases(binary, settings, mixed, controller):
@@ -348,6 +381,131 @@ def auto_redirect_cases(binary, settings, mixed, controller):
     return result
 
 
+def iptables_rules():
+    """The chains and rules of both tables, with the names that each program gives its chains
+    replaced by the hook that leads to them."""
+    result = {}
+    for program in ("iptables", "ip6tables"):
+        lines = []
+        for table in ("nat", "filter"):
+            output = subprocess.check_output([program, "-w", "-t", table, "-S"], text=True).splitlines()
+            names = {}
+            for line in output:
+                words = line.split()
+                if words[0] == "-A" and words[1] in ("INPUT", "FORWARD", "OUTPUT", "PREROUTING"):
+                    names[words[-1]] = f"own-{words[1]}"
+            for line in output:
+                words = [names.get(word, word) for word in line.split()]
+                if words[0] != "-P":
+                    if "--to-ports" in words:
+                        words[words.index("--to-ports") + 1] = "PORT"
+                    lines.append(f"{table} {' '.join(words)}")
+        result[program] = sorted(lines)
+    return result
+
+
+@contextmanager
+def without_nftables():
+    os.environ["DISABLE_NFTABLES"] = "1"
+    try:
+        yield
+    finally:
+        del os.environ["DISABLE_NFTABLES"]
+
+
+def wait_for_iptables(enabled=True):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        rules = iptables_rules()
+        if all(any(f"nat -A {hook} " in line for line in lines) == enabled
+               for lines in rules.values() for hook in ("PREROUTING", "OUTPUT")):
+            return rules
+        time.sleep(0.05)
+    raise TimeoutError(f"Unexpected iptables rules: {iptables_rules()}")
+
+
+def iptables_cases(binary, settings, mixed, controller):
+    """Automatic redirection on systems without nftables."""
+    import run
+
+    tun = settings["tun"] | {
+        "auto-redirect": True, "exclude-interface": ["unused0"],
+        "route-exclude-address": ["203.0.113.0/24", "2001:db8:ffff::/48"],
+    }
+    result = {}
+    with without_nftables(), network() as (port, port6), forwarded_client() as namespace:
+        with run.running_process(binary, json.dumps(settings | {"tun": tun}), mixed) as (_, process):
+            wait_for_controller(controller)
+            result["iptables-rules"] = wait_for_iptables()
+            first_redirect_tcp([], IPV4, port, controller)
+            for label, target, service in (("ipv4", IPV4, port), ("ipv6", IPV6, port6)):
+                result[f"iptables-{label}-local-tcp"] = redirect_tcp([], target, service, controller)
+                result[f"iptables-{label}-forwarded-tcp"] = redirect_tcp(namespace, target, service, controller)
+                result[f"iptables-{label}-local-udp"] = echo(target, service, "udp")
+            result["iptables-forwarded-dns"] = json.loads(subprocess.check_output([
+                *namespace, sys.executable, "-B", str(Path(__file__).resolve()),
+                "--redirect-dns", "10.92.0.1", "udp",
+            ], timeout=8))
+        assert process.returncode == 0, f"Redirect service exited with {process.returncode}"
+        result["iptables-rules-after-exit"] = wait_for_iptables(False)
+        with run.running_process(binary, json.dumps(settings | {"tun": tun}), mixed) as (_, process):
+            wait_for_controller(controller)
+            wait_for_iptables()
+            process.kill()
+            process.wait()
+        with run.running_process(binary, json.dumps(settings | {"tun": tun}), mixed) as (_, process):
+            wait_for_controller(controller)
+            assert first_redirect_tcp([], IPV4, port, controller)["egress"] == f"{EGRESS4} echo"
+            result["iptables-rules-after-kill"] = {
+                program: sum("-A PREROUTING" in line for line in lines)
+                for program, lines in wait_for_iptables().items()
+            }
+        wait_for_iptables(False)
+        for mode in ("disabled", "native", "hijack"):
+            contents = json.dumps(settings | {"tun": tun | {"dns-mode": mode}})
+            with run.running_service(binary, contents, mixed):
+                wait_for_controller(controller)
+                result[f"iptables-dns-mode-{mode}"] = [
+                    line for lines in wait_for_iptables().values() for line in lines if "--dport 53" in line
+                ]
+            wait_for_iptables(False)
+    return result
+
+
+def system_ipv6_cases(binary, settings, mixed, controller):
+    """Without a public IPv6 address on any interface the TUN and fake-ip do without IPv6."""
+    import run
+
+    listen, = available_ports(1)
+    settings = settings | {
+        "tun": {"enable": False, "inet6-address": ["fd99::1/126"]},
+        "dns": settings["dns"] | {
+            "enhanced-mode": "fake-ip", "fake-ip-range6": "fd88::/64", "listen": f"{LOOPBACK}:{listen}",
+        },
+    }
+    result = {}
+    for args in (("lo", "up"), ("probe0", "type", "dummy"), ("probe0", "up")):
+        command("ip", "link", "add" if "type" in args else "set", *args)
+    try:
+        for label, address, skip in (
+            ("none", None, "false"), ("link-local", "fe80::5/64", "false"),
+            ("skipped", None, "true"), ("public", "fd77::5/64", "false"),
+        ):
+            if address:
+                command("ip", "-6", "addr", "add", address, "dev", "probe0", "nodad")
+            with run.running_process(
+                binary, json.dumps(settings), mixed, environment={"SKIP_SYSTEM_IPV6_CHECK": skip},
+            ):
+                wait_for_controller(controller)
+                result[f"system-ipv6-{label}"] = {
+                    "tun": request(controller, "/configs")["body"]["tun"].get("inet6-address"),
+                    "answers": len(exchange_dns(None, (LOOPBACK, listen), "AAAA", "udp")["response"]["answers"]),
+                }
+    finally:
+        command("ip", "link", "del", "probe0")
+    return result
+
+
 def killed_cases(binary, settings, mixed, controller):
     """A killed service leaves its policy rules and nftables table behind; the next start takes
     over the whole priority range, including rules that other programs put there."""
@@ -516,12 +674,43 @@ def restore_cases(binary, settings, mixed, controller):
                 command("ip", "rule", "del", "pref", "9005")
                 restored(expected, services)
                 count += 1
+                # Deleting the device ends the listener, which has to come back by itself.
+                command("ip", "link", "del", DEVICE)
+                deadline = time.monotonic() + 15
+                while routing(2022, 9000) != expected[0]:
+                    assert time.monotonic() < deadline, "The deleted TUN was not opened again"
+                    time.sleep(0.05)
+                if extra:
+                    wait_for_redirect_table(initial)
+                assert not reached(*services), "Traffic bypasses the reopened TUN"
+                count += 1
                 log = (directory / "proxy.log").read_text()
                 assert "routing was removed by another program" in log, log
+                assert "opening it again" in log, log
             assert process.returncode == 0, f"Service exited with {process.returncode}"
             after = routing(2022, 9000)
             assert not any(value for family in after.values() for value in family.values()), after
             assert nft_tables() == initial, "The redirect table was left behind"
+    # Without nftables the rules are only looked at every ten seconds.
+    contents = json.dumps(settings | {"tun": settings["tun"] | {"auto-redirect": True}})
+    with without_nftables(), network() as services:
+        with run.running_process(binary, contents, mixed) as (directory, process):
+            wait_for_controller(controller)
+            expected = wait_for_iptables()
+            for program in ("iptables", "ip6tables"):
+                for table in ("nat", "filter"):
+                    command(program, "-w", "-t", table, "-F")
+                    command(program, "-w", "-t", table, "-X")
+            deadline = time.monotonic() + 15
+            while iptables_rules() != expected:
+                assert time.monotonic() < deadline, f"Not restored: {iptables_rules()}"
+                time.sleep(0.2)
+            assert not reached(*services), "Traffic bypasses the restored TUN"
+            count += 1
+            log = (directory / "proxy.log").read_text()
+            assert "auto-redirect was removed by another program" in log, log
+        assert process.returncode == 0, f"Service exited with {process.returncode}"
+        wait_for_iptables(False)
     return count
 
 
@@ -706,10 +895,13 @@ def run_cases(binary, *, restore=False):
             assert response["status"] == 204, response
             wait_for_routes(2022, 9000)
         result["routes-after-exit"] = routing(2022, 9000)
+        result.update(gateway_cases(binary, settings, mixed, controller))
         result.update(route_filter_cases(binary, settings, mixed, controller))
         result["unrelated-routes-preserved"] = routing(100, 100) == unrelated_routes
     result.update(auto_redirect_cases(binary, settings, mixed, controller))
     result.update(auto_redirect_mark_cases(binary, settings, mixed, controller))
+    result.update(iptables_cases(binary, settings, mixed, controller))
+    result.update(system_ipv6_cases(binary, settings, mixed, controller))
     result.update(killed_cases(binary, settings, mixed, controller))
     result.update(occupied_cases(binary, settings, mixed, controller))
     result.update(rejected_cases(binary, settings, mixed, controller))

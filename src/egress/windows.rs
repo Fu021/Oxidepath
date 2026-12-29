@@ -229,14 +229,17 @@ pub(super) fn routes(tun: &str) -> io::Result<Vec<Route>> {
     Ok(routes)
 }
 
-/// The networks that are routed into the interface with this index.
-pub(crate) fn networks_through(index: u32) -> io::Result<Vec<IpNet>> {
+/// Route metrics on this interface. Two routes with the same destination can use different
+/// gateways and only one of them belongs to the TUN.
+pub(crate) fn networks_through(index: u32) -> io::Result<HashMap<(IpNet, IpAddr), u32>> {
     Ok(forward_table()?
         .iter()
         .filter(|row| row.InterfaceIndex == index)
         .filter_map(|row| {
             let address = from_sockaddr(&row.DestinationPrefix.Prefix)?;
-            IpNet::new(address, row.DestinationPrefix.PrefixLength).ok()
+            let network = IpNet::new(address, row.DestinationPrefix.PrefixLength).ok()?;
+            let gateway = from_sockaddr(&row.NextHop)?;
+            Some(((network.trunc(), gateway), row.Metric))
         })
         .collect())
 }

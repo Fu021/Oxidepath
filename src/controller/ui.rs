@@ -47,6 +47,12 @@ pub(crate) fn check_safe_path(
     path: &Path,
 ) -> io::Result<(PathBuf, Option<PathBuf>)> {
     let directory = normalize(&path::absolute(directory)?);
+    // Like Go, take a path without a drive as relative, although Windows starts it at the root.
+    #[cfg(windows)]
+    let path = match path.components().next() {
+        Some(Component::RootDir) => path.strip_prefix(r"\").unwrap_or(path),
+        _ => path,
+    };
     let resolved = normalize(&directory.join(path));
     let skip_check = matches!(
         env::var("SKIP_SAFE_PATH_CHECK").as_deref(),
@@ -55,8 +61,8 @@ pub(crate) fn check_safe_path(
     if skip_check {
         return Ok((resolved, None));
     }
-    if resolved.starts_with(&directory) {
-        return Ok((resolved, Some(directory)));
+    if let Some(root) = root_within(&resolved, &directory) {
+        return Ok((resolved, Some(root)));
     }
     let safe_paths = env::var_os("SAFE_PATHS").unwrap_or_default();
     for allowed in env::split_paths(&safe_paths) {
@@ -67,8 +73,8 @@ pub(crate) fn check_safe_path(
             .unwrap_or(allowed);
         if allowed.is_absolute() {
             let allowed = normalize(&allowed);
-            if resolved.starts_with(&allowed) {
-                return Ok((resolved, Some(allowed)));
+            if let Some(root) = root_within(&resolved, &allowed) {
+                return Ok((resolved, Some(root)));
             }
         }
     }
@@ -79,6 +85,29 @@ pub(crate) fn check_safe_path(
             resolved.display()
         ),
     ))
+}
+
+/// The leading part of `path` that names the directory `root`.
+#[cfg(not(windows))]
+fn root_within(path: &Path, root: &Path) -> Option<PathBuf> {
+    path.starts_with(root).then(|| root.to_owned())
+}
+
+/// The leading part of `path` that names the directory `root`, spelled as in `path`, because
+/// Windows ignores the case of names.
+#[cfg(windows)]
+fn root_within(path: &Path, root: &Path) -> Option<PathBuf> {
+    let lower = |component: Component<'_>| component.as_os_str().to_string_lossy().to_lowercase();
+    let mut components = path.components();
+    let mut result = PathBuf::new();
+    for expected in root.components() {
+        let component = components.next()?;
+        if lower(component) != lower(expected) {
+            return None;
+        }
+        result.push(component);
+    }
+    Some(result)
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -123,4 +152,33 @@ pub(super) async fn serve(root: &Path, request: Request) -> Response {
         }
     }
     http_files::not_found(false).map(Body::new)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn compares_paths_like_go() {
+        let directory = Path::new(r"C:\Users\Me\oxidepath");
+        let check = |path: &str| check_safe_path(directory, Path::new(path));
+        let (path, root) = check(r"c:\users\me\OXIDEPATH\rules\a.yaml").unwrap();
+        assert_eq!(
+            path.strip_prefix(root.unwrap()).unwrap(),
+            Path::new(r"rules\a.yaml")
+        );
+        assert_eq!(check("/ui").unwrap().0, directory.join("ui"));
+        assert_eq!(
+            check("./rules/a.yaml").unwrap().0,
+            directory.join(r"rules\a.yaml")
+        );
+        for path in [
+            r"C:\Users\Me\oxidepath2\a",
+            r"..\a",
+            r"D:\Users\Me\oxidepath\a",
+            "C:a",
+        ] {
+            assert!(check(path).is_err(), "{path}");
+        }
+    }
 }

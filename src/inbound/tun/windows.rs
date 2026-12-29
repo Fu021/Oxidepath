@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, Write},
     net::IpAddr,
     os::windows::{fs::OpenOptionsExt, process::CommandExt},
@@ -9,7 +9,8 @@ use std::{
 };
 
 use ipnet::IpNet;
-use tun_rs::{AsyncDevice, DeviceBuilder};
+pub(super) use tun_rs::AsyncDevice;
+use tun_rs::DeviceBuilder;
 use windows_sys::{
     Win32::{
         Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS},
@@ -18,10 +19,10 @@ use windows_sys::{
                 ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
                 CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS,
                 DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
-                DNS_SETTING_REGISTRATION_ENABLED, GetIpInterfaceEntry, GetUnicastIpAddressEntry,
-                InitializeIpForwardEntry, InitializeIpInterfaceEntry,
+                DNS_SETTING_REGISTRATION_ENABLED, GetIpForwardEntry2, GetIpInterfaceEntry,
+                GetUnicastIpAddressEntry, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
                 InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
-                MIB_UNICASTIPADDRESS_ROW, SetIpInterfaceEntry,
+                MIB_UNICASTIPADDRESS_ROW, SetIpForwardEntry2, SetIpInterfaceEntry,
             },
             Ndis::NET_LUID_LH,
         },
@@ -517,11 +518,9 @@ impl Routes {
     fn restore_routes(&self) -> io::Result<bool> {
         let present = egress::networks_through(self.index)?;
         let mut changed = false;
-        for (network, gateway) in &self.taken {
-            if !present.contains(network) {
-                add_route(self.luid, *network, *gateway)?;
-                changed = true;
-            }
+        for (network, gateway) in routes_to_restore(&self.taken, &present) {
+            add_route(self.luid, network, gateway)?;
+            changed = true;
         }
         Ok(changed)
     }
@@ -542,7 +541,7 @@ impl Routes {
             }
         };
         // Without a default route in the TUN, its routes are more specific than others.
-        let default = |ipv6| {
+        let default = |ipv6: bool| {
             self.taken
                 .iter()
                 .any(|(network, _)| network.prefix_len() == 0 && network.addr().is_ipv6() == ipv6)
@@ -636,6 +635,16 @@ impl Drop for Routes {
     }
 }
 
+fn routes_to_restore<'a>(
+    taken: &'a [(IpNet, IpAddr)],
+    present: &'a HashMap<(IpNet, IpAddr), u32>,
+) -> impl Iterator<Item = (IpNet, IpAddr)> + 'a {
+    taken
+        .iter()
+        .copied()
+        .filter(|key| present.get(key) != Some(&0))
+}
+
 fn add_route(luid: NET_LUID_LH, destination: IpNet, gateway: IpAddr) -> io::Result<()> {
     let mut row = MIB_IPFORWARD_ROW2::default();
     // SAFETY: the call fills in the row, which stays valid for the second call.
@@ -648,8 +657,50 @@ fn add_route(luid: NET_LUID_LH, destination: IpNet, gateway: IpAddr) -> io::Resu
         row.Metric = 0;
         CreateIpForwardEntry2(&row)
     };
-    match code {
-        ERROR_OBJECT_ALREADY_EXISTS => Ok(()),
-        code => check(code),
+    if code != ERROR_OBJECT_ALREADY_EXISTS {
+        return check(code);
+    }
+    // A VPN may have raised just this route's metric. Read the exact row by LUID, destination
+    // and gateway, preserving its other settings and leaving other routes to that prefix alone.
+    // SAFETY: the initialized row contains the key and remains valid throughout both calls.
+    unsafe {
+        check(GetIpForwardEntry2(&mut row))?;
+        if row.Metric != 0 {
+            row.Metric = 0;
+            check(SetIpForwardEntry2(&row))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_route_needs_its_own_gateway_and_a_zero_metric() {
+        let taken = [
+            (
+                "198.51.100.0/24".parse().unwrap(),
+                "198.18.0.2".parse().unwrap(),
+            ),
+            (
+                "2001:db8::/32".parse().unwrap(),
+                "fdfe:dcba:9876::2".parse().unwrap(),
+            ),
+        ];
+        let other = (taken[0].0, "198.18.0.3".parse().unwrap());
+        let mut present = HashMap::from([(other, 0), (taken[1], 80)]);
+        assert_eq!(
+            routes_to_restore(&taken, &present).collect::<Vec<_>>(),
+            taken
+        );
+        present.insert(taken[0], 0);
+        assert_eq!(
+            routes_to_restore(&taken, &present).collect::<Vec<_>>(),
+            [taken[1]]
+        );
+        present.insert(taken[1], 0);
+        assert!(routes_to_restore(&taken, &present).next().is_none());
     }
 }

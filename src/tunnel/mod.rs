@@ -181,6 +181,12 @@ pub(crate) fn rejected(drop: bool) -> TcpTunnel {
     )))))
 }
 
+/// 规则拒绝的连接仍要登记和中继，但不能向等待拨号结果的客户端报告成功。
+pub(crate) fn is_rejected(stream: &TcpTunnel) -> bool {
+    use Either::{Left, Right};
+    matches!(stream, Right(Right(Right(Right(Right(Right(Left(_))))))))
+}
+
 fn chained_stream(stream: BoxedProxyStream) -> TcpTunnel {
     Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(
         Either::Right(Either::Right(stream)),

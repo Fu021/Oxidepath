@@ -96,6 +96,17 @@ mod tests {
     const HOLD: Option<Duration> = Some(Duration::from_millis(20));
 
     #[tokio::test]
+    async fn neither_reject_policy_confirms_a_successful_dial() {
+        for drop in [false, true] {
+            assert!(super::super::is_rejected(&super::super::rejected(drop)));
+        }
+        let (client, _server) = tokio::io::duplex(64);
+        assert!(!super::super::is_rejected(&super::super::chained_stream(
+            Box::new(client)
+        )));
+    }
+
+    #[tokio::test]
     async fn drop_ends_like_reference() {
         let mut idle = Rejected::holding(HOLD);
         let mut buffer = [0; 1];

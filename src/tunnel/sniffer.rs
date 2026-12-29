@@ -274,6 +274,20 @@ impl Sniffer {
         })
     }
 
+    /// `sniff_tcp` 是否会先等客户端发来数据。
+    pub fn awaits_client(
+        &self,
+        target: &Target,
+        source: IpAddr,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> bool {
+        self.probes
+            .iter()
+            .any(|probe| probe.protocol != Protocol::Quic && probe.supports(target.port))
+            && self.should_sniff(target, source, config, resolver)
+    }
+
     pub async fn sniff_tcp(
         &self,
         stream: &mut (impl AsyncRead + Unpin),

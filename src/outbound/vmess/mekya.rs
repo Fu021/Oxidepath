@@ -155,7 +155,11 @@ impl Client {
             kcp: Arc::new(opts.kcp),
             pool_size: opts.h2_pool_size.clamp(1, 16) as usize,
             delay: Duration::from_millis(opts.max_write_delay.max(0) as u64),
-            poll: Duration::from_millis(opts.polling_interval_initial.max(1) as u64),
+            // 固定版缺省时间隔为零，会不停发出空请求。上游随后改为缺省 200 毫秒（#3678）。
+            poll: Duration::from_millis(match opts.polling_interval_initial {
+                ..=0 => 200,
+                interval => interval as u64,
+            }),
             limit: opts.max_request_size.max(0) as usize,
         })
     }
@@ -222,6 +226,23 @@ impl Client {
             let sender = pool[cursor].clone();
             cursor = (cursor + 1) % pool.len();
             requests.spawn(sender.post(self.url.clone(), id.clone(), body, tx.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_polling_interval_does_not_flood_the_server() {
+        for (interval, expected) in [(0, 200), (-1, 200), (1, 1), (95, 95)] {
+            let options = Options {
+                polling_interval_initial: interval,
+                ..Options::default()
+            };
+            let client = Client::new("mirror.test", 443, options).unwrap();
+            assert_eq!(client.poll, Duration::from_millis(expected));
         }
     }
 }

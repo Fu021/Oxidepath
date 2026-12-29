@@ -1,9 +1,51 @@
 import json
+import threading
 
-from controller_cases import SECRET, request
+from controller_cases import SECRET, TIMEOUT, request
 from dns_cases import LOOPBACK, dns_config, dns_query, dns_upstream
-from reload_cases import available_ports, wait_for_controller
+from reload_cases import applied_configs, available_ports, wait_for_controller
 from remote_provider_cases import rule_origin, set_response, wait_for_count
+
+
+def exercise_loading(binary, running_service, primary, provider, remote, endpoint):
+    """Query a name before and after the rule set that should select its upstream is loaded."""
+    results = {}
+    started, release = threading.Event(), threading.Event()
+    set_response(remote, "/loading", "payload:\n  - cache.test\n")
+    remote.blocked["/loading"] = started, release
+    controller, = available_ports(1)
+    settings = f"  nameserver-policy: {json.dumps({'rule-set:Loading': endpoint})}\n"
+    with dns_config(primary, True, settings=settings) as (config, port):
+        providers = {"Loading": {
+            "type": "http", "behavior": "domain", "path": "./loading.yaml",
+            "url": f"http://{LOOPBACK}:{remote.server_address[1]}/loading",
+        }}
+        config += (
+            f"rule-providers: {json.dumps(providers)}\n"
+            f"external-controller: '{LOOPBACK}:{controller}'\nsecret: {json.dumps(SECRET)}\n"
+        )
+        try:
+            with running_service(binary, config, port):
+                assert started.wait(TIMEOUT)
+                key = ("udp", "cache.test.", 1)
+                for label in ("before", "after"):
+                    if label == "after":
+                        release.set()
+                        # 规则数可见时，初始化后的 DNS 缓存清理可能尚未完成。
+                        applied_configs(controller)
+                        assert wait_for_count(controller, "Loading", 1)
+                    previous = primary.queries[key], provider.queries[key]
+                    response = dns_query(port, "cache.test.", "A")
+                    results[f"dns-rule-set-loading-{label}"] = {
+                        "flags": response["flags"],
+                        "upstreams": [
+                            name for name, server, count in zip(("primary", "provider"), (primary, provider), previous)
+                            if server.queries[key] > count
+                        ],
+                    }
+        finally:
+            release.set()
+    return results
 
 
 def exercise_dns_rule_sets(binary, fixtures, running_service, check_config):
@@ -115,4 +157,5 @@ def exercise_dns_rule_sets(binary, fixtures, running_service, check_config):
                 )["status"]
                 results["dns-rule-set-reload-removed"] = observe("pre-reload.test.")
                 results["dns-rule-set-reload-added"] = observe("post-reload.test.")
+        results.update(exercise_loading(binary, running_service, primary, provider, remote, endpoints["provider"]))
     return results

@@ -7,13 +7,11 @@
 use std::{
     io,
     net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use portable_atomic::AtomicI64;
 use serde::Deserialize;
 use tokio::{net::UdpSocket, task::JoinHandle, time::timeout};
 use tokio_rustls::rustls::pki_types::UnixTime;
@@ -236,11 +234,11 @@ async fn synchronize(
 }
 
 /// 将系统时间设为服务器的发送时间戳（Unix 纳秒）。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn set_system_time(nanos: i128) -> io::Result<()> {
     let value = libc::timeval {
-        tv_sec: nanos.div_euclid(NANOS) as libc::time_t,
-        tv_usec: (nanos.rem_euclid(NANOS) / 1_000) as libc::suseconds_t,
+        tv_sec: nanos.div_euclid(NANOS) as _,
+        tv_usec: (nanos.rem_euclid(NANOS) / 1_000) as _,
     };
     // SAFETY: value 是有效的 timeval，时区参数可以为空。
     if unsafe { libc::settimeofday(&value, std::ptr::null()) } != 0 {
@@ -249,7 +247,32 @@ fn set_system_time(nanos: i128) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn set_system_time(nanos: i128) -> io::Result<()> {
+    use chrono::{Datelike, Timelike};
+    use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::SetSystemTime};
+
+    let time = i64::try_from(nanos)
+        .map(chrono::DateTime::from_timestamp_nanos)
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let value = SYSTEMTIME {
+        wYear: time.year() as u16,
+        wMonth: time.month() as u16,
+        wDayOfWeek: 0,
+        wDay: time.day() as u16,
+        wHour: time.hour() as u16,
+        wMinute: time.minute() as u16,
+        wSecond: time.second() as u16,
+        wMilliseconds: time.timestamp_subsec_millis() as u16,
+    };
+    // SAFETY: value 在调用期间有效。
+    if unsafe { SetSystemTime(&value) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "freebsd")]
 fn set_system_time(_: i128) -> io::Result<()> {
     Err(io::Error::from(io::ErrorKind::InvalidInput))
 }

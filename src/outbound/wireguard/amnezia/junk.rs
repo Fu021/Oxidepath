@@ -1,10 +1,11 @@
 use std::{
     io,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::Ordering,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use aws_lc_rs::rand;
+use portable_atomic::AtomicU64;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 

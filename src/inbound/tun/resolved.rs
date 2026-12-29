@@ -5,7 +5,10 @@ use std::{io, net::IpAddr, process::Command, thread};
 
 use crate::{config::LogLevel, logging};
 
-pub(super) struct Link(String);
+pub(super) struct Link {
+    device: String,
+    setup: Option<thread::JoinHandle<()>>,
+}
 
 impl Link {
     /// Does nothing on systems without systemd-resolved.
@@ -17,27 +20,40 @@ impl Link {
             vec!["default-route".into(), device.to_owned(), "true".into()],
             dns,
         ];
-        if !installed() {
+        if servers.is_empty() || !installed() {
             return None;
         }
         let name = device.to_owned();
-        thread::spawn(move || {
-            for command in commands {
-                if let Err(error) = run(&command) {
-                    logging::print(
-                        LogLevel::Error,
-                        &format!("[TUN] set DNS configuration for interface: {name}: {error}"),
-                    );
+        let setup = thread::Builder::new()
+            .name("oxidepath-resolved".into())
+            .spawn(move || {
+                for command in commands {
+                    if let Err(error) = run(&command) {
+                        logging::print(
+                            LogLevel::Error,
+                            &format!("[TUN] set DNS configuration for interface: {name}: {error}"),
+                        );
+                    }
                 }
-            }
-        });
-        Some(Self(device.to_owned()))
+            })
+            .map_err(|error| {
+                logging::print(LogLevel::Error, &format!("[TUN] start DNS setup: {error}"));
+            })
+            .ok()?;
+        Some(Self {
+            device: device.to_owned(),
+            setup: Some(setup),
+        })
     }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
-        let _ = run(&["revert".into(), self.0.clone()]);
+        // 热重载可能在设置结束前关闭设备，必须防止旧任务随后改写同名新设备。
+        if let Some(setup) = self.setup.take() {
+            let _ = setup.join();
+        }
+        let _ = run(&["revert".into(), self.device.clone()]);
     }
 }
 

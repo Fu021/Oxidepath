@@ -1,134 +1,120 @@
-use std::{
-    io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    ops::RangeInclusive,
-};
+use std::{io, net::IpAddr, ops::RangeInclusive};
 
 use ipnet::IpNet;
-use serde::Deserialize;
+use tun_rs::AsyncDevice;
 
 use crate::{
     config::LogLevel,
-    egress::{ip, ip_json},
     logging,
+    netlink::{self, ANDROID_PROTECTED, Action, Family, MAIN_TABLE, Rule},
 };
 
-use super::{Config, netlink::Changes};
-
-pub(super) const DEFAULT_TABLE: u32 = 2022;
-pub(super) const DEFAULT_PRIORITY: u32 = 9000;
-pub(super) const PRIORITY_SPAN: u32 = 10;
-const MAX_UID: u32 = u32::MAX - 1;
+use super::{
+    Config,
+    networks::{PRIORITY_SPAN, routed},
+    notifications::Changes,
+};
 
 pub(super) struct Routes {
     applied: Vec<Change>,
-    addresses: Vec<Change>,
+    addresses: Vec<IpNet>,
     takeover: Takeover,
 }
 
 /// What has to stay in place for traffic to keep reaching the TUN.
 #[derive(Clone)]
 struct Takeover {
-    device: String,
-    table: String,
+    device: u32,
+    table: u32,
     priorities: RangeInclusive<u32>,
-    families: Vec<Family>,
+    families: Vec<Expected>,
+    /// Only on Android: rules that keep the sockets of a VPN app itself out of the TUN. They come
+    /// and go with the VPN, so nothing else uses their priorities, and `families` leaves them out.
+    protected: Vec<(Family, Rule)>,
 }
 
 #[derive(Clone)]
-struct Family {
-    name: &'static str,
+struct Expected {
+    family: Family,
     rules: usize,
     routes: usize,
 }
 
-struct Change {
-    family: &'static str,
-    object: &'static str,
-    arguments: Vec<String>,
+enum Change {
+    Route {
+        network: IpNet,
+        gateway: Option<IpAddr>,
+        device: u32,
+        table: u32,
+    },
+    Rule(Family, Rule),
 }
 
 impl Change {
-    fn run(&self, action: &str) -> io::Result<()> {
-        let mut args = vec![self.object, action];
-        args.extend(self.arguments.iter().map(String::as_str));
-        ip(self.family, &args)
-    }
-
-    fn priority(&self) -> Option<u32> {
-        match (self.object, self.arguments.as_slice()) {
-            ("rule", [_, priority, ..]) => priority.parse().ok(),
-            _ => None,
+    fn add(&self) -> io::Result<()> {
+        match self {
+            Self::Route {
+                network,
+                gateway,
+                device,
+                table,
+            } => netlink::add_route(*network, *gateway, *device, *table),
+            Self::Rule(family, rule) => rule.add(*family),
         }
     }
-}
 
-#[derive(Deserialize)]
-struct PolicyRule {
-    priority: u32,
+    fn delete(&self) -> io::Result<()> {
+        match self {
+            Self::Route {
+                network,
+                gateway,
+                device,
+                table,
+            } => netlink::delete_route(*network, *gateway, *device, *table),
+            Self::Rule(family, rule) => rule.delete(*family),
+        }
+    }
+
+    fn family(&self) -> Family {
+        match self {
+            Self::Route { network, .. } => Family::of(network.addr()),
+            Self::Rule(family, _) => *family,
+        }
+    }
 }
 
 impl Routes {
-    pub(super) fn install(config: &Config, device: &str) -> io::Result<Self> {
+    pub(super) fn install(config: &Config, device: &AsyncDevice) -> io::Result<Self> {
+        let device = &super::platform::name(device)?;
+        let index = netlink::device_index(device)?;
         let table = config.table_index();
         let priority = config.rule_index();
-        let ipv4 = config.ipv4.first().map(|network| network.trunc());
+        let ipv4 = config.ipv4.first();
         let ipv6 = config.ipv6.first();
         let mut routes = Self {
             applied: Vec::new(),
-            addresses: config
-                .ipv6
-                .iter()
-                .map(|network| Change {
-                    family: "-6",
-                    object: "address",
-                    arguments: [&network.to_string(), "dev", device, "nodad"]
-                        .map(str::to_owned)
-                        .into(),
-                })
-                .collect(),
+            addresses: config.ipv6.iter().copied().map(IpNet::V6).collect(),
             takeover: Takeover {
-                device: device.to_owned(),
-                table: table.to_string(),
+                device: index,
+                table,
                 priorities: priority..=priority + PRIORITY_SPAN,
                 families: Vec::new(),
+                protected: Vec::new(),
             },
         };
-        if let Some(network) = config.ipv4.first() {
-            let gateway = network.addr().to_bits().checked_add(1).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "TUN IPv4 route gateway overflows",
-                )
-            })?;
-            routes.add_networks(
-                "-4",
-                IpAddr::V4(Ipv4Addr::from_bits(gateway)),
-                config,
-                device,
-            )?;
+        if let Some(network) = ipv4 {
+            routes.add_networks(IpNet::V4(*network), config)?;
         }
         if let Some(network) = ipv6 {
-            let gateway = network.addr().to_bits().checked_add(1).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "TUN IPv6 route gateway overflows",
-                )
-            })?;
-            routes.add_networks(
-                "-6",
-                IpAddr::V6(Ipv6Addr::from_bits(gateway)),
-                config,
-                device,
-            )?;
+            routes.add_networks(IpNet::V6(*network), config)?;
         }
 
         // Like mihomo, take over the whole priority range. Rules left there by a killed process
         // would otherwise keep every later start from routing traffic into the TUN. The routes
         // come first: they fail while another TUN uses the table, whose rules must then stay.
         for (family, used) in [
-            ("-4", ipv4.is_some()),
-            ("-6", ipv6.is_some() || config.strict_route),
+            (Family::V4, ipv4.is_some()),
+            (Family::V6, ipv6.is_some() || config.strict_route),
         ] {
             let cleared = clear_rules(family, |rule| {
                 (priority..=priority + PRIORITY_SPAN).contains(&rule)
@@ -141,208 +127,260 @@ impl Routes {
         }
         routes.add_rules(config, device)?;
         let span = &routes.takeover.priorities;
-        let families = ["-4", "-6"]
+        let families = [Family::V4, Family::V6]
             .into_iter()
-            .map(|name| {
-                let applied = routes.applied.iter().filter(|change| change.family == name);
-                Family {
-                    name,
+            .map(|family| {
+                let applied = || {
+                    routes
+                        .applied
+                        .iter()
+                        .filter(move |change| change.family() == family)
+                };
+                Expected {
+                    family,
                     // The fallback rule of the mark mode lies outside the range.
-                    rules: applied
-                        .clone()
-                        .filter(|change| change.priority().is_some_and(|rule| span.contains(&rule)))
+                    rules: applied()
+                        .filter(|change| {
+                            matches!(change, Change::Rule(_, rule) if span.contains(&rule.priority))
+                        })
                         .count(),
-                    routes: applied.filter(|change| change.object == "route").count(),
+                    routes: applied()
+                        .filter(|change| matches!(change, Change::Route { .. }))
+                        .count(),
                 }
             })
-            .filter(|family| family.rules + family.routes > 0)
+            .filter(|expected| expected.rules + expected.routes > 0)
             .collect();
         routes.takeover.families = families;
+        routes.takeover.follow_vpn()?;
         Ok(routes)
     }
 
     fn add_rules(&mut self, config: &Config, device: &str) -> io::Result<()> {
         let priority = config.rule_index();
-        let ipv4 = config.ipv4.first().map(|network| network.trunc());
+        let ipv4 = config
+            .ipv4
+            .first()
+            .map(|network| IpNet::V4(network.trunc()));
         let ipv6 = config.ipv6.first();
-        let table = config.table_index().to_string();
+        let lookup = Action::Lookup(config.table_index());
+        let unreachable = |priority| Rule {
+            priority,
+            action: Action::Unreachable,
+            ..Rule::default()
+        };
         if config.mark_mode() {
-            let skip = (priority + 2).to_string();
-            let input = config.input_mark().to_string();
-            let output = config.output_mark().to_string();
-            for (family, enabled) in [("-4", ipv4.is_some()), ("-6", ipv6.is_some())] {
+            for (family, enabled) in [(Family::V4, ipv4.is_some()), (Family::V6, ipv6.is_some())] {
                 if !enabled {
                     continue;
                 }
-                self.add_rule(family, priority + 2, &["nop"])?;
-                self.add_rule(family, priority, &["fwmark", &output, "goto", &skip])?;
-                self.add_rule(family, priority + 1, &["fwmark", &input, "lookup", &table])?;
-                self.add_rule(family, config.fallback_rule_index(), &["lookup", &table])?;
+                for rule in [
+                    Rule {
+                        priority: priority + 2,
+                        ..Rule::default()
+                    },
+                    Rule {
+                        priority,
+                        action: Action::Goto(priority + 2),
+                        mark: Some(config.output_mark()),
+                        ..Rule::default()
+                    },
+                    Rule {
+                        priority: priority + 1,
+                        action: lookup,
+                        mark: Some(config.input_mark()),
+                        ..Rule::default()
+                    },
+                    Rule {
+                        priority: config.fallback_rule_index(),
+                        action: lookup,
+                        ..Rule::default()
+                    },
+                ] {
+                    self.add_rule(family, rule)?;
+                }
             }
             if ipv6.is_none() && config.strict_route {
-                self.add_rule("-6", priority, &["unreachable"])?;
+                self.add_rule(Family::V6, unreachable(priority))?;
             }
             return Ok(());
         }
-        let finish = (priority + PRIORITY_SPAN).to_string();
-        let main = [
-            "not",
-            "dport",
-            "53",
-            "lookup",
-            "main",
-            "suppress_prefixlength",
-            "0",
-        ];
+        let finish = Action::Goto(priority + PRIORITY_SPAN);
+        let loopback = || Some("lo".to_owned());
+        let main = |priority| Rule {
+            priority,
+            action: Action::Lookup(MAIN_TABLE),
+            invert: true,
+            port: Some(53),
+            suppress_prefix: Some(0),
+            ..Rule::default()
+        };
+        let returning = |priority| Rule {
+            priority,
+            action: finish,
+            input: Some(device.to_owned()),
+            ..Rule::default()
+        };
         if let Some(ipv4) = ipv4 {
-            let ipv4 = ipv4.to_string();
-            let base = self.add_filters("-4", priority, &finish, config)?;
-            let next = base + 1;
-            let lookup = base + 2;
-            for (priority, rule) in [
-                (base, &["to", &ipv4, "lookup", &table][..]),
-                (next, &main),
-                (next, &["iif", device, "goto", &finish]),
-                (lookup, &["not", "iif", "lo", "lookup", &table]),
-                (
-                    lookup,
-                    &["from", "0.0.0.0/32", "iif", "lo", "lookup", &table],
-                ),
-                (lookup, &["from", &ipv4, "iif", "lo", "lookup", &table]),
+            let mut base = self.add_filters(Family::V4, priority, finish, config)?;
+            // The main table of Android holds nothing that should stay out of the TUN.
+            if !cfg!(target_os = "android") {
+                self.add_rule(
+                    Family::V4,
+                    Rule {
+                        priority: base,
+                        action: lookup,
+                        to: Some(ipv4),
+                        ..Rule::default()
+                    },
+                )?;
+                base += 1;
+                self.add_rule(Family::V4, main(base))?;
+            }
+            let local = |from| Rule {
+                priority: base + 1,
+                action: lookup,
+                from: Some(from),
+                input: loopback(),
+                ..Rule::default()
+            };
+            for rule in [
+                returning(base),
+                Rule {
+                    priority: base + 1,
+                    action: lookup,
+                    invert: true,
+                    input: loopback(),
+                    ..Rule::default()
+                },
+                local("0.0.0.0/32".parse().unwrap()),
+                local(ipv4),
             ] {
-                self.add_rule("-4", priority, rule)?;
+                self.add_rule(Family::V4, rule)?;
             }
         }
         if ipv6.is_some() {
-            let base = self.add_filters("-6", priority, &finish, config)?;
-            let next = base + 1;
-            self.add_rule("-6", base, &main)?;
+            let base = self.add_filters(Family::V6, priority, finish, config)?;
+            let local = |priority, action, from| Rule {
+                priority,
+                action,
+                from: Some(from),
+                input: loopback(),
+                ..Rule::default()
+            };
+            if !cfg!(target_os = "android") {
+                self.add_rule(Family::V6, main(base))?;
+            }
             for network in &config.ipv6 {
-                self.add_rule(
-                    "-6",
-                    base,
-                    &[
-                        "from",
-                        &network.trunc().to_string(),
-                        "iif",
-                        "lo",
-                        "lookup",
-                        &table,
-                    ],
-                )?;
+                self.add_rule(Family::V6, local(base, lookup, IpNet::V6(network.trunc())))?;
             }
             for rule in [
-                &["iif", device, "goto", &finish][..],
-                &["from", "::/1", "iif", "lo", "goto", &finish],
-                &["from", "8000::/1", "iif", "lo", "goto", &finish],
+                returning(base + 1),
+                local(base + 1, finish, "::/1".parse().unwrap()),
+                local(base + 1, finish, "8000::/1".parse().unwrap()),
+                Rule {
+                    priority: base + 2,
+                    action: lookup,
+                    ..Rule::default()
+                },
             ] {
-                self.add_rule("-6", next, rule)?;
+                self.add_rule(Family::V6, rule)?;
             }
-            self.add_rule("-6", base + 2, &["lookup", &table])?;
         } else if config.strict_route {
-            self.add_rule("-6", priority, &["unreachable"])?;
+            self.add_rule(Family::V6, unreachable(priority))?;
         }
         Ok(())
     }
 
     fn add_filters(
         &mut self,
-        family: &'static str,
+        family: Family,
         mut priority: u32,
-        finish: &str,
+        finish: Action,
         config: &Config,
     ) -> io::Result<u32> {
-        self.add_rule(family, priority + PRIORITY_SPAN, &["nop"])?;
-        for (start, end) in &config.uid_exclusions {
-            let range = format!("{start}-{end}");
-            self.add_rule(family, priority, &["uidrange", &range, "goto", finish])?;
+        let nop = |priority| Rule {
+            priority,
+            ..Rule::default()
+        };
+        self.add_rule(family, nop(priority + PRIORITY_SPAN))?;
+        for &uids in &config.uid_exclusions {
+            self.add_rule(
+                family,
+                Rule {
+                    priority,
+                    action: finish,
+                    uids: Some(uids),
+                    ..Rule::default()
+                },
+            )?;
         }
         if !config.uid_exclusions.is_empty() {
             priority += 1;
         }
+        let input = |priority, action, interface: &String| Rule {
+            priority,
+            action,
+            input: Some(interface.clone()),
+            ..Rule::default()
+        };
         if !config.include_interface.is_empty() {
             let matched = priority + 2;
-            self.add_rule(family, matched, &["nop"])?;
-            self.add_rule(family, priority + 1, &["goto", finish])?;
-            let matched = matched.to_string();
+            self.add_rule(family, nop(matched))?;
+            self.add_rule(
+                family,
+                Rule {
+                    priority: priority + 1,
+                    action: finish,
+                    ..Rule::default()
+                },
+            )?;
             for interface in &config.include_interface {
-                self.add_rule(family, priority, &["iif", interface, "goto", &matched])?;
+                self.add_rule(family, input(priority, Action::Goto(matched), interface))?;
             }
             priority += 3;
         } else if !config.exclude_interface.is_empty() {
             for interface in &config.exclude_interface {
-                self.add_rule(family, priority, &["iif", interface, "goto", finish])?;
+                self.add_rule(family, input(priority, finish, interface))?;
             }
+            priority += 1;
+        }
+        if cfg!(target_os = "android") {
+            self.takeover.protected.push((
+                family,
+                Rule {
+                    priority,
+                    action: finish,
+                    // Without the mark the rule covers all sockets but the protected ones.
+                    mark: netlink::uses_android_vpn().then_some(ANDROID_PROTECTED),
+                    mask: Some(ANDROID_PROTECTED),
+                    ..Rule::default()
+                },
+            ));
             priority += 1;
         }
         Ok(priority)
     }
 
-    fn add_networks(
-        &mut self,
-        family: &'static str,
-        gateway: IpAddr,
-        config: &Config,
-        device: &str,
-    ) -> io::Result<()> {
-        let ipv4 = gateway.is_ipv4();
-        let mut networks = config
-            .route_address
-            .iter()
-            .filter(|net| net.addr().is_ipv4() == ipv4)
-            .map(IpNet::trunc)
-            .collect::<Vec<_>>();
-        if networks.is_empty() {
-            networks.push(if ipv4 { "0.0.0.0/0" } else { "::/0" }.parse().unwrap());
-        }
-        for exclusion in &config.route_exclude_address {
-            networks = networks
-                .into_iter()
-                .flat_map(|network| exclude(network, *exclusion))
-                .collect();
-        }
-        for network in IpNet::aggregate(&networks) {
-            self.apply(
-                family,
-                "route",
-                &[
-                    &network.to_string(),
-                    "via",
-                    &gateway.to_string(),
-                    "dev",
-                    device,
-                    "table",
-                    &config.table_index().to_string(),
-                ],
-            )?;
+    fn add_networks(&mut self, interface: IpNet, config: &Config) -> io::Result<()> {
+        let gateway = route_gateway(interface, cfg!(target_os = "android"));
+        for network in routed(config, interface.addr().is_ipv4()) {
+            self.apply(Change::Route {
+                network,
+                gateway,
+                device: self.takeover.device,
+                table: self.takeover.table,
+            })?;
         }
         Ok(())
     }
 
-    fn add_rule(
-        &mut self,
-        family: &'static str,
-        priority: u32,
-        selectors: &[&str],
-    ) -> io::Result<()> {
-        let priority = priority.to_string();
-        let mut arguments = vec!["pref", &priority];
-        arguments.extend_from_slice(selectors);
-        self.apply(family, "rule", &arguments)
+    fn add_rule(&mut self, family: Family, rule: Rule) -> io::Result<()> {
+        self.apply(Change::Rule(family, rule))
     }
 
-    fn apply(
-        &mut self,
-        family: &'static str,
-        object: &'static str,
-        arguments: &[&str],
-    ) -> io::Result<()> {
-        let change = Change {
-            family,
-            object,
-            arguments: arguments.iter().map(|arg| (*arg).to_owned()).collect(),
-        };
-        change.run("add")?;
+    fn apply(&mut self, change: Change) -> io::Result<()> {
+        change.add()?;
         self.applied.push(change);
         Ok(())
     }
@@ -354,6 +392,9 @@ impl Routes {
         let changes = Changes::routing()?;
         let mut reported = false;
         loop {
+            if let Err(error) = self.takeover.follow_vpn() {
+                logging::print(LogLevel::Error, &format!("[TUN] follow the VPN: {error}"));
+            }
             changes.settled().await?;
             let takeover = self.takeover.clone();
             let lost = tokio::task::spawn_blocking(move || takeover.lost()).await;
@@ -380,12 +421,12 @@ impl Routes {
     fn restore(&self) -> io::Result<()> {
         // Linux drops the IPv6 addresses of a device that is taken down.
         for address in &self.addresses {
-            address.run("replace")?;
+            netlink::add_address(self.takeover.device, *address)?;
         }
         let mut result = Ok(());
         for change in &self.applied {
-            if let Err(error) = change.run("add")
-                && !error.to_string().contains("File exists")
+            if let Err(error) = change.add()
+                && error.kind() != io::ErrorKind::AlreadyExists
                 && result.is_ok()
             {
                 result = Err(error);
@@ -395,36 +436,71 @@ impl Routes {
     }
 }
 
+/// Android always routes directly to the device. Linux does so when the TUN address is
+/// the last in its prefix, including single-address prefixes.
+fn route_gateway(interface: IpNet, android: bool) -> Option<IpAddr> {
+    if android {
+        None
+    } else {
+        super::next_address(interface)
+    }
+}
+
 impl Takeover {
+    /// Android announces a VPN only through its policy rules.
+    fn follow_vpn(&self) -> io::Result<()> {
+        if self.protected.is_empty() {
+            return Ok(());
+        }
+        self.protect(netlink::android_network()?.vpn)
+    }
+
+    fn protect(&self, vpn: bool) -> io::Result<()> {
+        for (family, rule) in &self.protected {
+            let present = netlink::rule_priorities(*family)?.contains(&rule.priority);
+            match (vpn, present) {
+                (true, false) => rule.add(*family)?,
+                (false, true) => rule.delete(*family)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Rules of another program in the priority range mean that it took over, as a second TUN
     /// does, so rules only count as lost once the whole range is empty.
     fn lost(&self) -> io::Result<bool> {
         let mut rules_left = 0;
         let mut rules_intact = true;
         let mut routes_intact = true;
-        for family in &self.families {
-            let rules = ip_json::<PolicyRule>(family.name, &["rule", "show"])?
+        for expected in &self.families {
+            let rules = netlink::rule_priorities(expected.family)?
                 .iter()
-                .filter(|rule| self.priorities.contains(&rule.priority))
+                .filter(|priority| self.priorities.contains(priority))
+                .filter(|priority| {
+                    !self.protected.iter().any(|(family, rule)| {
+                        *family == expected.family && rule.priority == **priority
+                    })
+                })
                 .count();
             rules_left += rules;
-            rules_intact &= rules >= family.rules;
-            if family.routes > 0 {
-                let routes = ip_json::<serde_json::Value>(
-                    family.name,
-                    &["route", "show", "table", &self.table, "dev", &self.device],
-                )?;
-                routes_intact &= routes.len() >= family.routes;
+            rules_intact &= rules >= expected.rules;
+            if expected.routes > 0 {
+                let routes = netlink::routes(expected.family)?
+                    .iter()
+                    .filter(|route| route.table == self.table && route.device == self.device)
+                    .count();
+                routes_intact &= routes >= expected.routes;
             }
         }
         Ok(rules_left == 0 || rules_intact && !routes_intact)
     }
 }
 
-fn clear_rules(family: &str, selected: impl Fn(u32) -> bool) -> io::Result<()> {
-    for rule in ip_json::<PolicyRule>(family, &["rule", "show"])? {
-        if selected(rule.priority) {
-            ip(family, &["rule", "del", "pref", &rule.priority.to_string()])?;
+fn clear_rules(family: Family, selected: impl Fn(u32) -> bool) -> io::Result<()> {
+    for priority in netlink::rule_priorities(family)? {
+        if selected(priority) {
+            netlink::delete_priority(family, priority)?;
         }
     }
     Ok(())
@@ -432,8 +508,14 @@ fn clear_rules(family: &str, selected: impl Fn(u32) -> bool) -> io::Result<()> {
 
 impl Drop for Routes {
     fn drop(&mut self) {
+        if let Err(error) = self.takeover.protect(false) {
+            logging::print(
+                LogLevel::Warning,
+                &format!("[TUN] clean up routing: {error}"),
+            );
+        }
         for change in self.applied.iter().rev() {
-            if let Err(error) = change.run("del") {
+            if let Err(error) = change.delete() {
                 logging::print(
                     LogLevel::Warning,
                     &format!("[TUN] clean up routing: {error}"),
@@ -443,112 +525,27 @@ impl Drop for Routes {
     }
 }
 
-pub(super) fn uid_exclusions(
-    include: &[u32],
-    include_ranges: &[String],
-    exclude: &[u32],
-    exclude_ranges: &[String],
-) -> Result<Vec<(u32, u32)>, String> {
-    let included = uid_ranges(include, include_ranges)?;
-    let mut excluded = uid_ranges(exclude, exclude_ranges)?;
-    if !included.is_empty() {
-        let mut next = 0;
-        for (start, end) in merge_uids(included) {
-            if start > next {
-                excluded.push((next, start - 1));
-            }
-            next = end + 1;
-        }
-        if next <= MAX_UID {
-            excluded.push((next, MAX_UID));
-        }
-    }
-    Ok(merge_uids(excluded))
-}
-
-fn uid_ranges(ids: &[u32], ranges: &[String]) -> Result<Vec<(u32, u32)>, String> {
-    let mut result = Vec::with_capacity(ids.len() + ranges.len());
-    for &id in ids {
-        if id > MAX_UID {
-            return Err(format!("invalid TUN UID {id}"));
-        }
-        result.push((id, id));
-    }
-    for range in ranges {
-        let parsed = range
-            .split_once(':')
-            .and_then(|(start, end)| Some((parse_uid(start)?, parse_uid(end)?)))
-            .filter(|(start, end)| start <= end && *end <= MAX_UID);
-        result.push(parsed.ok_or_else(|| format!("invalid TUN UID range {range:?}"))?);
-    }
-    Ok(result)
-}
-
-fn parse_uid(value: &str) -> Option<u32> {
-    let bytes = value.as_bytes();
-    let (base, digits) = match bytes {
-        [b'0', b'x' | b'X', ..] => (16, &value[2..]),
-        [b'0', b'o' | b'O', ..] => (8, &value[2..]),
-        [b'0', b'b' | b'B', ..] => (2, &value[2..]),
-        [b'0', _, ..] => (8, value),
-        _ => (10, value),
-    };
-    u32::from_str_radix(digits, base).ok()
-}
-
-fn merge_uids(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    ranges.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut().filter(|last| start <= last.1 + 1) {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
-    merged
-}
-
-fn exclude(network: IpNet, excluded: IpNet) -> Vec<IpNet> {
-    if excluded.contains(&network) {
-        return Vec::new();
-    }
-    if !network.contains(&excluded) {
-        return vec![network];
-    }
-    let mut remainder = Vec::new();
-    let mut containing = network;
-    while containing.prefix_len() < excluded.prefix_len() {
-        let children = containing.subnets(containing.prefix_len() + 1).unwrap();
-        for child in children {
-            if child.contains(&excluded) {
-                containing = child;
-            } else {
-                remainder.push(child);
-            }
-        }
-    }
-    remainder
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{MAX_UID, uid_exclusions};
+    use super::*;
 
     #[test]
-    fn includes_uid_values_and_overlapping_ranges_then_applies_exclusions() {
-        let exclusions = uid_exclusions(
-            &[0, 16],
-            &[
-                "0x10:20".into(),
-                "20:22".into(),
-                format!("{MAX_UID}:{MAX_UID}"),
-            ],
-            &[18],
-            &["22:25".into()],
-        )
-        .unwrap();
-
-        assert_eq!(exclusions, vec![(1, 15), (18, 18), (22, MAX_UID - 1)]);
+    fn gateways_stay_in_the_interface_prefix_and_are_omitted_on_android() {
+        for (network, next) in [
+            ("198.19.0.1/30", "198.19.0.2"),
+            ("fdfe:dcba:9877::1/126", "fdfe:dcba:9877::2"),
+        ] {
+            let network = network.parse().unwrap();
+            assert_eq!(route_gateway(network, false), Some(next.parse().unwrap()));
+            assert_eq!(route_gateway(network, true), None);
+        }
+        for network in [
+            "198.19.0.1/32",
+            "198.19.0.3/30",
+            "fdfe:dcba:9877::1/128",
+            "fdfe:dcba:9877::3/126",
+        ] {
+            assert_eq!(route_gateway(network.parse().unwrap(), false), None);
+        }
     }
 }

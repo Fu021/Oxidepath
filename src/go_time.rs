@@ -3,8 +3,11 @@
 use std::time::SystemTime;
 
 pub(crate) fn rfc3339_nano(time: SystemTime) -> String {
-    let mut stamp = chrono::DateTime::<chrono::Utc>::from(time)
-        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    format_utc(time.into())
+}
+
+fn format_utc(time: chrono::DateTime<chrono::Utc>) -> String {
+    let mut stamp = time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     if stamp.ends_with("0Z") {
         let end = stamp[..stamp.len() - 1]
             .trim_end_matches('0')
@@ -33,8 +36,9 @@ mod tests {
             (123_400_000, ".1234Z"),
             (123_456_789, ".123456789Z"),
         ] {
-            let time = SystemTime::UNIX_EPOCH + Duration::new(10, nanos);
-            assert_eq!(rfc3339_nano(time), format!("1970-01-01T00:00:10{suffix}"));
+            // Windows 的 SystemTime 以 100 ns 为单位。直接构造 UTC 时间，仍覆盖完整的 9 位精度。
+            let time = chrono::DateTime::from_timestamp(10, nanos).unwrap();
+            assert_eq!(format_utc(time), format!("1970-01-01T00:00:10{suffix}"));
         }
         assert_eq!(
             rfc3339_nano(SystemTime::UNIX_EPOCH - Duration::from_millis(100)),

@@ -245,46 +245,38 @@ pub(crate) fn go_duration(nanos: u64) -> String {
 /// Go's `time.Time.String` in local time without the monotonic reading,
 /// such as `2026-12-21 18:34:17.080532789 +0000 UTC`.
 pub(crate) fn go_time(time: std::time::SystemTime) -> String {
-    let (seconds, nanos) = match time.duration_since(std::time::UNIX_EPOCH) {
-        Ok(elapsed) => (elapsed.as_secs() as i64, elapsed.subsec_nanos()),
-        Err(before) => {
-            let before = before.duration();
-            let nanos = before.subsec_nanos();
-            let seconds = -(before.as_secs() as i64) - i64::from(nanos > 0);
-            (seconds, if nanos > 0 { 1_000_000_000 - nanos } else { 0 })
-        }
-    };
-    let stamp = seconds as libc::time_t;
-    // SAFETY: localtime_r writes into the zeroed struct and returns null on failure.
-    let mut local: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&stamp, &mut local) }.is_null() {
-        return String::new();
-    }
-    let zone = if local.tm_zone.is_null() {
-        String::new()
-    } else {
-        // SAFETY: tm_zone points at a NUL-terminated abbreviation owned by libc.
-        unsafe { std::ffi::CStr::from_ptr(local.tm_zone) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    let offset = local.tm_gmtoff / 60;
-    let fraction = format!("{nanos:09}");
+    let local = chrono::DateTime::<chrono::Local>::from(time);
+    let fraction = format!("{:09}", local.timestamp_subsec_nanos());
     let fraction = fraction.trim_end_matches('0');
     format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}{}{} {}{:02}{:02} {zone}",
-        local.tm_year + 1900,
-        local.tm_mon + 1,
-        local.tm_mday,
-        local.tm_hour,
-        local.tm_min,
-        local.tm_sec,
+        "{}{}{} {} {}",
+        local.format("%Y-%m-%d %H:%M:%S"),
         if fraction.is_empty() { "" } else { "." },
         fraction,
-        if offset < 0 { '-' } else { '+' },
-        offset.abs() / 60,
-        offset.abs() % 60,
+        local.format("%z"),
+        zone_name(&local),
     )
+}
+
+/// The abbreviation of the local time zone, which `chrono` does not know.
+#[cfg(unix)]
+fn zone_name(time: &chrono::DateTime<chrono::Local>) -> String {
+    let stamp = time.timestamp() as _;
+    // SAFETY: localtime_r writes into the zeroed struct and returns null on failure.
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&stamp, &mut local) }.is_null() || local.tm_zone.is_null() {
+        return String::new();
+    }
+    // SAFETY: tm_zone points at a NUL-terminated abbreviation owned by libc.
+    unsafe { std::ffi::CStr::from_ptr(local.tm_zone) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Windows only knows long, translated names, so show the offset as Go does without a name.
+#[cfg(not(unix))]
+fn zone_name(time: &chrono::DateTime<chrono::Local>) -> String {
+    time.format("%z").to_string()
 }
 
 /// The text of a Go `syscall.Errno`, such as `address already in use`.
@@ -293,6 +285,10 @@ pub(crate) fn go_errno(error: &std::io::Error) -> String {
     let text = text
         .split_once(" (os error ")
         .map_or(text.as_str(), |(text, _)| text);
+    // Go prints the messages of Windows as they are.
+    if cfg!(windows) {
+        return text.to_owned();
+    }
     let mut characters = text.chars();
     characters
         .next()

@@ -47,7 +47,7 @@ pub(super) async fn open(
     let (stream, _) = egress::connect_with(&[address], options).await?;
     let local = stream.local_addr()?;
     let tcp = SockRef::from(&stream);
-    tcp.attach_filter(&[SockFilter::new(RETURN, 0, 0, 0)])?;
+    tcp.attach_filter(&[SockFilter::new(bpf::RETURN, 0, 0, 0)])?;
     // The answers to keep-alive probes would be hidden as well.
     tcp.set_keepalive(false)?;
     raw.attach_filter(&port_filter(address, local.port()))?;
@@ -67,20 +67,29 @@ pub(super) async fn open(
     Ok(Arc::new(socket))
 }
 
-const RETURN: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
+/// The parts of filter instructions, which `libc` lacks for Android.
+mod bpf {
+    pub(super) const LOAD: u16 = 0x00;
+    pub(super) const LOAD_INDEX: u16 = 0x01;
+    pub(super) const JUMP: u16 = 0x05;
+    pub(super) const RETURN: u16 = 0x06;
+    pub(super) const HALF: u16 = 0x08;
+    pub(super) const BYTE: u16 = 0x10;
+    pub(super) const EQUAL: u16 = 0x10;
+    pub(super) const ABSOLUTE: u16 = 0x20;
+    pub(super) const INDIRECT: u16 = 0x40;
+    pub(super) const HEADER_LENGTH: u16 = 0xa0;
+}
 
 /// Accepts the segments of this connection only. IPv4 raw sockets see the IP header as well.
 fn port_filter(remote: SocketAddr, local: u16) -> Vec<SockFilter> {
-    const MATCH: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
-    let load = (libc::BPF_LD | libc::BPF_H) as u16;
+    const MATCH: u16 = bpf::JUMP | bpf::EQUAL;
+    let load = bpf::LOAD | bpf::HALF;
     let (header, load) = if remote.is_ipv4() {
-        let skip = (libc::BPF_LDX | libc::BPF_B | libc::BPF_MSH) as u16;
-        (
-            Some(SockFilter::new(skip, 0, 0, 0)),
-            load | libc::BPF_IND as u16,
-        )
+        let skip = bpf::LOAD_INDEX | bpf::BYTE | bpf::HEADER_LENGTH;
+        (Some(SockFilter::new(skip, 0, 0, 0)), load | bpf::INDIRECT)
     } else {
-        (None, load | libc::BPF_ABS as u16)
+        (None, load | bpf::ABSOLUTE)
     };
     header
         .into_iter()
@@ -89,8 +98,8 @@ fn port_filter(remote: SocketAddr, local: u16) -> Vec<SockFilter> {
             SockFilter::new(MATCH, 0, 3, remote.port().into()),
             SockFilter::new(load, 0, 0, 2),
             SockFilter::new(MATCH, 0, 1, local.into()),
-            SockFilter::new(RETURN, 0, 0, u32::MAX),
-            SockFilter::new(RETURN, 0, 0, 0),
+            SockFilter::new(bpf::RETURN, 0, 0, u32::MAX),
+            SockFilter::new(bpf::RETURN, 0, 0, 0),
         ])
         .collect()
 }

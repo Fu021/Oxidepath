@@ -22,7 +22,7 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 </p>
 
 > [!NOTE]
-> 目前是 Alpha 预览版，只提供 Linux x86-64 和 ARM64 程序。换用前请先用自己的配置试运行，并保留原来的内核。
+> 已发布的 Alpha 预览版提供 Linux x86-64 和 ARM64 程序。其他平台正在 [main 分支适配](packaging/platforms/README.md)。换用前请先用自己的配置试运行，并保留原来的内核。
 
 ## 为什么用它
 
@@ -66,14 +66,14 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 | **更多协议**（出站和入站） | TrustTunnel、ShadowQUIC、Sudoku、Mieru |
 | **仅出站** | ShadowsocksR、Hysteria v1、WireGuard（含 AmneziaWG）、OpenVPN、MASQUE、SSH、GOST Relay、EasyTier、ZeroTier、Tailscale |
 | **传输与伪装** | TLS、REALITY、Vision、ECH、WebSocket、gRPC、XHTTP、ShadowTLS、ResTLS、JLS、多路复用，具体组合因协议而异 |
-| **系统接入** | Linux TUN、透明代理（REDIRECT、TPROXY）、端口转发 |
+| **系统接入** | TUN、透明代理（REDIRECT、TPROXY）、端口转发，具体支持取决于系统 |
 | **路由** | 域名、IP、GeoSite、GeoIP、ASN、进程、规则集、逻辑与子规则，支持手动选择、自动测速、故障转移、负载均衡和通过 `dialer-proxy` 串联出站节点，含 SOCKS5、Shadowsocks、ShadowsocksR 的 UDP 转发和 Hysteria2、TUIC、ShadowQUIC、TrustTunnel 的 QUIC 连接 |
 | **DNS** | UDP、TCP、DoT、DoH、DoQ 上游，按域名分流，fake-IP 和 redir-host，通过控制器查询上游记录 |
 | **订阅与管理** | 节点订阅、YAML、文本和 MRS 规则集、REST 与 WebSocket 控制器、外部面板、配置热重载 |
 
 目前的主要限制：
 
-- TUN 和透明代理只支持 Linux，部分边界情况仍在补齐。
+- 开发版新增 Windows、macOS 和 Android TUN，FreeBSD 不提供 TUN。TPROXY 仅适用于 Linux 和 Android。各平台的权限要求和差异见[使用指南](docs/usage.md#其他平台的系统接入)。
 - 部分协议的少见选项和传输组合尚未覆盖。
 
 各协议验证过的组合与剩余差异见[兼容性矩阵](compat/README.md)，配置写法见[使用指南](docs/usage.md)。

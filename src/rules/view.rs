@@ -83,8 +83,8 @@ mod tests {
             "1970-01-01T00:00:00.1Z"
         );
         assert_eq!(
-            timestamp(Some(epoch + Duration::from_nanos(23))),
-            "1970-01-01T00:00:00.000000023Z"
+            timestamp(Some(epoch + Duration::from_nanos(2_300))),
+            "1970-01-01T00:00:00.0000023Z"
         );
     }
 }
