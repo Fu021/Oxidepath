@@ -581,6 +581,9 @@ def main():
             if args.candidate:
                 run.compare(observed, dns_wire_candidate(args.candidate, observed), "DNS wire candidate")
             observations["dns-wire"] = observed
+            from tun_system_dns_cases import verify as verify_system_dns
+
+            verify_system_dns(reference, args.candidate)
     if args.observe:
         print(json.dumps(observations, ensure_ascii=False, indent=2))
     total = sum(map(len, observations.values()))

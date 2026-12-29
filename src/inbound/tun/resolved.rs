@@ -11,7 +11,6 @@ pub(super) struct Link {
 }
 
 impl Link {
-    /// Does nothing on systems without systemd-resolved.
     pub(super) fn configure(device: &str, servers: &[IpAddr]) -> Option<Self> {
         let mut dns = vec!["dns".to_owned(), device.to_owned()];
         dns.extend(servers.iter().map(ToString::to_string));
@@ -20,9 +19,6 @@ impl Link {
             vec!["default-route".into(), device.to_owned(), "true".into()],
             dns,
         ];
-        if servers.is_empty() || !installed() {
-            return None;
-        }
         let name = device.to_owned();
         let setup = thread::Builder::new()
             .name("oxidepath-resolved".into())
@@ -57,7 +53,7 @@ impl Drop for Link {
     }
 }
 
-fn installed() -> bool {
+pub(super) fn installed() -> bool {
     std::env::var_os("PATH").is_some_and(|path| {
         std::env::split_paths(&path).any(|directory| directory.join("resolvectl").is_file())
     })

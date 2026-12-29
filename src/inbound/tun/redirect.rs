@@ -458,6 +458,27 @@ fn full_ruleset(
     }
 }
 
+/// Static prefixes limit the scope of TUN routing even when rule providers select a subset.
+/// Apply them before DNS redirection and before marking, including TCP which bypasses the
+/// policy routing table when redirected to the local listener.
+fn route_filters(script: &mut String, config: &Config, table: &str, family: &str, chains: &[&str]) {
+    for (networks, comparison) in [
+        (&config.route_address, "!="),
+        (&config.route_exclude_address, "=="),
+    ] {
+        let elements = prefixes(networks, family);
+        if !elements.is_empty() {
+            for chain in chains {
+                writeln!(
+                    script,
+                    "add rule inet {table} {chain} {family} daddr {comparison} {{ {elements} }} return"
+                )
+                .unwrap();
+            }
+        }
+    }
+}
+
 fn marked_ruleset(
     config: &Config,
     device: &str,
@@ -531,6 +552,13 @@ fn marked_ruleset(
     {
         let elements = prefixes(local, family);
         writeln!(script, "add set inet {name} local_{family} {{ type {address_type}; flags interval; elements = {{ {elements} }}; }}").unwrap();
+        route_filters(
+            &mut script,
+            config,
+            name,
+            family,
+            &["output", "output_udp_icmp", "prerouting"],
+        );
         if let Some(gateway) = gateway {
             let protocol = if family == "ip" { "ipv4" } else { "ipv6" };
             writeln!(script, "add rule inet {name} output meta nfproto {protocol} oifname != \"lo\" meta l4proto {{ tcp, udp }} th dport 53 dnat {family} to {gateway}").unwrap();
@@ -589,19 +617,7 @@ fn ruleset(config: &Config, device: &str, port: u16, name: &str, local: &[IpNet]
             script,
             "add set inet {name} local_{family} {{ type {address_type}; flags interval; elements = {{ {elements} }}; }}"
         ).unwrap();
-        for (networks, comparison) in [
-            (&config.route_address, "!="),
-            (&config.route_exclude_address, "=="),
-        ] {
-            let elements = prefixes(networks, family);
-            if !elements.is_empty() {
-                writeln!(
-                    script,
-                    "{prerouting} {family} daddr {comparison} {{ {elements} }} return"
-                )
-                .unwrap();
-            }
-        }
+        route_filters(&mut script, config, name, family, &["prerouting"]);
         if let Some(gateway) = gateway {
             writeln!(
                 script,

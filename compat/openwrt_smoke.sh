@@ -8,6 +8,10 @@ mkdir -p /var/lock /var/run/ubus /var/state /dev/net
 [ -e /dev/net/tun ] || mknod /dev/net/tun c 10 200
 opkg update > /dev/null
 opkg install python3 ip-full > /dev/null
+if ! command -v fw4 > /dev/null; then
+    # fw3 的默认镜像没有 addrtype 的用户态扩展，仅在宿主加载 xt_addrtype 还不够。
+    opkg install iptables-mod-extra > /dev/null
+fi
 
 # 防火墙脚本要向 ubus 查询网络接口。
 ubusd &
@@ -24,16 +28,21 @@ ip netns exec smokelan ip link set eth0 up
 ip netns exec smokelan ip route add default via 192.0.2.1
 echo 1 > /proc/sys/net/ipv4/ip_forward
 
-uci set firewall.@zone[0].device='lan0'
+uci set 'firewall.@zone[0].device=lan0'
 uci commit firewall
 if command -v fw4 > /dev/null; then
     fw4 start
-    nft list chain inet fw4 forward > /dev/null
+    nft list chain inet fw4 forward | grep -q 'iifname "lan0" jump forward_lan'
 else
     # 容器共享宿主机内核。即使宿主机支持 nftables，旧固件也要验证 iptables。
     export DISABLE_NFTABLES=1
+    # fw3 按 /proc 中列出的表生成规则。先让内核准备好表，再检查局域网的转发链。
+    # 表不可见时 fw3 start 也可能成功，但 FORWARD 仍是空链，所有流量都直接放行。
+    iptables -w -t filter -S > /dev/null
+    iptables -w -t nat -S > /dev/null
+    cat /proc/net/ip_tables_names > /dev/null
     fw3 start
-    iptables -S FORWARD
+    iptables -S FORWARD | grep -q '^-A FORWARD -i lan0 .*zone_lan_forward'
 fi
 
 python3 compat/platform_smoke.py "$directory/oxidepath" --reference "$directory/mihomo" --openwrt \

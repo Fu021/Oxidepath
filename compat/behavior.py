@@ -57,6 +57,20 @@ def assign(keys, shards, durations):
     return owners
 
 
+def prepare_peers(wanted, *, complete=False):
+    """工作进程只有回环网络。下载和校验互通用的对端程序必须在父进程完成。"""
+    from easytier_cases import peer_archive
+    from tailscale_cases import packages
+    from zerotier_cases import node_package
+
+    if complete or wanted & {"exercise_easytier", SCRIPT + "easytier_dialer_cases"}:
+        peer_archive()
+    if complete or wanted & {"exercise_tailscale", "exercise_tailscale_direct"}:
+        packages()
+    if complete or wanted & {"exercise_zerotier", "exercise_zerotier_transport"}:
+        node_package()
+
+
 # --- 隔离 ---------------------------------------------------------------------------------------
 
 SYSCTLS = ("net/ipv4/ping_group_range", "net/ipv4/ip_unprivileged_port_start", "net/ipv4/ip_local_port_range")
@@ -289,6 +303,8 @@ def record(args):
         session.walk("candidate", lambda key, _: keys.append(key))
         owners = assign(keys, shards, durations)
         wanted = {key for key in keys if owners[key] == shard - 1 and (not args.only or key in args.only)}
+        # CI 只保存第一个分片的缓存，需覆盖其余分片用到的程序。
+        prepare_peers(wanted, complete=shard == 1 and not args.only)
         print(f"Recording {len(wanted)} of {len(keys)} groups with {args.jobs} workers", flush=True)
         logs = temporary / "first"
         records = pool(session, phases, wanted, durations, args.jobs, logs)

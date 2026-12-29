@@ -1108,7 +1108,9 @@ impl Runtime {
 
     async fn replace_tun(self: &Arc<Self>, services: &mut Services) {
         let snapshot = self.snapshot();
-        let tun = snapshot.config.tun.read().unwrap().clone();
+        let for_device =
+            |tun: &crate::inbound::tun::Config| tun.for_device(snapshot.resolver.is_some());
+        let tun = for_device(&snapshot.config.tun.read().unwrap());
         let config = tun.active();
         if services.tun.as_ref().map(|service| &service.config) != config {
             if let Some(service) = services.tun.take() {
@@ -1128,7 +1130,10 @@ impl Runtime {
                     .named_listeners
                     .get(*name)
                     .is_some_and(|listener| {
-                        listener.tun.as_ref() == Some(&active.service.config)
+                        listener
+                            .tun
+                            .as_ref()
+                            .is_some_and(|tun| for_device(tun) == active.service.config)
                             && listener.proxy == active.proxy
                             && listener.rule == active.rule
                     })
@@ -1151,10 +1156,10 @@ impl Runtime {
             .collect::<Vec<_>>();
         pending.sort_by(|(left, _), (right, _)| left.cmp(right));
         for (name, listener) in pending {
-            let Some(tun_config) = listener.tun.as_ref() else {
+            let Some(tun_config) = listener.tun.as_ref().map(for_device) else {
                 continue;
             };
-            if let Some(service) = self.start_tun(tun_config, &snapshot, Some(Arc::clone(&name))) {
+            if let Some(service) = self.start_tun(&tun_config, &snapshot, Some(Arc::clone(&name))) {
                 services.named_tuns.insert(
                     name,
                     NamedTunService {

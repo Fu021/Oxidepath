@@ -1,11 +1,17 @@
 use std::{
     collections::{HashMap, HashSet},
+    fs::{File, OpenOptions},
     io::{self, Write},
     net::IpAddr,
-    os::windows::{fs::OpenOptionsExt, process::CommandExt},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+        process::CommandExt,
+    },
+    path::Path,
     process::Command,
-    sync::{Mutex, OnceLock},
-    time::{Duration, Instant},
+    sync::OnceLock,
+    time::{Duration, Instant, SystemTime},
 };
 
 use ipnet::IpNet;
@@ -13,7 +19,7 @@ pub(super) use tun_rs::AsyncDevice;
 use tun_rs::DeviceBuilder;
 use windows_sys::{
     Win32::{
-        Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS},
+        Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, FARPROC},
         NetworkManagement::{
             IpHelper::{
                 ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
@@ -29,7 +35,11 @@ use windows_sys::{
         Networking::WinSock::{
             AF_INET, AF_INET6, IpDadStatePreferred, RouterDiscoveryDisabled, SOCKADDR_INET,
         },
-        Storage::FileSystem::FILE_SHARE_READ,
+        Storage::FileSystem::{
+            DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FileDispositionInfo, SetFileInformationByHandle,
+        },
         System::{
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
             Threading::CREATE_NO_WINDOW,
@@ -50,6 +60,7 @@ mod firewall;
 const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const LIBRARY: &str = "wintun.dll";
 const LIBRARY_DIRECTORY: &str = "oxidepath-wintun-";
+const LIBRARY_SUFFIX: usize = 6;
 
 /// The signed driver library from wintun.net, see `wintun/LICENSE.txt`.
 #[cfg(target_arch = "x86")]
@@ -67,31 +78,85 @@ pub(super) fn device_name(configured: &str) -> String {
 /// other program can replace it between the check and the load.
 struct Library {
     path: String,
-    _file: std::fs::File,
+    _file: File,
     _directory: tempfile::TempDir,
 }
 
+fn is_library(file: &mut File) -> io::Result<bool> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.len() != WINTUN.len() as u64
+    {
+        return Ok(false);
+    }
+    let mut written = Vec::with_capacity(WINTUN.len());
+    io::Read::read_to_end(file, &mut written)?;
+    Ok(written == WINTUN)
+}
+
+/// Delete the object we checked, even if the name has since been reused.
+fn delete_on_close(file: File) {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle and its disposition buffer stay valid until the call returns.
+    unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        );
+    }
+}
+
 /// A process cannot delete the library that it has loaded, so the next one does.
-fn remove_old_libraries() {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+fn remove_old_libraries(root: &Path, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
         let named = entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.starts_with(LIBRARY_DIRECTORY));
+            .and_then(|name| name.strip_prefix(LIBRARY_DIRECTORY))
+            .is_some_and(|id| {
+                id.len() == LIBRARY_SUFFIX && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            });
+        if !named {
+            continue;
+        }
+        // Do not follow junctions or let another process replace the directory during cleanup.
+        let Ok(directory) = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(entry.path())
+        else {
+            continue;
+        };
         // Another process may be about to load a library that it just wrote.
-        let old = entry.metadata().is_ok_and(|metadata| {
+        let old = directory.metadata().is_ok_and(|metadata| {
             metadata.is_dir()
+                && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
                 && metadata
                     .modified()
-                    .is_ok_and(|time| time.elapsed().is_ok_and(|age| age.as_secs() > 60))
+                    .is_ok_and(|time| now.duration_since(time).is_ok_and(|age| age.as_secs() > 60))
         });
-        if named && old {
-            // Both fail while another process uses the library.
-            let _ = std::fs::remove_file(entry.path().join(LIBRARY));
-            let _ = std::fs::remove_dir(entry.path());
+        if !old {
+            continue;
+        }
+        // A running process keeps the file open without sharing write or delete access.
+        let Ok(mut file) = OpenOptions::new()
+            .access_mode(FILE_GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(entry.path().join(LIBRARY))
+        else {
+            continue;
+        };
+        if is_library(&mut file).unwrap_or(false) {
+            delete_on_close(file);
+            delete_on_close(directory);
         }
     }
 }
@@ -101,24 +166,24 @@ fn library() -> io::Result<&'static Library> {
     if let Some(library) = LOADED.get() {
         return Ok(library);
     }
-    remove_old_libraries();
+    remove_old_libraries(&std::env::temp_dir(), SystemTime::now());
     let directory = tempfile::Builder::new()
         .prefix(LIBRARY_DIRECTORY)
+        .rand_bytes(LIBRARY_SUFFIX)
         .tempdir()?;
     let path = directory.path().join(LIBRARY);
-    let mut file = std::fs::OpenOptions::new()
+    let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)?;
     file.write_all(WINTUN)?;
     drop(file);
-    let mut file = std::fs::OpenOptions::new()
+    let mut file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&path)?;
-    let mut written = Vec::with_capacity(WINTUN.len());
-    io::Read::read_to_end(&mut file, &mut written)?;
-    if written != WINTUN {
+    if !is_library(&mut file)? {
         return Err(io::Error::other("the Wintun library was modified"));
     }
     let path = path
@@ -167,13 +232,14 @@ pub(super) fn open(config: &Config, name: &str, mtu: u16) -> io::Result<AsyncDev
     ] {
         if used {
             configure_interface(luid, ipv6, mtu, config.auto_route)?;
-            let servers = match config.dns_mode_or_default() {
-                "disabled" => Vec::new(),
-                _ => config
+            let servers = if config.system_dns {
+                config
                     .dns_servers()
                     .into_iter()
                     .filter(|server| server.is_ipv6() == ipv6)
-                    .collect(),
+                    .collect()
+            } else {
+                Vec::new()
             };
             set_dns(luid, device.if_index()?, ipv6, &servers)
                 .map_err(|error| io::Error::new(error.kind(), format!("set DNS: {error}")))?;
@@ -305,10 +371,7 @@ fn configure_interface(
 }
 
 /// Finds a function that older systems lack, which therefore must not be linked.
-fn system_function(
-    library: &str,
-    name: &std::ffi::CStr,
-) -> Option<unsafe extern "system" fn() -> isize> {
+fn system_function(library: &str, name: &std::ffi::CStr) -> FARPROC {
     // SAFETY: both names are NUL-terminated, and the library is never unloaded.
     unsafe {
         let library = LoadLibraryExW(
@@ -327,12 +390,15 @@ type SetInterfaceDnsSettings =
     unsafe extern "system" fn(GUID, *const DNS_INTERFACE_SETTINGS) -> u32;
 
 fn set_dns(luid: NET_LUID_LH, index: u32, ipv6: bool, servers: &[IpAddr]) -> io::Result<()> {
+    static SET_DNS: OnceLock<FARPROC> = OnceLock::new();
     let list = servers
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    if let Some(function) = system_function("iphlpapi.dll", c"SetInterfaceDnsSettings") {
+    if let Some(function) =
+        *SET_DNS.get_or_init(|| system_function("iphlpapi.dll", c"SetInterfaceDnsSettings"))
+    {
         // SAFETY: this is the documented signature.
         let function: SetInterfaceDnsSettings = unsafe { std::mem::transmute(function) };
         let mut identifier = GUID::from_u128(0);
@@ -375,8 +441,12 @@ fn set_dns(luid: NET_LUID_LH, index: u32, ipv6: bool, servers: &[IpAddr]) -> io:
 }
 
 fn flush_dns_cache() {
-    if let Some(function) = system_function("dnsapi.dll", c"DnsFlushResolverCache") {
-        // SAFETY: the function takes no arguments and returns an integer.
+    static FLUSH: OnceLock<FARPROC> = OnceLock::new();
+    if let Some(function) =
+        *FLUSH.get_or_init(|| system_function("dnsapi.dll", c"DnsFlushResolverCache"))
+    {
+        // SAFETY: DnsFlushResolverCache takes no arguments and returns a BOOL.
+        let function: unsafe extern "system" fn() -> i32 = unsafe { std::mem::transmute(function) };
         unsafe { function() };
     }
 }
@@ -424,8 +494,6 @@ pub(super) struct Routes {
     index: u32,
     addresses: Vec<IpNet>,
     taken: Vec<(IpNet, IpAddr)>,
-    /// The interfaces, with their address family, that sent from addresses of others before.
-    weak: Mutex<Vec<(NET_LUID_LH, bool)>>,
     _filters: Option<firewall::Filters>,
 }
 
@@ -463,7 +531,6 @@ impl Routes {
             index: device.if_index()?,
             addresses: ipv4.chain(ipv6).collect(),
             taken,
-            weak: Mutex::default(),
             _filters: filters,
         })
     }
@@ -574,36 +641,16 @@ impl Routes {
                     ),
                 );
             }
+            // The uplink may be shared with other programs. Its settings survive a crash.
             if row.WeakHostSend {
-                match set_weak_host_send(row.InterfaceLuid, ipv6, false) {
-                    Ok(()) => {
-                        self.remember_weak(row.InterfaceLuid, ipv6);
-                        tell(
-                            LogLevel::Warning,
-                            format!(
-                                "[TUN] disabled {family} weak host send on {device}, which would \
-                                 lead connections of this program back into the TUN"
-                            ),
-                        );
-                    }
-                    Err(error) => tell(
-                        LogLevel::Error,
-                        format!("[TUN] disable {family} weak host send on {device}: {error}"),
+                tell(
+                    LogLevel::Warning,
+                    format!(
+                        "[TUN] {family} WeakHostSend is enabled on {device}, connections of this \
+                         program may loop back into the TUN"
                     ),
-                }
+                );
             }
-        }
-    }
-
-    fn remember_weak(&self, luid: NET_LUID_LH, ipv6: bool) {
-        let mut weak = self.weak.lock().unwrap();
-        // SAFETY: every bit pattern is a valid number.
-        let value = |luid: &NET_LUID_LH| unsafe { luid.Value };
-        if !weak
-            .iter()
-            .any(|(known, family)| value(known) == value(&luid) && *family == ipv6)
-        {
-            weak.push((luid, ipv6));
         }
     }
 }
@@ -616,19 +663,8 @@ fn luid(name: &str) -> io::Result<NET_LUID_LH> {
     Ok(luid)
 }
 
-/// Whether an interface sends packets that carry the address of another interface.
-fn set_weak_host_send(luid: NET_LUID_LH, ipv6: bool, enabled: bool) -> io::Result<()> {
-    let mut row = interface(luid, ipv6)?;
-    row.WeakHostSend = enabled;
-    set_interface(row)
-}
-
 impl Drop for Routes {
     fn drop(&mut self) {
-        for (luid, ipv6) in self.weak.get_mut().unwrap().drain(..) {
-            // The interface may be gone.
-            let _ = set_weak_host_send(luid, ipv6, true);
-        }
         if !self.taken.is_empty() {
             flush_dns_cache();
         }
@@ -676,6 +712,38 @@ fn add_route(luid: NET_LUID_LH, destination: IpNet, gateway: IpAddr) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_only_removes_old_unused_copies_of_the_embedded_library() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |id: &str, contents: &[u8]| {
+            let path = root.path().join(format!("{LIBRARY_DIRECTORY}{id}"));
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join(LIBRARY), contents).unwrap();
+            path
+        };
+        let ours = write("Ab8dE9", WINTUN);
+        let active = write("Ef2gH3", WINTUN);
+        let other = write("backup", &vec![0; WINTUN.len()]);
+        let unrelated = write("user-backup", WINTUN);
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(active.join(LIBRARY))
+            .unwrap();
+        let now = SystemTime::now();
+        remove_old_libraries(root.path(), now);
+        assert!(ours.join(LIBRARY).is_file());
+        let later = now + Duration::from_secs(120);
+        remove_old_libraries(root.path(), later);
+        assert!(!ours.exists());
+        assert!(active.join(LIBRARY).is_file());
+        assert!(other.join(LIBRARY).is_file());
+        assert!(unrelated.join(LIBRARY).is_file());
+        drop(file);
+        remove_old_libraries(root.path(), later);
+        assert!(!active.exists());
+    }
 
     #[test]
     fn a_route_needs_its_own_gateway_and_a_zero_metric() {

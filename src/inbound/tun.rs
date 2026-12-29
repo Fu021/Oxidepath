@@ -430,6 +430,8 @@ pub(crate) struct Config {
     device: String,
     stack: StackMode,
     dns_mode: String,
+    /// 只在绑定设备时确定。不能让系统把查询交给没有解析器的 TUN。
+    system_dns: bool,
     mtu: u32,
     ipv4: Vec<Ipv4Net>,
     ipv6: Vec<Ipv6Net>,
@@ -496,6 +498,27 @@ pub(crate) struct Patch {
 }
 
 impl Config {
+    /// 将系统 DNS 接管状态纳入设备配置比较。仅切换解析器时，未接管系统 DNS 的设备继续运行。
+    pub(crate) fn for_device(&self, has_resolver: bool) -> Self {
+        let mut config = self.clone();
+        config.system_dns = self.enable && has_resolver && self.can_set_system_dns();
+        config
+    }
+
+    fn can_set_system_dns(&self) -> bool {
+        if self.dns_mode_or_default() == "disabled" || self.dns_servers().is_empty() {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            resolved::installed()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            cfg!(windows) || (cfg!(target_os = "macos") && self.extra.file_descriptor == 0)
+        }
+    }
+
     pub(crate) fn active(&self) -> Option<&Self> {
         self.enable.then_some(self)
     }
@@ -761,7 +784,6 @@ impl Config {
         }
     }
 
-    #[cfg(not(target_os = "freebsd"))]
     fn dns_mode_or_default(&self) -> &str {
         match self.dns_mode() {
             "" if self.auto_route && !cfg!(target_os = "macos") => "hijack",
@@ -932,6 +954,7 @@ impl RawTun {
             device: self.device,
             stack: self.stack,
             dns_mode: self.dns_mode,
+            system_dns: false,
             mtu: self.mtu,
             ipv4,
             ipv6,
@@ -1017,6 +1040,7 @@ impl RawNamedTun {
             device: self.device,
             stack: self.stack,
             dns_mode: self.dns_mode,
+            system_dns: false,
             mtu: self.mtu,
             ipv4: self.inet4_address,
             ipv6: self.inet6_address,
@@ -1202,10 +1226,10 @@ pub(crate) fn bind(
         .map(|backend| redirect::Redirect::install(config, &device_name, providers, backend))
         .transpose()?;
     #[cfg(target_os = "linux")]
-    let resolved = if config.dns_mode_or_default() == "disabled" {
-        None
-    } else {
+    let resolved = if config.system_dns {
         resolved::Link::configure(&device_name, &config.dns_servers())
+    } else {
+        None
     };
     Ok(Bound {
         #[cfg(target_os = "linux")]

@@ -61,7 +61,7 @@ jobs:
       - name: Check and test
         id: build
         run: |
-          python3 -B compat/test_behavior.py
+          python3 -B -m unittest discover -s compat -p 'test_*.py'
           python3 -B -m unittest discover -s benchmarks -p 'test_*.py'
           cargo +1.95.0 fmt --all -- --check
           cargo +1.95.0 clippy --locked --all-targets -- -D warnings
@@ -344,8 +344,9 @@ jobs:
             .cache/hysteria-v1
             .cache/zerotier
             .cache/tailscale
-          key: compat-assets-v1-${{ runner.arch }}-${{ hashFiles('compat/*reference*.json') }}
+          key: compat-assets-v2-${{ runner.arch }}-${{ hashFiles('compat/*reference*.json') }}
           restore-keys: |
+            compat-assets-v2-${{ runner.arch }}-
             compat-assets-v1-${{ runner.arch }}-
       # 基线、用例和夹具与上次核对时相同就不再运行固定版。
       - name: Look up the verified baseline

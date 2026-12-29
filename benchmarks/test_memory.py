@@ -157,6 +157,21 @@ class TransferTests(unittest.TestCase):
                 with self.assertRaises(ConnectionError):
                     bench.transfer_all([client], 32, os.getpid(), transfer)
 
+    def test_transfer_peak_includes_every_batch_and_partial_last_batch(self):
+        seen = []
+
+        def transfer(client, size):
+            seen.append((client, size))
+
+        # 每批一个任务，固定采样顺序。单独覆盖尾批不足一整批的情况。
+        with patch.object(bench, "memory", side_effect=lambda _: {"rss_mib": (10, 11, 15, 12)[len(seen)]}):
+            peak = bench.transfer_all(range(3), 32, 1, transfer, batch=1)
+        self.assertEqual(peak["rss_mib"], 15)
+        self.assertEqual(seen, [(0, 32), (1, 32), (2, 32)])
+        seen.clear()
+        bench.transfer_all(range(5), 16, os.getpid(), transfer, batch=2)
+        self.assertCountEqual(seen, [(index, 16) for index in range(5)])
+
     def test_record_retries_without_changing_connection_count(self):
         outcomes = [nullcontext(), TimeoutError("first"), ConnectionError("second"), nullcontext()]
         with (

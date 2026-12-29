@@ -25,7 +25,11 @@ use windows_sys::{
 };
 
 use super::Config;
-use crate::egress::{check, wide};
+use crate::{
+    config::LogLevel,
+    egress::{check, wide},
+    logging,
+};
 
 /// The ICMP type and code of a filter are stored where other protocols have their ports.
 const ICMP_TYPE: GUID = FWPM_CONDITION_IP_LOCAL_PORT;
@@ -197,6 +201,8 @@ impl Filters {
                 },
             )?;
         }
+        // Even without a built-in resolver, strict routing must keep DNS on the TUN.
+        let block_external_dns = config.dns_mode_or_default() == "hijack";
         for (ipv6, used) in [
             (false, !config.ipv4.is_empty()),
             (true, !config.ipv6.is_empty()),
@@ -218,7 +224,7 @@ impl Filters {
                     },
                 )?;
             }
-            if config.dns_mode_or_default() == "hijack" {
+            if block_external_dns {
                 filters.add(
                     &layer,
                     Filter {
@@ -235,6 +241,13 @@ impl Filters {
                     },
                 )?;
             }
+        }
+        if block_external_dns && !config.system_dns {
+            logging::print(
+                LogLevel::Warning,
+                "[TUN] strict-route blocks DNS outside the TUN, but the TUN has no DNS server. \
+                 Check dns.enable and the TUN address range",
+            );
         }
         Ok(filters)
     }

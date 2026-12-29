@@ -2,8 +2,9 @@
 
     python3 compat/platform_smoke.py PROGRAM [--reference REFERENCE] [--tun] [--json FILE]
 
-只用标准库、回环服务和临时目录。`--tun` 需要管理员权限：TUN 只接管文档保留网段和 fake-IP 网段，
-不影响本机其他流量。其他架构的程序用 `--launcher "qemu-mips-static"` 运行，Android 设备上的程序
+只用标准库、回环服务和临时目录。`--tun` 需要管理员权限，会设置路由和 DNS，请在隔离环境运行。
+TUN 路由只接管文档保留网段和 fake-IP 网段，`--windows-strict` 还会临时限制系统的 IPv6 和 DNS。
+其他架构的程序用 `--launcher "qemu-mips-static"` 运行，Android 设备上的程序
 用 `--adb` 运行。即使固定版也出错，基本转发和受支持系统上的 TUN 测试仍须通过。
 TUN 的内存分别在空闲、8 个并发下载尚未结束时和结束 3 秒后采样。强杀当场的残留只作记录，
 重新启用并正常退出后须清理干净。
@@ -46,6 +47,7 @@ TUN_LOAD_HOST = f"{TEST_NETWORK}.14"
 TUN_CHUNK = b"x" * 65536
 FAKE_NETWORK = "198.18."
 FAKE_NAME = "site.fake.smoke.test"
+LAN_UDP_NAME = "udp.fake.smoke.test"
 TUN_DEVICE = "utun225" if MACOS else "smoketun"
 
 
@@ -103,6 +105,11 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if self.path == "/sampling/big":
+            self.wfile.write(body[:65536])
+            self.server.ready.wait()
+            self.server.resume.wait(30)
+            body = body[65536:]
         self.wfile.write(body)
 
     def log_message(self, *_):
@@ -203,7 +210,7 @@ class Fixtures:
             Threaded(("127.0.0.1", 0), Origin), Threaded(("127.0.0.1", 0), Node), Threaded(("127.0.0.1", 0), Nameserver),
         ]
         self.origin, self.node, self.nameserver = (server.server_address[1] for server in self.servers)
-        self.node_server = self.servers[1]
+        self.origin_server, self.node_server = self.servers[:2]
         for server in self.servers:
             threading.Thread(target=server.serve_forever, daemon=True).start()
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -257,36 +264,53 @@ class Local:
     def run(self, *arguments):
         return output([*self.program, *arguments])
 
-    def shell(self, command):
+    def shell(self, command, *, required=False):
         try:
-            return output(shlex.split(command))[1]
+            code, text = output(shlex.split(command))
         except (OSError, subprocess.TimeoutExpired):
+            if required:
+                raise
             return ""
+        if required and (code or not text.strip()):
+            raise Failure(f"{command} exited with {code}: {text.strip() or 'empty output'}")
+        return text
 
     def start(self, *arguments):
+        if hasattr(self, "process") and self.running():
+            raise Failure("previous process is still running")
+        if WINDOWS:
+            # 没有控制台的运行器也需要和新进程共享控制台，才能定向发送 CTRL_BREAK_EVENT。
+            import ctypes
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            if not kernel.GetConsoleCP() and not kernel.AllocConsole():
+                raise ctypes.WinError(ctypes.get_last_error())
         self.log = open(self.root / "log.txt", "ab")
         flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {}
-        self.process = subprocess.Popen(
-            [*self.program, *arguments], stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT, **flags,
-        )
+        try:
+            self.process = subprocess.Popen(
+                [*self.program, *arguments], stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT, **flags,
+            )
+        except BaseException:
+            self.log.close()
+            raise
 
     def running(self):
         return self.process.poll() is None
 
     def stop(self, force=False):
-        if force:
-            self.process.kill()
-        elif WINDOWS:
-            self.process.send_signal(signal.CTRL_BREAK_EVENT)
-        else:
-            self.process.terminate()
         try:
+            if force:
+                self.process.kill()
+            elif WINDOWS:
+                self.process.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                self.process.terminate()
             self.process.wait(20)
             return True
-        except subprocess.TimeoutExpired:
+        except (OSError, subprocess.TimeoutExpired):
             self.process.kill()
             self.process.wait()
-            return False
+            raise
         finally:
             self.log.close()
 
@@ -370,8 +394,8 @@ class Android(Local):
     def run(self, *arguments):
         return self.adb("shell", shlex.join([*self.program, *arguments]), check=False)
 
-    def shell(self, command):
-        return self.adb("shell", command, check=False)[1]
+    def shell(self, command, *, required=False):
+        return self.adb("shell", command, check=required)[1]
 
     def start(self, *arguments):
         command = shlex.join([*self.program, *arguments])
@@ -410,11 +434,12 @@ class Android(Local):
 
 
 class Smoke:
-    def __init__(self, host, fixtures, tun, openwrt):
+    def __init__(self, host, fixtures, tun, openwrt, windows_strict=False):
         self.host = host
         self.fixtures = fixtures
         self.with_tun = tun
         self.openwrt = openwrt
+        self.windows_strict = windows_strict
         self.results = {}
         self.memory = {}
         self.mixed, self.controller, self.dns = free_ports(3)
@@ -464,8 +489,12 @@ class Smoke:
                 "MATCH,DIRECT",
             ],
         }
+        if self.openwrt:
+            # 局域网 UDP 经 TUN 还原域名，再由回环 DNS 上游解析到应答服务。
+            config["rules"].insert(0, f"DOMAIN,{LAN_UDP_NAME},DIRECT")
         if WINDOWS:
             config["external-controller-pipe"] = self.pipe
+            config["tun"]["strict-route"] = self.windows_strict
         elif not self.host.remote:
             config["external-controller-unix"] = "controller.sock"
         return config
@@ -593,10 +622,13 @@ class Smoke:
                     return "ok" if udp.recvfrom(65535)[0][10:] == PROBE[::-1] else "wrong payload"
             return "no answer"
 
-    def large_download(self):
+    def large_download(self, sampling=False):
         stream, _ = self.socks("127.0.0.1", self.fixtures.origin)
         with stream:
-            return "ok" if self.http_body(stream, self.origin_request("/big"))[1] == BIG else "wrong payload"
+            if sampling:
+                stream.settimeout(60)
+            request = self.origin_request("/sampling/big" if sampling else "/big")
+            return "ok" if self.http_body(stream, request) == (200, BIG) else "wrong payload"
 
     # 控制器
 
@@ -631,9 +663,18 @@ class Smoke:
     def local_controller(self):
         request = b"GET /version HTTP/1.1\r\nHost: smoke\r\nConnection: close\r\n\r\n"
         if WINDOWS:
-            with open(self.pipe, "r+b", buffering=0) as pipe:
-                pipe.write(request)
-                return pipe.read(64).split(b"\r\n")[0].decode()
+            # 同步管道的读写没有套接字那样的超时，交给可限时结束的子进程。
+            probe = (
+                "import sys\n"
+                "with open(sys.argv[1], 'r+b', buffering=0) as pipe:\n"
+                "    pipe.write(sys.stdin.buffer.read())\n"
+                "    sys.stdout.buffer.write(pipe.read(64))\n"
+            )
+            reply = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", probe, self.pipe], input=request,
+                stdout=subprocess.PIPE, check=True, timeout=10,
+            )
+            return reply.stdout.split(b"\r\n")[0].decode()
         with socket.socket(socket.AF_UNIX) as stream:
             stream.settimeout(10)
             # 套接字路径有长度上限，换到目录里用短名连接。
@@ -680,17 +721,31 @@ class Smoke:
         else:
             commands = [
                 "ip -o address", "ip rule", "ip -6 rule",
-                "ip route show table all", "ip -6 route show table all", "nft list tables",
+                "ip route show table all", "ip -6 route show table all",
             ]
-            if self.openwrt:
-                commands += ["ls /etc/nftables.d", "iptables-save", "nft list ruleset"]
+            if not self.openwrt:
+                commands.append("nft list tables")
+            elif shutil.which("fw4"):
+                commands += ["ls /etc/nftables.d", "nft list ruleset"]
+            else:
+                commands += ["iptables-save -t filter", "iptables-save -t nat"]
         lines = set()
         for command in commands:
-            output = self.host.shell(command)
-            if not output.strip() and (MACOS or WINDOWS):
-                raise Failure(f"no network snapshot from {command}")
+            firewall = self.openwrt and command.startswith(("iptables-save", "nft list"))
+            output = self.host.shell(command, required=MACOS or WINDOWS or FREEBSD or firewall)
             lines.update(line.strip() for line in output.splitlines())
         return lines
+
+    def windows_dns(self):
+        command = f"netsh interface ipv4 show dnsservers name={TUN_DEVICE}"
+        deadline = time.monotonic() + 10
+        while True:
+            servers = self.host.shell(command, required=True)
+            if re.search(r"\b198\.18\.0\.2\b", servers):
+                return "configured"
+            if time.monotonic() >= deadline:
+                return servers.strip()
+            time.sleep(0.5)
 
     def leftovers(self, wait=10):
         markers = (TUN_DEVICE.lower(), f"{TEST_NETWORK}.", FAKE_NETWORK, "lookup 2022", "mihomo", "oxidepath")
@@ -720,17 +775,67 @@ class Smoke:
                     return "unreachable"
                 time.sleep(0.5)
 
+    def forward_count(self, device=TUN_DEVICE):
+        """只看 FORWARD 链中双向放行 TUN 的规则，返回发往 TUN 的包数。"""
+        if shutil.which("fw4"):
+            rules = self.host.shell("nft list chain inet fw4 forward", required=True)
+            counts = dict(re.findall(
+                rf'([io])ifname "?{device}"? counter packets (\d+) bytes \d+ accept\b', rules,
+            ))
+        else:
+            # fw3 在 FORWARD 最前面跳入独立的链。仅检查 INPUT 也能让重定向的 TCP 通过。
+            rules = self.host.shell("iptables-save -c -t filter", required=True)
+            chains = set(re.findall(r" -A FORWARD -j (\S+)", rules))
+            counts = {
+                direction: count
+                for count, chain, direction in re.findall(
+                    rf"\[(\d+):\d+\] -A (\S+) -([io]) {device} -j ACCEPT\b", rules,
+                )
+                if chain in chains
+            }
+        if counts.keys() != {"i", "o"}:
+            raise Failure(f"missing TUN accept rules in the forward chain: {rules}")
+        return int(counts["o"])
+
     def firewall(self):
-        """OpenWrt 的防火墙是否放行 TUN 的转发流量。"""
-        rules = self.host.shell("nft list chain inet fw4 forward")
-        if "chain forward" not in rules:
-            rules = self.host.shell("iptables-save")
-        return "accepted" if re.search(rf'(iifname|-i) "?{TUN_DEVICE}"? .*(accept|ACCEPT)', rules) else "not accepted"
+        self.forward_count()
+        return "accepted"
+
+    def renamed_fw4(self, device):
+        """强杀后新网卡要被放行，旧网卡的放行规则须在重启时清除。"""
+        self.forward_count(device)
+        for chain in ("input", "forward"):
+            rules = self.host.shell(f"nft list chain inet fw4 {chain}", required=True)
+            if re.search(rf'\b[io]ifname "?{TUN_DEVICE}"? ', rules):
+                raise Failure(f"stale fw4 rules for {TUN_DEVICE}: {rules}")
+        return "ok"
 
     def forwarded(self):
         """局域网设备经软路由访问网站，设备由 openwrt_smoke.sh 放在另一个网络命名空间中。"""
         command = f"ip netns exec smokelan wget -q -T 5 -O - http://{TEST_NETWORK}.20/"
-        return self.host.shell(command).strip()
+        return self.host.shell(command, required=True).strip()
+
+    def forwarded_udp(self):
+        """TCP 重定向会走 INPUT。用非 DNS 的 UDP 请求验证局域网经 FORWARD 双向转发。"""
+        address = self.resolve(LAN_UDP_NAME)
+        if not address.startswith(FAKE_NETWORK):
+            raise Failure(f"expected a fake address for {LAN_UDP_NAME}, got {address}")
+        probe = """
+import socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+    client.settimeout(5)
+    client.connect((sys.argv[1], int(sys.argv[2])))
+    client.send(b"lan-udp")
+    print(client.recv(128).hex())
+"""
+        before = self.forward_count()
+        command = ["ip", "netns", "exec", "smokelan", sys.executable, "-c", probe, address, str(self.fixtures.echo)]
+        answer = self.host.shell(shlex.join(command), required=True).strip()
+        if answer != b"lan-udp"[::-1].hex():
+            raise Failure(f"unexpected LAN UDP echo: {answer}")
+        if self.forward_count() <= before:
+            raise Failure("the LAN UDP packet did not traverse the TUN forward rule")
+        return "ok"
 
     def tun_load(self):
         """通过真实的 TUN 路由同时下载，采样时所有请求都仍在回环节点上等待。"""
@@ -757,10 +862,14 @@ class Smoke:
 
     def tun(self):
         self.before = self.network()
+        if WINDOWS and any(TUN_DEVICE.lower() in line.lower() for line in self.before):
+            raise Failure(f"adapter {TUN_DEVICE} already exists, refusing to reuse it")
         self.check("tun.enable", lambda: self.set_tun(True))
         self.check("tun.tcp", lambda: self.tun_fetch(f"{TEST_NETWORK}.10"))
         working = self.results["tun.tcp"].startswith("via ")
         if working:
+            if WINDOWS:
+                self.check("tun.dns.interface", self.windows_dns)
             if not self.host.remote:
                 server = (f"{TEST_NETWORK}.53", 53)
                 self.check("tun.dns", lambda: self.fake(self.resolve_udp(server, FAKE_NAME)))
@@ -769,6 +878,7 @@ class Smoke:
             if self.openwrt:
                 self.check("tun.firewall", self.firewall)
                 self.check("tun.forwarded", self.forwarded)
+                self.check("tun.forwarded.udp", self.forwarded_udp)
             self.check("tun.load", self.tun_load)
         self.check("tun.disable", lambda: self.set_tun(False))
         self.check("tun.leftovers.disabled", self.leftovers)
@@ -781,30 +891,47 @@ class Smoke:
         self.check("tun.before-kill", lambda: [self.set_tun(True), self.tun_fetch(f"{TEST_NETWORK}.12")])
         self.host.stop(force=True)
         self.check("tun.leftovers.after-kill", lambda: self.leftovers(wait=0))
+        rename = self.openwrt and shutil.which("fw4")
+        if rename:
+            # fw4 的规则写在持久文件中。同名重启可能只覆盖旧文件，掩盖清理问题。
+            config = self.config()
+            config["tun"]["device"] = TUN_DEVICE + "2"
+            self.host.write("config.yaml", json.dumps(config))
         self.start()
         self.check("tun.after-kill", lambda: [self.set_tun(True), self.tun_fetch(f"{TEST_NETWORK}.13")])
+        if rename:
+            self.check("tun.fw4.renamed", lambda: self.renamed_fw4(config["tun"]["device"]))
         self.check("tun.stop-after-kill", self.host.stop)
         self.check("tun.leftovers.after-recovery", self.leftovers)
+        if rename:
+            self.host.write("config.yaml", json.dumps(self.config()))
         self.start()
 
     def load(self):
         time.sleep(2)
         self.memory["idle"] = self.host.rss()
-        with contextlib.suppress(OSError):
-            threads = [threading.Thread(target=self.load_worker) for _ in range(16)]
-            for thread in threads:
-                thread.start()
-            time.sleep(1)
-            self.memory["load"] = self.host.rss()
-            for thread in threads:
-                thread.join()
+        # 不使用固定延时，在速度较快的机器上也能保证采样时仍有 16 条传输中的连接。
+        count = 16
+        origin = self.fixtures.origin_server
+        origin.ready = threading.Barrier(count + 1, timeout=45)
+        origin.resume = threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
+            workers = [pool.submit(self.load_worker) for _ in range(count)]
+            try:
+                origin.ready.wait()
+                self.memory["load"] = self.host.rss()
+            finally:
+                origin.resume.set()
+            for worker in workers:
+                worker.result()
         time.sleep(3)
         self.memory["settled"] = self.host.rss()
+        return "ok"
 
     def load_worker(self):
-        for _ in range(12):
-            with contextlib.suppress(OSError):
-                self.large_download()
+        for index in range(12):
+            if self.large_download(sampling=index == 11) != "ok":
+                raise Failure("wrong payload during concurrent downloads")
 
     def run(self, program):
         fixtures = self.fixtures
@@ -824,7 +951,7 @@ class Smoke:
             self.checks()
             if self.with_tun:
                 self.tun()
-            self.load()
+            self.check("load", self.load)
             self.check("stop", self.host.stop)
             self.start()
             self.check("restart", lambda: self.socks_probe("127.0.0.1"))
@@ -888,6 +1015,7 @@ EXPECTED = {
     "socks5.dns": "ok",
     "socks5.node": f"via {FAKE_NAME}:80",
     "socks5.large": "ok",
+    "load": "ok",
     "socks5.udp": "ok",
     "rule.reject": "closed",
     "dns.real": "127.0.0.1",
@@ -900,11 +1028,14 @@ EXPECTED = {
     "tun.enable": 204,
     "tun.tcp": f"via {TEST_NETWORK}.10:80",
     "tun.dns": "fake address",
+    "tun.dns.interface": "configured",
     "tun.dns.tcp": "fake address",
     "tun.load": "ok",
     "tun.fake-ip": f"via {FAKE_NAME}:80",
     "tun.firewall": "accepted",
     "tun.forwarded": f"via {TEST_NETWORK}.20:80",
+    "tun.forwarded.udp": "ok",
+    "tun.fw4.renamed": "ok",
     "tun.disable": 204,
     "tun.leftovers.disabled": "clean",
     "tun.again": [204, f"via {TEST_NETWORK}.11:80"],
@@ -951,9 +1082,12 @@ def main():
     parser.add_argument("--launcher", default="", help="运行程序所用的模拟器命令")
     parser.add_argument("--adb", action="store_true", help="在 adb 连接的 Android 设备上运行")
     parser.add_argument("--tun", action="store_true", help="同时检查 TUN，需要管理员权限")
+    parser.add_argument("--windows-strict", action="store_true", help="仅限 Windows 隔离测试机，启用严格路由，暂时限制系统 IPv6 和 DNS")
     parser.add_argument("--openwrt", action="store_true", help="同时检查 auto-redirect 与 OpenWrt 防火墙")
     parser.add_argument("--json", type=Path, help="保存两个程序的结果和内存占用")
     arguments = parser.parse_args()
+    if arguments.windows_strict and (not WINDOWS or not arguments.tun or arguments.adb):
+        parser.error("--windows-strict requires local Windows and --tun")
 
     report = {}
     failures = []
@@ -965,7 +1099,7 @@ def main():
         for name, program in programs.items():
             print(f"{name}:", flush=True)
             host = Android() if arguments.adb else Local(shlex.split(arguments.launcher))
-            smoke = Smoke(host, fixtures, arguments.tun or arguments.openwrt, arguments.openwrt)
+            smoke = Smoke(host, fixtures, arguments.tun or arguments.openwrt, arguments.openwrt, arguments.windows_strict)
             try:
                 smoke.run(program)
             except (Failure, OSError, subprocess.SubprocessError) as error:

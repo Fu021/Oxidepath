@@ -76,8 +76,8 @@ case "$build" in
         ;;
     android)
         bin=${ANDROID_NDK_HOME:-$ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin
-        # NDK 仍支持的最低版本，新系统同样可用。
-        use_compiler "$bin/${target/armv7-/armv7a-}21-clang" "$bin/llvm-ar"
+        # 接口枚举和 DHCP 用到的 getifaddrs、freeifaddrs 从 Android API 24 起提供。
+        use_compiler "$bin/${target/armv7-/armv7a-}24-clang" "$bin/llvm-ar"
         ;;
 esac
 

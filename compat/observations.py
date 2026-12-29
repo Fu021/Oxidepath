@@ -22,6 +22,15 @@ DEVIATIONS = {
     },
     # #3262：跳过解析失败的 STUN 服务器。
     "hysteria2-realm-client-unresolved-stun-tcp": True,
+    # #3649：与 share_link_url_cases 一样，接受整段 Base64 带补位的旧式 SS 链接。
+    **{
+        f"leniency-share-{index}": [{
+            "name": name, "type": "Shadowsocks", "udp": True, "uot": False, "xudp": False,
+            "tfo": False, "mptcp": False, "smux": False, "interface": "", "routing-mark": 0,
+            "dialer-proxy": "",
+        }]
+        for index, name in (("01", "ss-legacy"), ("77", "ss-legacy-padded"))
+    },
     # #3674：Trojan 分享链接保留 `host`。
     **{
         f"provider-link-fields-trojan-{network}-{label}": TROJAN_LINK | {

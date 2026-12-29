@@ -233,12 +233,12 @@ def upload(client, size):
         raise ConnectionError("upload not acknowledged")
 
 
-def transfer_all(clients, size, pid, transfer):
+def transfer_all(clients, size, pid, transfer, *, batch=100):
     # 任何连接传输不完整都必须传回主线程，不能把部分负载当成有效样本。
     peak = memory(pid)
-    with ThreadPoolExecutor(max_workers=100) as pool:
-        for start in range(0, len(clients), 100):
-            pending = [pool.submit(transfer, client, size) for client in clients[start:start + 100]]
+    with ThreadPoolExecutor(max_workers=batch) as pool:
+        for start in range(0, len(clients), batch):
+            pending = [pool.submit(transfer, client, size) for client in clients[start:start + batch]]
             while pending:
                 done, pending = wait(pending, timeout=0.05)
                 for task in done:

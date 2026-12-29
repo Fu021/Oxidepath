@@ -459,9 +459,13 @@ rules:
 
 在 Linux 上可配合 `auto-route: true` 启用 `auto-redirect: true`，优先使用 `nft`，需要加载 nftables 的 NAT 和连接跟踪支持。`nft` 不可用或设置了环境变量 `DISABLE_NFTABLES=1` 时改用 `iptables` 和 `ip6tables`，旧版 OpenWrt 与 Android 走这一路径。它将选中的本机及转发 TCP 连接送入透明监听器，并将来自本地网段的转发 DNS 查询交给 TUN。本机发出的 TCP DNS 查询经监听器到达时，同样按 `dns-hijack` 处理。其他 UDP 数据报沿用自动路由。`route-address-set` 和 `route-exclude-address-set` 可引用 IP CIDR 规则集，启用基于标记的路由，这两项只在使用 nftables 时有效，改用 iptables 时会记录警告并忽略，全部流量仍进入 TUN；规则集更新后 nftables 集合随之更新。可通过 `auto-redirect-input-mark`、`auto-redirect-output-mark` 和 `auto-redirect-iproute2-fallback-rule-index` 覆盖标记及回退规则优先级。重载关闭功能或正常退出时会清理 Oxidepath 创建的规则、nftables 表和 iptables 链。
 
-在使用 fw4 防火墙的 OpenWrt（22.03 及以后）上，程序会写入 `/etc/nftables.d/0-oxidepath-<设备>-auto-redirect.nft` 并执行 `fw4 reload`，放行经 TUN 网卡转发的流量，退出时删除该文件并再次重载。
+同时配置 `route-address` 和 `route-address-set` 时，固定版和 Oxidepath 都只接管二者共同匹配的地址。静态排除和规则集排除任意一项命中，流量就会绕过 TUN。需要合并多个来源时，可把固定网段写成内联 `ipcidr` 规则集，与其他规则集一同列在 `route-address-set` 下，并省略 `route-address`。
 
-启用自动路由时，Linux 的 `dns-mode` 默认为 `hijack`，把转发来的 DNS 查询改投 TUN。设为 `native` 或 `disabled` 时不安装这些改投规则。除 `disabled` 外，存在 `resolvectl` 时还会把 systemd-resolved 的默认解析指向 TUN，退出时还原。
+在使用 fw4 防火墙的 OpenWrt（22.03 及以后）上，程序会写入 `/etc/nftables.d/0-oxidepath-<设备>-auto-redirect.nft` 并执行 `fw4 reload`，放行经 TUN 网卡转发的流量，退出时删除该文件并再次重载。若上次被强制结束，重新启用自动重定向时，即使设备已改名，也会清理旧设备的规则文件。仍被使用或经过手工修改的文件会保留。
+
+使用 fw3 的 OpenWrt 21.02.7 还需要装有 `iptables-mod-extra`，其中的 `addrtype` 匹配模块用于排除发往路由器自身的连接。如果 `iptables -m addrtype --help` 提示无法加载该模块，请先执行 `opkg update && opkg install iptables-mod-extra`，再启用 `auto-redirect`。
+
+启用自动路由时，Linux 的 `dns-mode` 默认为 `hijack`，把转发来的 DNS 查询改投 TUN。设为 `native` 或 `disabled` 时不安装这些改投规则。除 `disabled` 外，当内置解析器启用且存在 `resolvectl` 时，还会把 systemd-resolved 的默认解析指向 TUN，退出时还原。
 
 顶层 `tun` 与 mihomo 一致，不读取 `inet4-address`：TUN 的 IPv4 地址取 `dns.fake-ip-range` 首个地址的 `/30`，IPv6 地址使用 `inet6-address`（默认 `fdfe:dcba:9876::1/126`）。关闭顶层 `ipv6` 或系统检测不到可用的 IPv6 单播地址时，不分配 TUN IPv6 地址，也不启用 IPv6 fake-IP。环境变量 `SKIP_SYSTEM_IPV6_CHECK=1` 可跳过系统探测。需要自定义 IPv4 地址时使用命名 TUN 监听器。`gso`、`exclude-src-port`、`exclude-dst-port`、`loopback-address`、`include-package`、`udp-timeout`、`congestion-controller`、`file-descriptor`、`recvmsgx` 等选项按 mihomo 的类型校验并在 `GET /configs` 中回显，在 Linux 上不改变转发。
 
@@ -471,7 +475,7 @@ rules:
 
 手动部署时可关闭 `auto-route` 和 `auto-detect-interface`，再用 `ip link show dev oxidepath0` 确认接口已创建，并把所需的目的网段路由到该接口。使用默认 IPv4 fake-IP 地址池时，可添加 `ip route add 198.18.0.0/16 dev oxidepath0`。使用 IPv6 fake-IP 时，把 `dns.fake-ip-range6` 对应网段也路由到该接口。若捕获范围包含真实目标地址，请用策略路由排除 Oxidepath 的出站连接。
 
-`dns-hijack` 将经 TUN 到达匹配目的地址和端口的 TCP、UDP DNS 查询交给同一个解析器。可填写明确的 `IP:端口` 或 `[IPv6]:端口`，也可用 `any:53` 匹配任意地址的 53 端口。省略该列表时默认匹配任意地址的 53 端口。列表为空时仍会处理送往各 TUN 接口地址的下一个 IP 的 53 端口查询，例如默认 IPv4 下的 `198.18.0.2:53`。仅通过 TUN 提供 DNS 时，启用 `dns.enable` 即可省略 `dns.listen`。解析器关闭时，被截获的请求收到 `SERVFAIL`。
+`dns-hijack` 将经 TUN 到达匹配目的地址和端口的 TCP、UDP DNS 查询交给同一个解析器。可填写明确的 `IP:端口` 或 `[IPv6]:端口`，也可用 `any:53` 匹配任意地址的 53 端口。省略该列表时默认匹配任意地址的 53 端口。列表为空时仍会处理送往各 TUN 接口地址的下一个 IP 的 53 端口查询，例如默认 IPv4 下的 `198.18.0.2:53`。仅通过 TUN 提供 DNS 时，启用 `dns.enable` 即可省略 `dns.listen`。解析器关闭时，不会将系统 DNS 指向 TUN，但被截获的请求仍会收到 `SERVFAIL`。在 Windows 上启用 `strict-route` 且 `dns-mode` 为 `hijack` 时，仍会阻止其他程序从 TUN 以外发送 53 端口查询。此时请启用内置解析器并确保 TUN 网段留有 DNS 地址。
 
 `gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、接口和 UID 筛选、出口切换和配置重载。网卡意外消失后，程序每秒尝试重建一次，关闭 TUN 或停止程序会取消重试。恢复期间系统流量可能绕过代理。
 
@@ -485,7 +489,7 @@ rules:
 
 | 平台 | 使用方式与限制 |
 | --- | --- |
-| Windows | 以管理员权限运行。程序内置与架构对应的 Wintun 库。开启 `auto-route` 后按网段安装路由，`strict-route` 还通过 Windows 筛选平台限制其他程序绕过 TUN，会影响绑定其他网卡的应用。 |
+| Windows | 以管理员权限运行。程序内置与架构对应的 Wintun 库。开启 `auto-route` 后按网段安装路由，`strict-route` 还通过 Windows 筛选平台限制其他程序绕过 TUN，会影响绑定其他网卡的应用。物理出口启用转发或 `WeakHostSend` 时，代理自身的流量可能绕回 TUN。程序会记录警告，保留其他网卡原有的设置。 |
 | macOS | 创建网卡和调整路由需要相应权限。省略 `device` 时自动选择空闲的 `utunN`，指定时请使用如 `utun8` 的名称。默认 `dns-mode: disabled`，需要设置系统 DNS 时显式启用 `native` 或 `hijack`。 |
 | Android | 提供命令行程序。自行创建设备和安装路由需要系统权限。`include-android-user`、`include-package` 和 `exclude-package` 按用户和应用 UID 筛选，按包名筛选需要读取 `/data/system/packages.xml`。自动重定向使用 iptables。 |
 | FreeBSD | 可使用常规代理端口，不提供 TUN。进程查找只在 64 位系统上启用。指定出口网卡时使用该网卡上与目标地址族相同的本地地址。 |

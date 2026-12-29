@@ -12,6 +12,9 @@ on:
         description: Also run the unit tests on Windows and macOS
         type: boolean
         default: true
+      source-run:
+        description: Only rerun smoke tests on packages from this main branch workflow run ID
+        default: ''
       patch:
         description: Uncommitted changes to test, from git diff --binary | xz -9e | base64 -w0
         default: ''
@@ -28,11 +31,13 @@ on:
         default: ''
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
   packages:
     name: Packages
+    if: ${{ !inputs.source-run }}
     uses: ./.github/workflows/platform-packages.yml
     with:
       packages: ${{ inputs.packages }}
@@ -53,21 +58,38 @@ jobs:
       android: ${{ steps.select.outputs.android }}
       openwrt: ${{ steps.select.outputs.openwrt }}
     steps:
-      - if: needs.packages.result == 'failure'
+      - if: needs.packages.result == 'failure' || inputs.source-run
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - id: built
-        if: needs.packages.result == 'failure'
+        if: needs.packages.result == 'failure' || inputs.source-run
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.source-run }}
+          PACKAGES: ${{ inputs.packages }}
         run: |
+          # 手动复测只接受本仓库 main 的打包产物。发布流程不接受此输入，始终从头构建。
+          if [[ -n "$SOURCE_RUN" ]]; then
+            [[ "$SOURCE_RUN" =~ ^[1-9][0-9]*$ && "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" |
+              jq -er --arg repo "$GITHUB_REPOSITORY" '
+                select(.event == "workflow_dispatch" and .head_repository.full_name == $repo and
+                  .head_branch == "main" and (.path == ".github/workflows/platform-tests.yml" or
+                  .path == ".github/workflows/platform-packages.yml")) |
+                "Testing packages from \(.html_url), commit \(.head_sha)"' | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           # 被调用的工作流失败时可能没有输出，以本次实际上传的包为准。
-          targets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+          targets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/${SOURCE_RUN:-$GITHUB_RUN_ID}/artifacts" \
             --jq '.artifacts[] | select(.expired == false) | .name' |
-            jq -Rsc --slurpfile all packaging/platforms/targets.json \
-              'split("\n") as $built | $all[0] | map(select(("package-" + .package) | IN($built[])))')
+            jq -Rsc --slurpfile all packaging/platforms/targets.json --arg packages "$PACKAGES" '
+              split("\n") as $built | $all[0] | map(select(("package-" + .package) | IN($built[]))) |
+              [$packages | scan("[^[:space:]]+")] as $wanted |
+              if $wanted == ["all"] or env.SOURCE_RUN == "" then .
+              elif ($wanted - map(.package) | length) != 0 then error("missing requested packages")
+              else map(select(.package | IN($wanted[]))) end |
+              if length == 0 then error("no packages to test") else . end')
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
       - id: select
         env:
@@ -83,11 +105,11 @@ jobs:
 
   unit:
     name: Unit tests (${{ matrix.os }})
-    if: inputs.unit-tests
+    if: inputs.unit-tests && !inputs.source-run
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, windows-11-arm, macos-15, macos-15-intel]
+        os: [windows-2025, windows-11-arm, macos-26, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -144,6 +166,8 @@ jobs:
         with:
           name: package-${{ matrix.package }}
           path: smoke
+          github-token: ${{ inputs.source-run && github.token || '' }}
+          run-id: ${{ inputs.source-run || github.run_id }}
       - &prepare
         name: Unpack the package and the reference
         shell: bash
@@ -191,7 +215,7 @@ jobs:
         env:
           PYTHONUTF8: '1'
         run: |
-          python compat/platform_smoke.py smoke/oxidepath.exe --reference smoke/mihomo.exe --tun \
+          python compat/platform_smoke.py smoke/oxidepath.exe --reference smoke/mihomo.exe --tun --windows-strict \
             --version "$(cat smoke/VERSION)" --json smoke/result.json
       - &upload
         if: always()
@@ -245,28 +269,24 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.select.outputs.android) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - *checkout
       - *patch
       - *download
       - *prepare
       - name: Enable KVM
+        if: matrix.image == 'x86_64'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Run in an emulator
-        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        with:
-          api-level: ${{ matrix.api }}
-          arch: x86_64
-          target: default
-          # 每行单独执行。
-          script: |
-            adb root
-            adb wait-for-device
-            python3 compat/platform_smoke.py smoke/oxidepath --reference smoke/mihomo --adb --tun --version "$(cat smoke/VERSION)" --json smoke/result.json
+        env:
+          API: ${{ matrix.api }}
+          IMAGE: ${{ matrix.image }}
+          PACKAGE: ${{ matrix.package }}
+        run: bash compat/android_smoke.sh smoke
       - *upload
 
   openwrt:

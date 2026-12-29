@@ -123,9 +123,10 @@ impl Routes {
                 }
             }
         }
-        let servers = match config.dns_mode_or_default() {
-            "disabled" => Vec::new(),
-            _ => config.dns_servers(),
+        let servers = if config.system_dns {
+            config.dns_servers()
+        } else {
+            Vec::new()
         };
         let dns = if servers.is_empty() {
             None

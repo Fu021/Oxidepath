@@ -70,7 +70,7 @@ def origin():
 
 
 @contextmanager
-def network():
+def network(*, lan_return=False):
     with subprocess.Popen(
         ["unshare", "-n", sys.executable, "-B", str(Path(__file__).resolve()), "--origin"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -97,7 +97,13 @@ def network():
                 command("ip", *args)
             server.stdin.write("start\n")
             server.stdin.flush()
-            yield json.loads(server.stdout.readline())
+            ports = json.loads(server.stdout.readline())
+            if lan_return:
+                # 让没有进入 TUN 的局域网连接也能收到回包，直接从源地址判断实际路径。
+                peer = ["nsenter", "-t", str(server.pid), "-n", "ip"]
+                command(*peer, "route", "add", "10.92.0.0/30", "via", EGRESS4)
+                command(*peer, "-6", "route", "add", "fd92::/64", "via", EGRESS6)
+            yield ports
         finally:
             server.stdin.close()
             server.wait(timeout=10)
@@ -731,6 +737,71 @@ def wait_for_redirect_set(table, name, expected):
     raise AssertionError(f"Set {name} did not reach {expected}: {observed}")
 
 
+def forwarded_echo(namespace, target, port, protocol):
+    return subprocess.check_output([
+        *namespace, sys.executable, "-B", str(Path(__file__).resolve()), "--echo", target, str(port), protocol,
+    ], timeout=8, text=True).strip()
+
+
+def combined_route_cases(binary, settings, mixed, controller):
+    """静态网段和动态规则集同时配置。只有进入 TUN 的连接才从 wan1 发往回显服务。"""
+    import run
+
+    match = [f"{IPV4}/32", f"{IPV6}/128"]
+    miss = ["203.0.113.4/32", "2001:db8:1::4/128"]
+    result = {}
+    before = nft_tables()
+    with network(lan_return=True) as (port, port6), forwarded_client() as namespace:
+        command("ip", "route", "add", "default", "via", "10.91.0.2", "dev", "wan1", "metric", "200")
+        command("ip", "-6", "route", "add", "default", "via", "fd91::2", "dev", "wan1", "metric", "2000")
+
+        def observe(label):
+            for family, target, service in ((4, IPV4, port), (6, IPV6, port6)):
+                for protocol in ("tcp", "udp"):
+                    key = f"mark-combined-{label}-ipv{family}-{protocol}"
+                    result[key] = {
+                        "local": echo(target, service, protocol),
+                        "forwarded": forwarded_echo(namespace, target, service, protocol),
+                    }
+
+        for label, addresses, excluded, excluded_set in (
+            ("both", match, [], miss),
+            ("provider-only", miss, [], miss),
+            ("static-exclusion", [], match, miss),
+            ("provider-exclusion", match, [], match),
+        ):
+            tun = settings["tun"] | {
+                "auto-redirect": True, "route-address": addresses, "route-exclude-address": excluded,
+                "route-address-set": ["include"], "route-exclude-address-set": ["exclude"],
+            }
+            config = settings | {
+                "tun": tun, "proxies": [{"name": "via", "type": "direct", "interface-name": "wan1"}],
+                "rules": ["MATCH,via"],
+                "rule-providers": {
+                    "include": {"type": "file", "behavior": "ipcidr", "format": "text", "path": "include.txt"},
+                    "exclude": {"type": "inline", "behavior": "ipcidr", "payload": excluded_set},
+                },
+            }
+            with run.running_process(
+                binary, json.dumps(config), mixed, files={"include.txt": "\n".join(match) + "\n"},
+            ) as (directory, _):
+                wait_for_controller(controller)
+                wait_for_redirect_table(before)
+                _, table = (nft_tables() - before).pop()
+                for family, address in ((4, IPV4), (6, IPV6)):
+                    wait_for_redirect_set(table, f"inet{family}_route_address_set", [address])
+                if label == "both":
+                    first_redirect_tcp([], IPV4, port, controller)
+                observe(label)
+                if label == "both":
+                    (directory / "include.txt").write_text("\n".join(miss) + "\n", encoding="utf-8")
+                    request(controller, "/providers/rules/include", "PUT")
+                    for family, prefix in zip((4, 6), miss):
+                        wait_for_redirect_set(table, f"inet{family}_route_address_set", [prefix.split("/")[0]])
+                    observe("static-only-after-refresh")
+    return result
+
+
 def auto_redirect_mark_cases(binary, settings, mixed, controller):
     import run
 
@@ -763,10 +834,7 @@ def auto_redirect_mark_cases(binary, settings, mixed, controller):
                 result[f"mark-{label}-local-tcp"] = redirect_tcp([], address, service, controller)
                 result[f"mark-{label}-forwarded-tcp"] = redirect_tcp(namespace, address, service, controller)
                 result[f"mark-{label}-local-udp"] = echo(address, service, "udp")
-                result[f"mark-{label}-forwarded-udp"] = subprocess.check_output([
-                    *namespace, sys.executable, "-B", str(Path(__file__).resolve()),
-                    "--redirect-udp", address, str(service),
-                ], timeout=8, text=True).strip()
+                result[f"mark-{label}-forwarded-udp"] = forwarded_echo(namespace, address, service, "udp")
             result["mark-controller"] = {
                 key: value for key, value in request(controller, "/configs")["body"]["tun"].items()
                 if key in marks or key in ("route-address-set", "route-exclude-address-set")
@@ -900,6 +968,7 @@ def run_cases(binary, *, restore=False):
         result["unrelated-routes-preserved"] = routing(100, 100) == unrelated_routes
     result.update(auto_redirect_cases(binary, settings, mixed, controller))
     result.update(auto_redirect_mark_cases(binary, settings, mixed, controller))
+    result.update(combined_route_cases(binary, settings, mixed, controller))
     result.update(iptables_cases(binary, settings, mixed, controller))
     result.update(system_ipv6_cases(binary, settings, mixed, controller))
     result.update(killed_cases(binary, settings, mixed, controller))
@@ -913,8 +982,8 @@ if __name__ == "__main__":
         origin()
     elif sys.argv[1] == "--redirect-client":
         redirect_tcp_client(sys.argv[2], int(sys.argv[3]))
-    elif sys.argv[1] == "--redirect-udp":
-        print(echo(sys.argv[2], int(sys.argv[3]), "udp"))
+    elif sys.argv[1] == "--echo":
+        print(echo(sys.argv[2], int(sys.argv[3]), sys.argv[4]))
     elif sys.argv[1] == "--redirect-dns":
         print(json.dumps(exchange_dns(None, (sys.argv[2], 53), "A", sys.argv[3])))
     else:

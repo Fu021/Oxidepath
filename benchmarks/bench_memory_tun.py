@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""比较 TUN 入站在空闲、300 条连接、下载后和断开后的常驻内存。
+"""比较 TUN 入站在空闲、300 条连接、下载期间、下载后和断开后的常驻内存。
 
 脚本在 `unshare -rn` 的网络命名空间中运行，不改动宿主网络。客户端连接经 TUN 进入，由规则转给回环 SOCKS5 服务。mihomo 的
 `system` 栈使用内核套接字，其缓冲不计入进程内存；`gvisor` 栈与 Oxidepath 一样在进程内保存缓冲。
@@ -9,7 +9,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import resource
 import socket
 import struct
@@ -19,16 +18,13 @@ import tempfile
 from threading import Thread
 import time
 
+from bench_memory import download, memory, transfer_all
+
 LOOPBACK = "127.0.0.1"
 DEVICE = "memtun0"
 CONNECTIONS = 300
 # meow-rs 默认只接受 256 条并发连接。
 EXTRA = {"meow": {"max-connections": 0}}
-
-
-def memory(pid):
-    rollup = dict(re.findall(r"(\w+):\s+(\d+) kB", Path(f"/proc/{pid}/smaps_rollup").read_text()))
-    return {"rss_mib": round(int(rollup["Rss"]) / 1024, 1), "anonymous_mib": round(int(rollup["Anonymous"]) / 1024, 1)}
 
 
 def receive(connection, size):
@@ -67,14 +63,6 @@ def accept(listener):
         Thread(target=serve, args=(connection,), daemon=True).start()
 
 
-def download(client, size):
-    client.sendall(struct.pack("!I", size))
-    while size:
-        chunk = client.recv(min(65536, size))
-        assert chunk
-        size -= len(chunk)
-
-
 def measure(binary, stack, port, extra):
     samples = {}
     with tempfile.TemporaryDirectory() as directory:
@@ -102,12 +90,7 @@ def measure(binary, stack, port, extra):
             time.sleep(3)
             samples["connected"] = memory(process.pid)
             for size in (20_000, 1_000_000):
-                for start in range(0, CONNECTIONS, 50):
-                    threads = [Thread(target=download, args=(client, size)) for client in clients[start:start + 50]]
-                    for thread in threads:
-                        thread.start()
-                    for thread in threads:
-                        thread.join()
+                samples[f"download-peak-{size}"] = transfer_all(clients, size, process.pid, download, batch=50)
                 time.sleep(1)
                 samples[f"downloaded-{size}"] = memory(process.pid)
             for client in clients:

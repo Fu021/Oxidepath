@@ -71,6 +71,21 @@ class RepeatTests(unittest.TestCase):
 
 
 class RecordingTests(unittest.TestCase):
+    def test_peers_are_prepared_before_network_isolation(self):
+        for groups, complete, calls in [
+            ({"exercise_tailscale_config"}, False, (0, 0, 0)),
+            ({"script:easytier_dialer_cases"}, False, (1, 0, 0)),
+            ({"exercise_tailscale_direct", "exercise_zerotier_transport"}, False, (0, 1, 1)),
+            ({"exercise_easytier", "exercise_tailscale", "exercise_zerotier"}, False, (1, 1, 1)),
+            (set(), True, (1, 1, 1)),
+        ]:
+            with self.subTest(groups=groups, complete=complete), \
+                    patch("easytier_cases.peer_archive") as easytier, \
+                    patch("tailscale_cases.packages") as tailscale, \
+                    patch("zerotier_cases.node_package") as zerotier:
+                behavior.prepare_peers(groups, complete=complete)
+                self.assertEqual((easytier.call_count, tailscale.call_count, zerotier.call_count), calls)
+
     def replay(self, phases, *, require_reference=False):
         with TemporaryDirectory() as directory, patch.object(behavior, "ROOT", Path(directory)):
             (behavior.ROOT / "expected.json").write_text('{"a":true}', encoding="utf-8")
@@ -113,6 +128,15 @@ class RecordingTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, golden)
                 self.assertFalse(same_value(golden[name], result))
+
+    def test_padded_legacy_ss_links_keep_all_fields_of_the_unpadded_node(self):
+        golden = json.loads((behavior.ROOT / "expected.json").read_text(encoding="utf-8"))
+        candidate = candidate_baseline(golden)
+        [raw] = golden["leniency-share-76"]
+        for key, name in (("leniency-share-01", "ss-legacy"), ("leniency-share-77", "ss-legacy-padded")):
+            with self.subTest(key=key):
+                self.assertEqual(golden[key], [])
+                self.assertTrue(same_value(candidate[key], [raw | {"name": name}]))
 
     def test_final_comparison_also_checks_types_and_unplanned_groups(self):
         with self.assertRaises(SystemExit):
