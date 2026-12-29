@@ -387,6 +387,144 @@ def killed_cases(binary, settings, mixed, controller):
     return result
 
 
+def occupied_cases(binary, settings, mixed, controller):
+    """A second TUN cannot use the route table of a running one. Its failed start must leave the
+    running one's rules in place, or traffic would silently bypass it."""
+    import run
+
+    other_mixed, other_controller = available_ports(2)
+    result = {}
+    with network() as (port, port6):
+        with run.running_service(binary, json.dumps(settings), mixed):
+            wait_for_controller(controller)
+            before = wait_for_routes(2022, 9000)
+            other = settings | {
+                "mixed-port": other_mixed, "external-controller": f"{LOOPBACK}:{other_controller}",
+                "tun": settings["tun"] | {"device": "oxide-tun1"},
+            }
+            with run.running_process(binary, json.dumps(other), other_mixed) as (directory, _):
+                wait_for_controller(other_controller)
+                deadline = time.monotonic() + 15
+                while "Start TUN listening error" not in (directory / "proxy.log").read_text():
+                    assert time.monotonic() < deadline, "The second TUN started"
+                    time.sleep(0.05)
+                result["occupied-routes"] = routing(2022, 9000) == before
+            result["occupied-routes-after-exit"] = routing(2022, 9000) == before
+            result["occupied-destination"] = [
+                ip_json(family, "route", "get", target)[0]["dev"]
+                for family, target in ((4, IPV4), (6, IPV6))
+            ]
+            result["occupied-tcp"] = wait_for_egress(port, f"{EGRESS4} echo")
+            result["occupied-udp"] = echo(IPV6, port6, "udp")
+    return result
+
+
+def rejected_cases(binary, settings, mixed, controller):
+    """A rule may close a connection before its handshake completes; clients still see the end."""
+    import run
+
+    contents = json.dumps(settings | {"rules": ["MATCH,REJECT"]})
+    result = {}
+    with network() as (port, port6), run.running_service(binary, contents, mixed):
+        wait_for_controller(controller)
+        wait_for_routes(2022, 9000)
+        for label, target, service in (("ipv4", IPV4, port), ("ipv6", IPV6, port6)):
+            result[f"rejected-{label}-tcp"] = [echo(target, service, "tcp") for _ in range(20)]
+    return result
+
+
+def reached(port, port6):
+    """Lists the transports that get past the TUN, whose rules reject everything."""
+    result = []
+    for target, service in ((IPV4, port), (IPV6, port6)):
+        for protocol in ("tcp", "udp"):
+            try:
+                if echo(target, service, protocol, timeout=0.7).endswith("echo"):
+                    result.append((target, protocol))
+            except OSError:
+                pass
+    return result
+
+
+def restore_cases(binary, settings, mixed, controller):
+    """Oxidepath puts back routing and redirection that another program removed. mihomo leaves the
+    traffic going out directly, so these cases have no reference."""
+    import run
+
+    settings = settings | {"rules": ["MATCH,REJECT"]}
+    marked = {
+        "auto-redirect": True, "route-address-set": ["include"],
+        "auto-redirect-iproute2-fallback-rule-index": 32770,
+    }
+    providers = {"include": {
+        "type": "inline", "behavior": "ipcidr", "payload": [f"{IPV4}/32", f"{IPV6}/128"],
+    }}
+
+    def state():
+        rules = {
+            family: ip_json(family, "rule", "show")
+            for family in (4, 6)
+        }
+        return routing(2022, 9000), rules, nft_tables()
+
+    def restored(expected, services):
+        deadline = time.monotonic() + 10
+        while state() != expected:
+            assert time.monotonic() < deadline, f"Not restored: {state()} instead of {expected}"
+            time.sleep(0.05)
+        assert not reached(*services), "Traffic bypasses the restored TUN"
+
+    def flush_rules():
+        for family in ("-4", "-6"):
+            for rule in ip_json(family[1], "rule", "show"):
+                if rule["priority"] not in (0, 32766, 32767):
+                    command("ip", family, "rule", "del", "pref", str(rule["priority"]))
+
+    count = 0
+    for extra in ({}, {"auto-redirect": True, "strict-route": True}, marked):
+        contents = json.dumps(settings | {"tun": settings["tun"] | extra, "rule-providers": providers})
+        with network() as services:
+            initial = nft_tables()
+            with run.running_process(binary, contents, mixed) as (directory, process):
+                wait_for_controller(controller)
+                deadline = time.monotonic() + 15
+                while not all(family["routes"] for family in routing(2022, 9000).values()):
+                    assert time.monotonic() < deadline, "TUN did not start"
+                    time.sleep(0.05)
+                if extra:
+                    wait_for_redirect_table(initial)
+                time.sleep(0.2)
+                expected = state()
+                assert not reached(*services), "Traffic bypasses the TUN"
+                flush_rules()
+                assert reached(*services), "Removing the rules had no effect"
+                restored(expected, services)
+                command("ip", "link", "set", DEVICE, "down")
+                time.sleep(1)
+                command("ip", "link", "set", DEVICE, "up")
+                restored(expected, services)
+                count += 2
+                if extra:
+                    command("nft", "flush", "ruleset")
+                    restored(expected, services)
+                    count += 1
+                # Rules of another program in the range mean that it took over.
+                flush_rules()
+                command("ip", "rule", "add", "pref", "9005", "to", "203.0.113.0/24", "lookup", "main")
+                time.sleep(2)
+                assert routing(2022, 9000)["4"]["rule-priorities"] == [9005], "Another program's rules were overridden"
+                command("ip", "rule", "del", "pref", "9005")
+                restored(expected, services)
+                count += 1
+                log = (directory / "proxy.log").read_text()
+                assert "routing was removed by another program" in log, log
+            assert process.returncode == 0, f"Service exited with {process.returncode}"
+            after = routing(2022, 9000)
+            assert not any(value for family in after.values() for value in family.values()), after
+            assert nft_tables() == initial, "The redirect table was left behind"
+    return count
+
+
 def redirect_set(table, name):
     answer = subprocess.run(
         ["nft", "-j", "list", "set", "inet", table, name], check=True, capture_output=True,
@@ -508,7 +646,7 @@ def auto_redirect_mark_cases(binary, settings, mixed, controller):
     return result
 
 
-def run_cases(binary):
+def run_cases(binary, *, restore=False):
     import run
 
     mixed, controller = available_ports(2)
@@ -522,6 +660,8 @@ def run_cases(binary):
         },
         "rules": ["MATCH,DIRECT"],
     }
+    if restore:
+        return restore_cases(binary, settings, mixed, controller)
     result = {}
     with network() as (port, port6):
         unrelated_routes = routing(100, 100)
@@ -571,6 +711,8 @@ def run_cases(binary):
     result.update(auto_redirect_cases(binary, settings, mixed, controller))
     result.update(auto_redirect_mark_cases(binary, settings, mixed, controller))
     result.update(killed_cases(binary, settings, mixed, controller))
+    result.update(occupied_cases(binary, settings, mixed, controller))
+    result.update(rejected_cases(binary, settings, mixed, controller))
     return result
 
 
@@ -584,4 +726,4 @@ if __name__ == "__main__":
     elif sys.argv[1] == "--redirect-dns":
         print(json.dumps(exchange_dns(None, (sys.argv[2], 53), "A", sys.argv[3])))
     else:
-        print(json.dumps(run_cases(sys.argv[1])))
+        print(json.dumps(run_cases(sys.argv[1], restore="--restore" in sys.argv)))

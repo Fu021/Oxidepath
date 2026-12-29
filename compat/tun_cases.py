@@ -19,19 +19,21 @@ UP = b"tun\x00up"
 DOWN = b"\xfftun down"
 
 
-def exercise_tun(binary, stack="gvisor", *, auto_route=False, named=False, patch=False, dns_wire=False):
+def exercise_tun(binary, stack="gvisor", *, auto_route=False, named=False, patch=False, dns_wire=False, restore=False):
     if dns_wire:
         script = Path(__file__).with_name("tun_dns_wire_cases.py")
     elif patch:
         script = Path(__file__).with_name("tun_patch_cases.py")
     elif named:
         script = Path(__file__).with_name("tun_named_cases.py")
-    elif auto_route:
+    elif auto_route or restore:
         script = Path(__file__).with_name("tun_auto_route_cases.py")
     else:
         script = Path(__file__)
     arguments = [str(Path(binary).resolve())]
-    if not auto_route and not named and not patch and not dns_wire:
+    if restore:
+        arguments.append("--restore")
+    elif not auto_route and not named and not patch and not dns_wire:
         arguments = ["--inside", *arguments, "--stack", stack]
     result = subprocess.run(
         ["unshare", "-rn", sys.executable, "-B", str(script.resolve()), *arguments],
@@ -560,6 +562,8 @@ def main():
             run.compare(golden["auto-route"], observed, "auto-route reference")
             if args.candidate:
                 run.compare(observed, exercise_tun(args.candidate, auto_route=True), "auto-route candidate")
+                restored = exercise_tun(args.candidate, restore=True)
+                print(f"Candidate restored its routing in {restored} scenarios.")
             observations["auto-route"] = observed
             observed = exercise_tun(reference, named=True)
             run.compare(observed, exercise_tun(reference, named=True), "named reference repeat")

@@ -1,14 +1,19 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ops::RangeInclusive,
 };
 
 use ipnet::IpNet;
 use serde::Deserialize;
 
-use crate::egress::{ip, ip_json};
+use crate::{
+    config::LogLevel,
+    egress::{ip, ip_json},
+    logging,
+};
 
-use super::Config;
+use super::{Config, netlink::Changes};
 
 pub(super) const DEFAULT_TABLE: u32 = 2022;
 pub(super) const DEFAULT_PRIORITY: u32 = 9000;
@@ -17,6 +22,24 @@ const MAX_UID: u32 = u32::MAX - 1;
 
 pub(super) struct Routes {
     applied: Vec<Change>,
+    addresses: Vec<Change>,
+    takeover: Takeover,
+}
+
+/// What has to stay in place for traffic to keep reaching the TUN.
+#[derive(Clone)]
+struct Takeover {
+    device: String,
+    table: String,
+    priorities: RangeInclusive<u32>,
+    families: Vec<Family>,
+}
+
+#[derive(Clone)]
+struct Family {
+    name: &'static str,
+    rules: usize,
+    routes: usize,
 }
 
 struct Change {
@@ -31,6 +54,13 @@ impl Change {
         args.extend(self.arguments.iter().map(String::as_str));
         ip(self.family, &args)
     }
+
+    fn priority(&self) -> Option<u32> {
+        match (self.object, self.arguments.as_slice()) {
+            ("rule", [_, priority, ..]) => priority.parse().ok(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -44,23 +74,25 @@ impl Routes {
         let priority = config.rule_index();
         let ipv4 = config.ipv4.first().map(|network| network.trunc());
         let ipv6 = config.ipv6.first();
-        // Like mihomo, take over the whole priority range. Rules left there by a killed process
-        // would otherwise keep every later start from routing traffic into the TUN.
-        for (family, used) in [
-            ("-4", ipv4.is_some()),
-            ("-6", ipv6.is_some() || config.strict_route),
-        ] {
-            let cleared = clear_rules(family, |rule| {
-                (priority..=priority + PRIORITY_SPAN).contains(&rule)
-                    || (config.mark_mode() && rule == config.fallback_rule_index())
-            });
-            // The other family may be unavailable on this host.
-            if used {
-                cleared?;
-            }
-        }
         let mut routes = Self {
             applied: Vec::new(),
+            addresses: config
+                .ipv6
+                .iter()
+                .map(|network| Change {
+                    family: "-6",
+                    object: "address",
+                    arguments: [&network.to_string(), "dev", device, "nodad"]
+                        .map(str::to_owned)
+                        .into(),
+                })
+                .collect(),
+            takeover: Takeover {
+                device: device.to_owned(),
+                table: table.to_string(),
+                priorities: priority..=priority + PRIORITY_SPAN,
+                families: Vec::new(),
+            },
         };
         if let Some(network) = config.ipv4.first() {
             let gateway = network.addr().to_bits().checked_add(1).ok_or_else(|| {
@@ -91,7 +123,49 @@ impl Routes {
             )?;
         }
 
-        let table = table.to_string();
+        // Like mihomo, take over the whole priority range. Rules left there by a killed process
+        // would otherwise keep every later start from routing traffic into the TUN. The routes
+        // come first: they fail while another TUN uses the table, whose rules must then stay.
+        for (family, used) in [
+            ("-4", ipv4.is_some()),
+            ("-6", ipv6.is_some() || config.strict_route),
+        ] {
+            let cleared = clear_rules(family, |rule| {
+                (priority..=priority + PRIORITY_SPAN).contains(&rule)
+                    || (config.mark_mode() && rule == config.fallback_rule_index())
+            });
+            // The other family may be unavailable on this host.
+            if used {
+                cleared?;
+            }
+        }
+        routes.add_rules(config, device)?;
+        let span = &routes.takeover.priorities;
+        let families = ["-4", "-6"]
+            .into_iter()
+            .map(|name| {
+                let applied = routes.applied.iter().filter(|change| change.family == name);
+                Family {
+                    name,
+                    // The fallback rule of the mark mode lies outside the range.
+                    rules: applied
+                        .clone()
+                        .filter(|change| change.priority().is_some_and(|rule| span.contains(&rule)))
+                        .count(),
+                    routes: applied.filter(|change| change.object == "route").count(),
+                }
+            })
+            .filter(|family| family.rules + family.routes > 0)
+            .collect();
+        routes.takeover.families = families;
+        Ok(routes)
+    }
+
+    fn add_rules(&mut self, config: &Config, device: &str) -> io::Result<()> {
+        let priority = config.rule_index();
+        let ipv4 = config.ipv4.first().map(|network| network.trunc());
+        let ipv6 = config.ipv6.first();
+        let table = config.table_index().to_string();
         if config.mark_mode() {
             let skip = (priority + 2).to_string();
             let input = config.input_mark().to_string();
@@ -100,15 +174,15 @@ impl Routes {
                 if !enabled {
                     continue;
                 }
-                routes.add_rule(family, priority + 2, &["nop"])?;
-                routes.add_rule(family, priority, &["fwmark", &output, "goto", &skip])?;
-                routes.add_rule(family, priority + 1, &["fwmark", &input, "lookup", &table])?;
-                routes.add_rule(family, config.fallback_rule_index(), &["lookup", &table])?;
+                self.add_rule(family, priority + 2, &["nop"])?;
+                self.add_rule(family, priority, &["fwmark", &output, "goto", &skip])?;
+                self.add_rule(family, priority + 1, &["fwmark", &input, "lookup", &table])?;
+                self.add_rule(family, config.fallback_rule_index(), &["lookup", &table])?;
             }
             if ipv6.is_none() && config.strict_route {
-                routes.add_rule("-6", priority, &["unreachable"])?;
+                self.add_rule("-6", priority, &["unreachable"])?;
             }
-            return Ok(routes);
+            return Ok(());
         }
         let finish = (priority + PRIORITY_SPAN).to_string();
         let main = [
@@ -122,7 +196,7 @@ impl Routes {
         ];
         if let Some(ipv4) = ipv4 {
             let ipv4 = ipv4.to_string();
-            let base = routes.add_filters("-4", priority, &finish, config)?;
+            let base = self.add_filters("-4", priority, &finish, config)?;
             let next = base + 1;
             let lookup = base + 2;
             for (priority, rule) in [
@@ -136,15 +210,15 @@ impl Routes {
                 ),
                 (lookup, &["from", &ipv4, "iif", "lo", "lookup", &table]),
             ] {
-                routes.add_rule("-4", priority, rule)?;
+                self.add_rule("-4", priority, rule)?;
             }
         }
         if ipv6.is_some() {
-            let base = routes.add_filters("-6", priority, &finish, config)?;
+            let base = self.add_filters("-6", priority, &finish, config)?;
             let next = base + 1;
-            routes.add_rule("-6", base, &main)?;
+            self.add_rule("-6", base, &main)?;
             for network in &config.ipv6 {
-                routes.add_rule(
+                self.add_rule(
                     "-6",
                     base,
                     &[
@@ -162,13 +236,13 @@ impl Routes {
                 &["from", "::/1", "iif", "lo", "goto", &finish],
                 &["from", "8000::/1", "iif", "lo", "goto", &finish],
             ] {
-                routes.add_rule("-6", next, rule)?;
+                self.add_rule("-6", next, rule)?;
             }
-            routes.add_rule("-6", base + 2, &["lookup", &table])?;
+            self.add_rule("-6", base + 2, &["lookup", &table])?;
         } else if config.strict_route {
-            routes.add_rule("-6", priority, &["unreachable"])?;
+            self.add_rule("-6", priority, &["unreachable"])?;
         }
-        Ok(routes)
+        Ok(())
     }
 
     fn add_filters(
@@ -272,6 +346,79 @@ impl Routes {
         self.applied.push(change);
         Ok(())
     }
+
+    /// Puts the routing back when another program removes it, which would otherwise silently send
+    /// traffic past the TUN. A restarted systemd-networkd drops foreign rules by default, and
+    /// taking the device down drops its routes.
+    pub(super) async fn watch(&self) -> io::Result<()> {
+        let changes = Changes::routing()?;
+        let mut reported = false;
+        loop {
+            changes.settled().await?;
+            let takeover = self.takeover.clone();
+            let lost = tokio::task::spawn_blocking(move || takeover.lost()).await;
+            if !matches!(lost, Ok(Ok(true))) {
+                reported = false;
+                continue;
+            }
+            if !reported {
+                logging::print(
+                    LogLevel::Warning,
+                    "[TUN] routing was removed by another program, restoring it",
+                );
+            }
+            if let Err(error) = self.restore()
+                && !reported
+            {
+                logging::print(LogLevel::Error, &format!("[TUN] restore routing: {error}"));
+            }
+            reported = true;
+        }
+    }
+
+    /// Adds whatever is missing and leaves everything still in place alone.
+    fn restore(&self) -> io::Result<()> {
+        // Linux drops the IPv6 addresses of a device that is taken down.
+        for address in &self.addresses {
+            address.run("replace")?;
+        }
+        let mut result = Ok(());
+        for change in &self.applied {
+            if let Err(error) = change.run("add")
+                && !error.to_string().contains("File exists")
+                && result.is_ok()
+            {
+                result = Err(error);
+            }
+        }
+        result
+    }
+}
+
+impl Takeover {
+    /// Rules of another program in the priority range mean that it took over, as a second TUN
+    /// does, so rules only count as lost once the whole range is empty.
+    fn lost(&self) -> io::Result<bool> {
+        let mut rules_left = 0;
+        let mut rules_intact = true;
+        let mut routes_intact = true;
+        for family in &self.families {
+            let rules = ip_json::<PolicyRule>(family.name, &["rule", "show"])?
+                .iter()
+                .filter(|rule| self.priorities.contains(&rule.priority))
+                .count();
+            rules_left += rules;
+            rules_intact &= rules >= family.rules;
+            if family.routes > 0 {
+                let routes = ip_json::<serde_json::Value>(
+                    family.name,
+                    &["route", "show", "table", &self.table, "dev", &self.device],
+                )?;
+                routes_intact &= routes.len() >= family.routes;
+            }
+        }
+        Ok(rules_left == 0 || rules_intact && !routes_intact)
+    }
 }
 
 fn clear_rules(family: &str, selected: impl Fn(u32) -> bool) -> io::Result<()> {
@@ -287,8 +434,8 @@ impl Drop for Routes {
     fn drop(&mut self) {
         for change in self.applied.iter().rev() {
             if let Err(error) = change.run("del") {
-                crate::logging::print(
-                    crate::config::LogLevel::Warning,
+                logging::print(
+                    LogLevel::Warning,
                     &format!("[TUN] clean up routing: {error}"),
                 );
             }

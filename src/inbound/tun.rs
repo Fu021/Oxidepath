@@ -31,6 +31,7 @@ use crate::{
     tunnel::statistics::Manager,
 };
 
+mod netlink;
 mod redirect;
 mod route;
 
@@ -963,7 +964,7 @@ pub(crate) const DEFAULT_DEVICE: &str = "Meta";
 
 pub(crate) struct Bound {
     redirect: Option<redirect::Redirect>,
-    _routes: Option<route::Routes>,
+    routes: Option<route::Routes>,
     monitor: Option<Monitor>,
     _routing_mark: Option<RoutingMark>,
     device: Arc<AsyncDevice>,
@@ -1115,7 +1116,7 @@ pub(crate) fn bind(
         .transpose()?;
     Ok(Bound {
         redirect,
-        _routes: routes,
+        routes,
         monitor,
         _routing_mark: config
             .mark_mode()
@@ -1186,9 +1187,21 @@ pub(crate) async fn serve(
             std::future::pending::<()>().await;
         }
     };
+    let watch = async {
+        if let Some(routes) = &bound.routes
+            && let Err(error) = routes.watch().await
+        {
+            crate::logging::print(
+                crate::config::LogLevel::Warning,
+                &format!("[TUN] watch routing: {error}"),
+            );
+        }
+        std::future::pending::<()>().await;
+    };
     tokio::pin!(udp);
     let result = tokio::select! {
         _ = refresh => unreachable!(),
+        () = watch => unreachable!(),
         result = &mut udp => result,
         result = tasks.join_next() => {
             stop.cancel();

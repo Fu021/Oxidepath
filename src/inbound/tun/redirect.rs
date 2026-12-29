@@ -18,13 +18,15 @@ use socket2::{Domain, Socket, Type};
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
 
 use crate::{
+    config::LogLevel,
     dns,
     egress::ip_json,
+    logging,
     rules::provider::{RuleProvider, Rules},
     runtime::Runtime,
 };
 
-use super::{Config, MAX_CLIENTS, ServeContext, hijacks_dns};
+use super::{Config, MAX_CLIENTS, ServeContext, hijacks_dns, netlink::Changes};
 use crate::inbound::{run, tcp, transparent};
 
 const TABLE_PREFIX: &str = "oxidepath_tun_";
@@ -36,6 +38,9 @@ pub(super) struct Redirect {
 }
 
 struct Table {
+    config: Config,
+    device: String,
+    port: u16,
     name: String,
     local: Vec<IpNet>,
     ipv6: bool,
@@ -98,14 +103,19 @@ impl Redirect {
             exclude,
         })
         .collect::<Vec<_>>();
-        let script = if config.mark_mode() {
-            marked_ruleset(config, device, port, &name, &local, &route_sets)
-        } else {
-            ruleset(config, device, port, &name, &local)
-        };
-        nft(&script)?;
+        nft(&full_ruleset(
+            config,
+            device,
+            port,
+            &name,
+            &local,
+            &route_sets,
+        ))?;
         Ok(Self {
             table: Table {
+                config: config.clone(),
+                device: device.to_owned(),
+                port,
                 name,
                 local,
                 ipv6,
@@ -161,8 +171,20 @@ impl Table {
         let mut previous = self.local.clone();
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.reset();
+        let changes = Changes::nftables().ok();
+        let changed = async || match &changes {
+            Some(changes) => changes.settled().await.is_ok(),
+            None => std::future::pending().await,
+        };
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                true = changed() => {
+                    if let Some(local) = self.restore().await {
+                        previous = local;
+                    }
+                }
+            }
             let ipv6 = self.ipv6;
             let name = self.name.clone();
             let installed = previous.clone();
@@ -212,11 +234,48 @@ impl Table {
     }
 }
 
+impl Table {
+    /// Installs the table again after another program flushed the whole ruleset, as restarting
+    /// the nftables service does. Returns the local networks it was installed with.
+    async fn restore(&self) -> Option<Vec<IpNet>> {
+        let name = format!("table inet {}", self.name);
+        let missing =
+            tokio::task::spawn_blocking(move || Ok::<_, io::Error>(!tables()?.contains(&name)))
+                .await;
+        if !matches!(missing, Ok(Ok(true))) {
+            return None;
+        }
+        logging::print(
+            LogLevel::Warning,
+            "[TUN] auto-redirect was removed by another program, restoring it",
+        );
+        let restored = local_networks(self.ipv6).and_then(|local| {
+            nft(&full_ruleset(
+                &self.config,
+                &self.device,
+                self.port,
+                &self.name,
+                &local,
+                &self.route_sets,
+            ))?;
+            Ok(local)
+        });
+        restored
+            .inspect_err(|error| {
+                logging::print(
+                    LogLevel::Error,
+                    &format!("[TUN] restore auto-redirect: {error}"),
+                );
+            })
+            .ok()
+    }
+}
+
 impl Drop for Table {
     fn drop(&mut self) {
         if let Err(error) = nft(&format!("delete table inet {}\n", self.name)) {
-            crate::logging::print(
-                crate::config::LogLevel::Warning,
+            logging::print(
+                LogLevel::Warning,
                 &format!("[TUN] clean up auto-redirect: {error}"),
             );
         }
@@ -325,6 +384,21 @@ impl RouteSet {
                 writeln!(script, "add element inet {table} {name} {{ {elements} }}").unwrap();
             }
         }
+    }
+}
+
+fn full_ruleset(
+    config: &Config,
+    device: &str,
+    port: u16,
+    name: &str,
+    local: &[IpNet],
+    route_sets: &[RouteSet],
+) -> String {
+    if config.mark_mode() {
+        marked_ruleset(config, device, port, name, local, route_sets)
+    } else {
+        ruleset(config, device, port, name, local)
     }
 }
 
@@ -527,16 +601,10 @@ fn gateways(config: &Config) -> [(&'static str, &'static str, Option<String>); 2
 /// redirecting connections to a closed port. A container may reuse its process ID, so tables
 /// carrying this ID are stale too until the first one is installed.
 fn remove_stale_tables(first: bool) -> io::Result<()> {
-    let output = Command::new("nft").args(["list", "tables"]).output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
-    }
     let command = |process: &str| fs::read(format!("/proc/{process}/comm")).ok();
     let own = command("self");
     let mut script = String::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in tables()? {
         let Some(name) = line
             .strip_prefix("table inet ")
             .filter(|name| name.starts_with(TABLE_PREFIX))
@@ -561,6 +629,19 @@ fn remove_stale_tables(first: bool) -> io::Result<()> {
     } else {
         nft(&script)
     }
+}
+
+fn tables() -> io::Result<Vec<String>> {
+    let output = Command::new("nft").args(["list", "tables"]).output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect())
 }
 
 fn nft(script: &str) -> io::Result<()> {
