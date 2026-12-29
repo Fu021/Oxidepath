@@ -10,6 +10,10 @@ on:
           ["x86_64-pc-windows-gnu","aarch64-apple-darwin","x86_64-unknown-freebsd","aarch64-linux-android",
           "x86_64-unknown-linux-musl","armv7-unknown-linux-musleabihf","armv5te-unknown-linux-musleabi","mips-unknown-linux-musl","s390x-unknown-linux-gnu"]
 
+      patch:
+        description: Uncommitted changes to check, from git diff --binary | xz -9e | base64 -w0
+        default: ""
+
 permissions:
   contents: read
 
@@ -30,6 +34,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Apply the uncommitted changes
+        if: inputs.patch != ''
+        env:
+          PATCH: ${{ inputs.patch }}
+        run: base64 -d <<< "$PATCH" | xz -d | git apply
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
