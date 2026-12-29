@@ -10,6 +10,10 @@ on:
           ["x86_64-pc-windows-gnu","aarch64-apple-darwin","x86_64-unknown-freebsd","aarch64-linux-android",
           "x86_64-unknown-linux-musl","armv7-unknown-linux-musleabihf","armv5te-unknown-linux-musleabi","mips-unknown-linux-musl","s390x-unknown-linux-gnu"]
 
+      systems:
+        description: JSON list of runner systems that run clippy and the unit tests
+        default: "[]"
+
       patch:
         description: Uncommitted changes to check, from git diff --binary | xz -9e | base64 -w0
         default: ""
@@ -24,6 +28,7 @@ env:
 jobs:
   check:
     name: Check ${{ matrix.target }}
+    if: inputs.targets != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -79,3 +84,53 @@ jobs:
               cargo clippy --locked --keep-going --bin oxidepath --target "$TARGET" ;;
             *) cargo-zigbuild clippy --locked --keep-going "${std[@]}" --bin oxidepath --target "$TARGET" ;;
           esac
+
+  test:
+    name: Test ${{ matrix.system }}
+    if: inputs.systems != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJSON(inputs.systems) }}
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: 1.95.0
+    steps:
+      # 补丁和源码都用 LF 换行。
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Apply the uncommitted changes
+        if: inputs.patch != ''
+        env:
+          PATCH: ${{ inputs.patch }}
+        run: base64 -d <<< "$PATCH" | xz -d | git apply
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: platform-test-v1-${{ matrix.system }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**') }}
+          restore-keys: |
+            platform-test-v1-${{ matrix.system }}-
+      - name: Install Rust and protoc
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update && sudo apt-get install -y protobuf-compiler ;;
+            macOS) brew install protobuf ;;
+            Windows) choco install protoc -y --no-progress ;;
+          esac
+      - name: Clippy
+        if: "!cancelled()"
+        run: cargo clippy --locked --keep-going --all-targets -- -D warnings
+      - name: Test
+        if: "!cancelled()"
+        run: cargo test --locked --no-fail-fast
