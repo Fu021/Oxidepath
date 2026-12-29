@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""测量隧道内 TCP 的单流吞吐：Tailscale 与 ZeroTier 出站访问官方对端，两个方向各加固定时延和随机丢包。
+
+每次测量都在新的 `unshare -rnm` 命名空间中启动控制端、官方对端和被测程序，不改动宿主网络。
+链路就绪后先下载再上传，各持续固定秒数。需要 `ip`、`tc`、`nft` 和 compat 中锁定的 Tailscale、Headscale、ZeroTier。
+"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import socket
+from statistics import median
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "compat"))
+
+PORT = 7777
+QUEUE = 20_000
+SERVER = f"""
+import socket, threading
+def serve(client):
+    with client:
+        mode = client.recv(1)
+        if mode == b"d":
+            block = bytes(1 << 16)
+            try:
+                while True:
+                    client.sendall(block)
+            except OSError:
+                pass
+        elif mode == b"u":
+            total = 0
+            while data := client.recv(1 << 16):
+                total += len(data)
+            client.sendall(str(total).encode())
+listener = socket.create_server(("0.0.0.0", {PORT}))
+while True:
+    threading.Thread(target=serve, args=(listener.accept()[0],), daemon=True).start()
+"""
+
+
+def transfer(port, host, mode, seconds):
+    """上传按对端实际收到的字节数和它确认收齐的时刻计算。"""
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as client:
+        client.sendall(f"CONNECT {host}:{PORT} HTTP/1.1\r\nHost: bench\r\n\r\n".encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            data = client.recv(1)
+            if not data:
+                raise EOFError("proxy closed the connection")
+            head += data
+        if b" 200" not in head.split(b"\r\n")[0]:
+            raise ConnectionError(head.decode(errors="replace"))
+        client.sendall(mode.encode())
+        start, total = time.monotonic(), 0
+        if mode == "d":
+            while time.monotonic() - start < seconds:
+                data = client.recv(1 << 18)
+                if not data:
+                    raise EOFError("download ended early")
+                total += len(data)
+        else:
+            block = bytes(1 << 16)
+            while time.monotonic() - start < seconds:
+                client.sendall(block)
+            client.shutdown(socket.SHUT_WR)
+            client.settimeout(90)
+            total = int(client.recv(64))
+        return round(total * 8 / 1e6 / (time.monotonic() - start), 2)
+
+
+def command(mode, port, host, seconds):
+    return [sys.executable, "-B", Path(__file__).resolve(), "--transfer", mode, str(port), host, str(seconds)]
+
+
+def usage(pid):
+    status = Path(f"/proc/{pid}/status").read_text()
+    fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+    peak = next(line for line in status.splitlines() if line.startswith("VmHWM"))
+    return {
+        "peak_rss_mib": round(int(peak.split()[1]) / 1024, 1),
+        "cpu_seconds": (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"),
+    }
+
+
+def measure(run, pid, seconds):
+    before = usage(pid)
+    result = {"download_mbps": run("d", seconds), "upload_mbps": run("u", seconds)}
+    after = usage(pid)
+    return result | {
+        "idle_peak_rss_mib": before["peak_rss_mib"],
+        "peak_rss_mib": after["peak_rss_mib"],
+        "cpu_seconds": round(after["cpu_seconds"] - before["cpu_seconds"], 2),
+    }
+
+
+def tailscale(binary, rtt, loss, seconds):
+    import tailscale_cases as base
+    import tailscale_direct_cases as direct
+    from reload_cases import available_ports
+    from tls_fixtures import certificate_authority
+
+    subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/run"], check=True)
+    direct.links("open")
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        authority = certificate_authority(directory)
+        env = os.environ | {"SSL_CERT_FILE": str(authority[0]), "HOME": temporary}
+        with base.coordination(directory, authority, host=direct.HUB) as (control, url, cli, daemon):
+            state = directory / "peer-state"
+            state.mkdir()
+            sock = state / "s"
+            with (
+                direct.process(direct.inside("peer", sys.executable, "-c", SERVER), directory / "server.log"),
+                direct.process(
+                    direct.inside("peer", daemon, "--tun=userspace-networking", f"--statedir={state}",
+                                  f"--socket={sock}", "--port=0"),
+                    directory / "peer.log", env=env),
+            ):
+                peer = direct.Peer(cli, sock)
+                base.wait_for(sock.exists, 30, "peer socket")
+                subprocess.run([*peer.cli, "up", f"--login-server={url}", f"--authkey={control.key()}",
+                                "--hostname=peer", "--timeout=60s"], check=True, capture_output=True, env=env)
+                address = subprocess.check_output([*peer.cli, "ip", "-4"], text=True).strip()
+                mixed, api, dns = available_ports(3)
+                config = base.proxy_config(mixed, api, dns, authority,
+                                           **{"auth-key": control.key(), "control-url": url})
+                home = directory / "home"
+                home.mkdir()
+                (home / "config.yaml").write_text(json.dumps(config))
+                for device in ("up0", "down0"):
+                    subprocess.run(direct.inside("nat", "tc", "qdisc", "add", "dev", device, "root", "netem",
+                                                 "limit", QUEUE, "delay", f"{rtt / 2}ms", "loss", f"{loss}%"), check=True)
+                with direct.process(direct.inside("edge", binary, "-d", home), directory / "proxy.log", env=env) as proxy:
+                    def run(mode, duration):
+                        completed = subprocess.run(direct.inside("edge", *command(mode, mixed, address, duration)),
+                                                   capture_output=True, text=True, timeout=duration + 120)
+                        if completed.returncode:
+                            raise RuntimeError(completed.stderr[-400:])
+                        return json.loads(completed.stdout)
+
+                    ready(lambda: run("d", 0.5), lambda: peer.path() != "relay")
+                    children = subprocess.run(["pgrep", "-P", str(proxy.pid)], capture_output=True, text=True).stdout.split()
+                    return measure(run, int(children[0]) if children else proxy.pid, seconds) | {"path": peer.path()}
+
+
+def zerotier(binary, rtt, loss, seconds):
+    import zerotier_transport_cases as cases
+
+    with cases.setting(binary) as (program, _, _, _, echo):
+        server = subprocess.Popen([sys.executable, "-c", SERVER])
+        try:
+            with program() as mixed:
+                assert cases.reach(mixed, echo, 60), "peer is unreachable"
+                # 只让两个节点之间的 UDP 经过时延队列，本机的代理连接不受影响。
+                for line in (
+                    "qdisc add dev lo root handle 1: prio bands 2 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0",
+                    f"qdisc add dev lo parent 1:2 handle 20: netem limit {QUEUE} delay {rtt / 2}ms loss {loss}%",
+                    "filter add dev lo protocol ip parent 1: prio 1 u32 match ip protocol 17 0xff flowid 1:2",
+                ):
+                    subprocess.run(["tc", *line.split()], check=True)
+
+                def run(mode, duration):
+                    return transfer(mixed, cases.base.PEER_IP, mode, duration)
+
+                ready(lambda: run("d", 0.5), lambda: True)
+                return measure(run, program.process.pid, seconds)
+        finally:
+            server.kill()
+            server.wait()
+
+
+def ready(probe, settled):
+    """等到能传数据。直连在 15 秒内没有建立时，按实际走的中继测量。"""
+    deadline, connected = time.monotonic() + 60, None
+    while True:
+        try:
+            probe()
+            connected = connected or time.monotonic()
+            if settled() or time.monotonic() > connected + 15:
+                return
+        except (OSError, EOFError, RuntimeError, subprocess.TimeoutExpired):
+            pass
+        assert time.monotonic() < deadline, "tunnel did not become ready"
+        time.sleep(0.3)
+
+
+NETWORKS = {"tailscale": tailscale, "zerotier": zerotier}
+
+
+def summarize(path):
+    groups = {}
+    header, *rows = (json.loads(line) for line in path.read_text().splitlines())
+    for row in rows:
+        groups.setdefault((row["network"], row["rtt_ms"], row["loss_percent"]), {}).setdefault(row["name"], []).append(row)
+    names = list(header["programs"])
+    print("| 隧道 | 往返时延 | 每向丢包 | " + " | ".join(names) + " |")
+    print("| --- | ---: | ---: |" + " ---: |" * len(names))
+    for (network, rtt, loss), programs in groups.items():
+        cells = []
+        for name in names:
+            rows = [row for row in programs.get(name, []) if "error" not in row]
+            failed = len(programs.get(name, [])) - len(rows)
+            value = " / ".join(f"{median(row[key] for row in rows):.1f}"
+                               for key in ("download_mbps", "upload_mbps", "peak_rss_mib")) if rows else "—"
+            cells.append(value + (f"（失败 {failed}）" if failed else ""))
+        print(f"| {network} | {rtt:g} ms | {loss:g}% | " + " | ".join(cells) + " |")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("programs", nargs="*", metavar="NAME=PATH")
+    parser.add_argument("--networks", nargs="+", choices=NETWORKS, default=list(NETWORKS))
+    parser.add_argument("--links", nargs="+", metavar="RTT_MS:LOSS_PERCENT", default=["0:0", "50:0", "170:0", "170:0.5"])
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--seconds", type=float, default=8)
+    parser.add_argument("--summarize", type=Path, metavar="FILE", help="print medians: download / upload Mbit/s / peak RSS MiB")
+    parser.add_argument("--inside", nargs=4, help=argparse.SUPPRESS)
+    parser.add_argument("--transfer", nargs=4, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.transfer:
+        mode, port, host, seconds = args.transfer
+        print(transfer(int(port), host, mode, float(seconds)))
+        return
+    if args.inside:
+        network, binary, link, seconds = args.inside
+        rtt, loss = map(float, link.split(":"))
+        print(json.dumps(NETWORKS[network](Path(binary), rtt, loss, float(seconds))))
+        return
+    if args.summarize:
+        summarize(args.summarize)
+        return
+    if not args.programs:
+        parser.error("at least one NAME=PATH is required")
+    programs = {}
+    for item in args.programs:
+        name, path = item.split("=", 1)
+        programs[name] = Path(path).resolve(strict=True)
+    print(json.dumps({
+        "machine": platform.machine(), "rounds": args.rounds, "seconds": args.seconds,
+        "programs": {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in programs.items()},
+    }), flush=True)
+    names = list(programs)
+    for index in range(args.rounds):
+        order = names[index % len(names):] + names[:index % len(names)]
+        for network in args.networks:
+            for link in args.links:
+                rtt, loss = map(float, link.split(":"))
+                for name in order:
+                    row = {"round": index + 1, "network": network, "rtt_ms": rtt, "loss_percent": loss, "name": name}
+                    completed = subprocess.run(
+                        ["unshare", "-rnm", sys.executable, "-B", Path(__file__).resolve(), "--inside",
+                         network, programs[name], link, str(args.seconds)], capture_output=True, text=True, timeout=600)
+                    lines = completed.stdout.strip().splitlines()
+                    if completed.returncode or not lines:
+                        # 被测程序的日志可能排在异常之后。
+                        errors = [line for line in completed.stderr.splitlines() if re.match(r"[\w.]*(Error|Expired|timeout)\b", line)]
+                        row["error"] = (errors or ["no output"])[-1][-300:]
+                    else:
+                        row |= json.loads(lines[-1])
+                    print(json.dumps(row), flush=True)
+
+
+if __name__ == "__main__":
+    main()

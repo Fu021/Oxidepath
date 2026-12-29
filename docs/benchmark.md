@@ -4,6 +4,8 @@
 
 ## 当前重点
 
+**alpha.13 的隧道类出站。** 往返时延 50 毫秒时，Tailscale 和 ZeroTier 的下载从 alpha.12 的不足 1 Mbit/s 升至 281 和 399 Mbit/s，上传从约 1.2 Mbit/s 升至 315 和 229 Mbit/s，上传仍低于 mihomo。12 种常用协议的吞吐和内存与 alpha.12 持平。[测量方法与结果](#隧道内-tcp) · [原始数据](../benchmarks/results/2026-12-29-linux-aarch64-alpha13/)
+
 **alpha.12 四核 ARM64 回环实测。** 同批对照中，48 项吞吐比值的几何平均比 alpha.11 低 0.8%，每 GiB 的 CPU 时间高 0.1%，采样峰值 RSS 高 3.1%。完整配置五次测量的中位数中，1,000 条连接下载期间的峰值为 36.7 MiB，断开 28 秒后为 31.5 MiB。[四方原始数据与复算方法](../benchmarks/results/2026-12-28-linux-aarch64-alpha12/)
 
 同机执行[配置校验](../benchmarks/results/2026-12-28-linux-aarch64-alpha12/#配置校验)时，300 和 3,000 个节点的耗时分别比 alpha.11 低 30.9% 和 38.9%。[SOCKS5 UDP 直连](../benchmarks/results/2026-12-28-linux-aarch64-alpha12/#同一关联的连续-udp-回显)比较先核对实际发送包率，再逐轮计算响应时间、丢包和单包 CPU 开销。[放大套接字接收上限的实验](../benchmarks/results/2026-12-28-linux-aarch64-alpha12/queue/)减少了部分丢包，但也增加了尾延迟，未采用这项改动。
@@ -795,6 +797,31 @@ VMess 的 IPv4 内存测试中，alpha.9 和候选客户端各重测了一组，
 | Shadowsocks 2022 | 5.25 / 4.47 / 4.76 / 4.87 | 5.74 / 4.92 / 5.45 / 5.48 | 5.25 / 4.29 / 5.57 / 5.31 | 5.21 / 5.64 / 5.38 / 5.90 | 42 / 15 / 20 / 21 |
 
 48 项中，alpha.12 的吞吐、每 GiB 的 CPU 时间、峰值 RSS 和关闭连接 3 秒后的 RSS 相对 mihomo 的比值几何平均依次为 110.19%、84.68%、54.39% 和 53.54%。34 项吞吐持平或更高，47 项达到其 90% 以上。TUIC 服务端下载为 87.2%。
+
+### 隧道内 TCP
+
+[`bench_tunnel.py`](../benchmarks/bench_tunnel.py) 测 Tailscale 与 ZeroTier 出站的单流吞吐。每次在新的网络命名空间中启动官方对端和被测程序，两个方向各加固定时延和随机丢包，链路就绪后先下载再上传。上传按对端收齐的字节数和时刻计算。WireGuard、OpenVPN 和 MASQUE 使用同一套隧道内 TCP，未单独测量。
+
+```sh
+python3 -B benchmarks/bench_tunnel.py mihomo=/path/to/mihomo previous=/path/to/previous \
+    candidate=target/release/oxidepath --links 0:0 50:0 --rounds 3 --seconds 8 > tunnel.jsonl
+python3 -B benchmarks/bench_tunnel.py --summarize tunnel.jsonl
+```
+
+2026-12-29 在四核 ARM64 主机上测量，各取三轮中位数。每格为下载 / 上传（Mbit/s）/ 峰值 RSS（MiB）。前四行每个方向 8 秒，后两行 20 秒。[原始数据](../benchmarks/results/2026-12-29-linux-aarch64-alpha13/)
+
+| 隧道 | 往返时延 | 每向丢包 | mihomo | alpha.12 | alpha.13 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tailscale | 0 ms | 0% | 1328.1 / 1559.7 / 379.0 | 5.8 / 53.4 / 26.2 | 1275.0 / 358.2 / 33.9 |
+| Tailscale | 50 ms | 0% | 501.9 / 491.4 / 358.5 | 0.2 / 1.2 / 25.9 | 281.1 / 315.2 / 40.0 |
+| ZeroTier | 0 ms | 0% | 860.4 / 726.0 / 64.4 | 153.2 / 129.0 / 22.7 | 419.8 / 256.1 / 32.0 |
+| ZeroTier | 50 ms | 0% | 337.3 / 467.8 / 89.3 | 0.7 / 1.2 / 22.4 | 398.8 / 228.7 / 51.5 |
+| Tailscale | 170 ms | 0.5% | 10.2 / 7.3 / 158.2 | 未完成 | 10.4 / 1.3 / 32.4 |
+| ZeroTier | 170 ms | 0.5% | 84.5 / 2.0 / 68.8 | 未完成 | 177.7 / 2.0 / 46.6 |
+
+alpha.12 的 Tailscale 只能经 DERP 中继，另外两方走 UDP 直连。它在有丢包的两组中三轮都没能在 90 秒内收齐数据。
+
+alpha.13 的内存低于 mihomo，但多数上传和部分下载仍较慢。回环满速时瓶颈在处理器，Tailscale 上传约为 mihomo 的四分之一，ZeroTier 两个方向为三分之一到一半。有丢包的 Tailscale 上传三轮均低于 mihomo。丢包组受随机丢包时机影响，各轮差别较大。
 
 ### AnyTLS 下载转发实验
 
