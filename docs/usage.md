@@ -90,7 +90,11 @@ YAML 按 mihomo 所用的 go-yaml v3 规则读取。只有第一个文档生效�
 
 `POST /upgrade/geo` 和 `POST /configs/geo` 均可手动更新当前配置使用的地理数据库。并发请求共享同一更新锁。
 
-`POST /upgrade` 把正在运行的程序升级到 Oxidepath 的 GitHub 发布版，目前提供 Linux x86-64 和 ARM64 安装包。`channel=release` 只取正式版，`channel=alpha` 取最新发布（含预览版），省略或填其他值时按当前构建选择：预览版构建跟随 `alpha`。最新版本与当前版本相同时返回 500 和 `update error: already using latest version 版本号`，加 `force=true` 可重新安装。版本查询和下载按规则转发，TLS 只信任程序内嵌的 Mozilla 根证书，不使用系统证书、`SSL_CERT_FILE` 或 `custom-certificates`。安装包须与发布页的 `.sha256` 一致，解出的程序须报告目标版本，之后才会把当前程序复制到同目录的 `meta-backup/`，替换原文件并用原启动参数重启。解包使用同目录的 `meta-update/`，结束后删除；任一步失败都保留原程序并继续运行。程序所在目录须可写。
+`POST /upgrade` 把正在运行的程序升级到 Oxidepath 的 GitHub 发布版。`channel=release` 只取正式版，`channel=alpha` 取最新发布（含预览版）。省略或填其他值时，预览版构建跟随 `alpha`，正式版构建跟随 `release`。最新版本与当前版本相同时返回 500 和 `update error: already using latest version 版本号`，加 `force=true` 可重新安装。
+
+官方包按构建时记录的目标选择新包。源码构建会区分 Linux x86-64 和 ARM64 的 musl 与 glibc 包。无法确认 32 位 ARM 代际或龙芯 ABI 时，请手动选择对应的安装包。目前发布页只有 Linux x86-64 与 ARM64 的 glibc 包，开发版新增的目标尚不能从发布页升级。
+
+版本查询和下载按规则转发，TLS 只信任程序内嵌的 Mozilla 根证书，不使用系统证书、`SSL_CERT_FILE` 或配置中的自定义根证书。程序所在目录须可写。先核对发布页的 `.sha256`、在同目录 `meta-update/` 下的独立临时目录解包、检查新程序报告的版本，再将旧程序备份到 `meta-backup/` 并替换，随后用原启动参数重启。Windows 需要先移走正在运行的程序。若替换失败，会尝试移回旧文件。如果恢复也失败，错误信息会给出旧文件的备份路径。
 
 `REJECT` 拒绝连接：TCP 握手仍会成功，随后立即断开，UDP 数据报被丢弃。`REJECT-DROP` 同样不连接目标，但让 TCP 连接保持约 60 秒无响应后再断开，可减少客户端的快速重试。期间客户端发过数据时，到期后连接完全关闭；一直空闲时只关闭下行方向，客户端再发数据才断开。两者都可作为代理组成员，被拒绝的 TCP 连接会出现在控制器的连接列表中。
 
@@ -176,6 +180,8 @@ skip-auth-prefixes: [192.168.1.20/32]
 
 用本机地址替换示例中的 `bind-address`。HTTP 正向代理与 CONNECT 使用 Basic 认证。普通 HTTP 连接认证成功后，可在同一条保活连接上继续请求。与 mihomo 相同，只有请求带 `Proxy-Connection: keep-alive` 时才保持连接，`Connection` 头不影响这一判断。与 mihomo 相同，每个请求头都按 Go 的请求读取器检查：某一行无法解析，或出现重复的 `Host`、无法解析或互相矛盾的 `Content-Length`、`chunked` 以外的 `Transfer-Encoding`、无法解析的目标地址时，HTTP 和混合端口直接断开连接，不返回错误响应，保活连接上的后续请求也是如此。`authentication` 的每项按第一个冒号拆分用户名和密码，没有冒号的条目被忽略，同名用户以最后一项为准。`Proxy-Authorization` 只读取第一个头，`Basic` 前缀不区分大小写但必须后跟一个空格，凭据按标准 Base64 解码，要求填充。HTTP 认证失败返回 403 并记 `info` 级 `Auth failed from 来源地址`，成功时记 `debug` 级 `Auth success from 来源地址 -> 用户名`。SOCKS5 TCP 握手使用用户名和密码，用户名或密码为空时认证失败，所以密码为空的条目只能用于 HTTP 和 SOCKS4。开启认证后，无论客户端提供哪些方法，都要求用户名密码认证。只支持 CONNECT 和 UDP ASSOCIATE，BIND 或未知命令会直接断开连接，不返回错误应答。SOCKS4/4a CONNECT 只传递用户 ID，开启认证时可匹配密码为空的条目，用户 ID 以明文传输。来源拒绝列表优先于允许列表，`skip-auth-prefixes` 适用于已通过来源限制的 TCP 连接。来源限制只作用于默认端口和未设 `users` 的命名 HTTP、SOCKS 与 mixed 监听器，透明代理（redir、tproxy）和端口转发不检查来源。
 
+使用 HTTP 或混合端口时，首次请求未携带代理凭据会收到 `407`。如果客户端请求保活，代理会先丢弃这次请求的正文，最多读取 64 KiB，最多等待 250 毫秒。正文读完后，客户端可以在原连接上带认证重试。正文超限、超时、读取失败或带正文的请求使用 `Expect: 100-continue` 时，代理回复 `Connection: close`，客户端应新建连接重试。
+
 普通 HTTP 转发会将 `Expect: 100-continue` 传给源站。代理不主动向客户端发送 `100 Continue`，也不转发源站的 `100` 或 `103`。客户端等待后可继续发送请求体。代理可同时转发请求体和应答体。若应答已经传完而请求体仍未传完，代理会关闭这条上游连接。客户端若要继续使用保活连接，仍需先按声明的长度或分块边界发完正文，未转发的部分会被丢弃。HTTP/1.0 客户端收到的应答会沿用源站的版本，HTTP/1.1 源站可能返回分块编码的正文。
 
 按照固定版的行为，SOCKS5 UDP 数据报直接由监听套接字处理，独立于 TCP 认证、来源列表和 UDP ASSOCIATE 的生命周期。需要限制 UDP 来源时，使用绑定地址或主机防火墙。通过 `PUT /configs` 更新后，新连接使用新凭据。修改监听地址、端口或来源列表时使用 `PUT /configs?force=true`。
@@ -193,6 +199,8 @@ skip-auth-prefixes: [192.168.1.20/32]
 - `unified-delay: true` 在支持连接复用的测速源站上测量第二次 HEAD 请求的耗时。第二次请求失败或超时未应答时沿用首次响应。
 - `experimental.dialer-ip4p-convert: true` 在 TCP 拨号及解析 Shadowsocks、ShadowsocksR、SOCKS5、Hysteria 与 WireGuard 的 UDP 服务器地址时把 IP4P 地址（`2001::/32` 中按 `2001:0:0:0:0:端口:IPv4` 编码）转换为对应的 IPv4 地址和端口，作用于直连目标、DNS AAAA 结果和代理节点地址。`experimental.quic-go-disable-ecn` 默认为 `true`，此时所有 QUIC 出站、入站和 DNS 上游的报文都不带 ECN 标记，设为 `false` 后标记 ECT(0)。`quic-go-disable-gso: true` 关闭 QUIC 的 UDP 分段卸载。与 mihomo 设置 quic-go 环境变量的做法相同，这两项一旦在任一次加载的配置中为真，进程内后续配置无法再打开；启动前将 `QUIC_GO_DISABLE_ECN` 或 `QUIC_GO_DISABLE_GSO` 环境变量设为真也会关闭对应功能。`fingerprints` 可通过配置检查，mihomo 同样不使用其值。
 - `tls.custom-certifactes`（沿用 mihomo 的拼写）列出额外信任的 PEM 或 DER 证书，与系统根证书及程序内嵌的 Mozilla 根证书共同用于校验代理节点、DoT/DoH 上游和规则集等 HTTPS 下载。无法解析的条目会被忽略。重新加载配置后信任库随之更新，删除的证书立即失效。系统根证书遵循 `SSL_CERT_FILE` 和 `SSL_CERT_DIR`；环境变量 `DISABLE_SYSTEM_CA=true` 或 `DISABLE_EMBED_CA=true` 分别去掉系统根证书或内嵌根证书，取值按 Go `strconv.ParseBool` 解析（`1`、`t`、`true` 等），无法解析时视为未设置。
+
+请注意 `tls.custom-certifactes` 的拼写。写成 `tls.custom-certificates` 时，配置检查、启动和重载会提示该键被忽略，告警不包含证书内容。两个键同时出现时，只使用 `custom-certifactes` 中的证书。即使它为空，也不会加入另一项列出的证书。
 
 `GET /configs` 返回上述选项。`tcp-concurrent` 和 `interface-name` 可通过 `PATCH /configs` 即时修改。其余选项通过重新加载配置生效。
 
@@ -449,7 +457,7 @@ rules:
   - MATCH,DIRECT
 ```
 
-未写 `device` 时与 mihomo 一样使用设备名 `Meta`，已有同名的空闲 TUN 设备时直接接管，`GET /configs` 回显实际设备名。启动成功后记录 `[TUN] Tun adapter listening at: <设备>(<IPv4>,<IPv6>), mtu: …` 一行，开启 `auto-route` 或 `auto-detect-interface` 时还会记录探测到的默认出口；命名 TUN 监听器记为 `Tun[<名称>] proxy listening at: …`。
+未写 `device` 时，Linux、Android 和 Windows 默认使用 `Meta`，macOS 选择空闲的 `utunN`。`GET /configs` 回显实际设备名。Linux 和 Android 自行创建设备时可能接管同名的空闲 TUN。Windows 遇到其他程序占用同名网卡会停止本次创建，请设置独立的设备名。启动成功后记录 `[TUN] Tun adapter listening at: <设备>(<IPv4>,<IPv6>), mtu: …` 一行，开启 `auto-route` 或 `auto-detect-interface` 时还会记录探测到的默认出口；命名 TUN 监听器记为 `Tun[<名称>] proxy listening at: …`。
 
 `dns-mode` 的值无法识别时，`-t` 检查仍会通过。启动 TUN 时会记录警告并忽略该值，命名 TUN 监听器也会继续创建设备。
 
@@ -473,7 +481,7 @@ rules:
 
 出口探测从主路由表选取接口，并在路由变化后更新新建连接的出口。重载、关闭 TUN 和正常退出会清理本进程安装的路由和策略规则。进程被强制终止时规则会遗留，下次以 `auto-route` 启动会先清除规则优先级区间（默认 `9000` 至 `9010`）内 IPv4 和 IPv6 的全部规则，`auto-redirect` 遗留的 nftables 表也会一并删除，再重新安装。与 mihomo 相同，这一区间内由其他程序添加的规则也会被删除，请避免占用。
 
-运行中若有其他程序清空了策略规则或 nftables 规则集，或者 TUN 网卡被关闭后重新启用，程序会在约一秒内补回接管所需的路由、规则和重定向表，并记录 `[TUN] routing was removed by another program, restoring it` 之类的警告。使用 iptables 时每 10 秒检查一次。例如 `systemd-networkd` 重启时默认会删除外来的策略规则，`nftables` 服务重启时通常会清空整个规则集。补回之前的这段时间内，新连接可能直接外发。规则优先级区间内出现其他程序的规则时，视为对方已接管，不再补回。
+运行中若有其他程序删掉部分或全部策略规则、清空 nftables 规则集，或者 TUN 网卡被关闭后重新启用，程序会在变动停止后约一秒内补回接管所需的路由、规则和重定向表，并记录 `[TUN] routing was removed by another program, restoring it` 之类的警告。使用 iptables 时每 10 秒检查一次。例如 `systemd-networkd` 重启时默认会删除外来的策略规则，`nftables` 服务重启时通常会清空整个规则集。补回之前的这段时间内，新连接可能直接外发。同一优先级下可以有多条规则。程序逐条核对选择条件和动作，发现其他程序的规则或无法识别的条件时，暂停补回策略规则和路由。冲突消失后再检查。这个保护只适用于运行期间，启动时仍会清理整个保留区间。
 
 手动部署时可关闭 `auto-route` 和 `auto-detect-interface`，再用 `ip link show dev oxidepath0` 确认接口已创建，并把所需的目的网段路由到该接口。使用默认 IPv4 fake-IP 地址池时，可添加 `ip route add 198.18.0.0/16 dev oxidepath0`。使用 IPv6 fake-IP 时，把 `dns.fake-ip-range6` 对应网段也路由到该接口。若捕获范围包含真实目标地址，请用策略路由排除 Oxidepath 的出站连接。
 
@@ -496,6 +504,8 @@ rules:
 | Android | 提供命令行程序。自行创建设备和安装路由需要系统权限。`include-android-user`、`include-package` 和 `exclude-package` 按用户和应用 UID 筛选，按包名筛选需要读取 `/data/system/packages.xml`。自动重定向使用 iptables。 |
 | FreeBSD | 可使用常规代理端口，不提供 TUN。进程查找只在 64 位系统上启用。指定出口网卡时使用该网卡上与目标地址族相同的本地地址。 |
 | OpenWrt | 选择与 CPU 架构匹配的 Linux musl 包。确认内核支持 TUN，自动重定向所需的防火墙组件见 [Linux TUN](#linux-tun)。 |
+
+Android 上的 `PROCESS-NAME` 优先使用共享 UID 名或应用包名，`PROCESS-PATH` 取进程启动名，可能带有 `:worker` 等后缀。多个应用共用一个 UID 时，仅靠 UID 无法区分它们。系统禁止读取进程命令行时，程序仍可用已查到的 UID 和包名匹配，路径留空。
 
 Android 和 macOS 的宿主程序可通过 `tun.file-descriptor` 传入当前进程已有的 TUN 描述符。填 `0` 表示自行创建设备。宿主负责路由，并在运行和重载期间保持原描述符有效。oxidepath 校验并使用描述符副本，关闭设备时只关闭副本。两个描述符共享文件状态，启用 TUN 后原描述符也会进入非阻塞模式。宿主不要同时读取这个设备或把它改回阻塞模式。
 
@@ -1963,6 +1973,8 @@ TUIC 链接同时支持 v5（`UUID:密码`）与 v4（单个 `token`）；查询
 
 订阅和组支持 `filter`、`exclude-filter` 与 `exclude-type`；组也可用 `include-all-providers: true` 引入所有订阅。订阅尚未加载或筛选后没有节点的组默认直连，可能暴露真实 IP（mihomo #2828），不希望直连时给组设置 `empty-fallback: REJECT`。文件变化会触发刷新，也可通过 `PUT /providers/proxies/nodes` 手动刷新。无效内容不会替换已加载的节点。
 
+若 `fallback` 组里嵌套了 `url-test` 组，内层切回可用节点后，外层可能仍在用备用节点。可以等外层下一轮健康检查，也可以向控制器发送 `GET /providers/proxies/<外层组名>/healthcheck`。只对内层测速不会更新外层的检查结果。
+
 在订阅中添加 `override` 可批量改名和覆写节点选项。下面的配置可以加在 `nodes` 下。
 
 ```yaml
@@ -2146,7 +2158,11 @@ rules:
 
 `find-process-mode` 默认为 `strict`，规则模式下匹配到进程或 UID 条件时才查找进程。设为 `always` 时每个连接都查找，包括直连和全局模式，便于在控制器的连接列表中查看进程。设为 `off` 时不查找，进程条件按空名称匹配。查找结果显示在连接元数据的 `process`、`processPath` 和 `uid` 中。指定了 `proxy` 的监听器或端口转发不经过规则，也不查找进程。控制器可通过 `GET /configs` 查看当前模式，通过 `PATCH /configs` 修改模式；修改对新连接生效。
 
-查找依赖内核的 socket 诊断接口和 `/proc`，只能识别同一用户或 Oxidepath 有权读取的进程。远程客户端的连接无法对应到本机进程。
+只能识别 Oxidepath 有权查询的本机进程。远程客户端的连接无法对应到本机进程。普通 TCP 监听器会同时核对客户端和代理端的地址及端口，允许同一个客户端端口同时连接多个代理端口。TUN、透明代理和 UDP 无法用相同方式确认客户端原本连接的监听地址。
+
+- Linux 通过内核套接字诊断接口查询 UID 和 inode，再从 `/proc` 查进程。若内核不支持该接口，普通 TCP 连接可以从 `/proc/net/tcp` 和 `tcp6` 查询。不同网卡上的连接即使两端地址和端口全部相同，也可能属于不同进程，遇到归属冲突时进程信息留空。
+- Android 还会查应用包名和进程启动名。系统禁止读取进程命令行时，已确认的 UID 仍可用于分流。
+- Windows、macOS 和 64 位 FreeBSD 从系统连接表查询进程，`uid` 字段填 0，不能用来区分操作系统用户。32 位 FreeBSD 不支持进程查找。
 
 ## 启用 DNS
 

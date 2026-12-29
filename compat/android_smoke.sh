@@ -26,40 +26,132 @@ image="system-images;android-$API;default;$IMAGE"
 sdkmanager --install emulator platform-tools "$image" < /dev/null
 printf 'no\n' | avdmanager create avd --name "$avd" --package "$image"
 
-if [[ "$IMAGE" == arm64-v8a ]]; then
-    # x86 主机运行 ARM 系统时没有 KVM。使用仍支持软件模拟的旧镜像。
+emulator="$ANDROID_HOME/emulator/emulator"
+gpu=swiftshader
+extra=()
+prop_timeout=10
+if [[ "$IMAGE" == arm64-v8a || "$IMAGE" == armeabi-v7a ]]; then
+    # API 24 的 ARM64 系统不能运行 ARMv7 程序。35.2 起 x86 启动器也不再支持 ARM。
+    [[ "$IMAGE" == "$abi" && "$API" == 24 ]]
+    # SDK Manager 按许可文本的 SHA-1 判断运行器是否已接受稳定版的许可。只读，不写入许可。
+    python3 - "$ANDROID_HOME" <<'PY'
+import hashlib
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+sdk = Path(sys.argv[1])
+license_id = "android-sdk-license"
+package = ET.parse(sdk / "emulator/package.xml")
+terms = package.findtext(f".//{{*}}license[@id='{license_id}']")
+accepted = sdk / "licenses" / license_id
+if not terms or not accepted.is_file() or hashlib.sha1(terms.encode()).hexdigest() not in accepted.read_text().splitlines():
+    sys.exit("Android SDK license has not been accepted on this runner")
+PY
+    # https://developer.android.com/studio/emulator_archive 中的 Linux 35.1.21 稳定版。
+    # 只在临时目录解压，保留 SDK 中的当前版本。
+    work=$(mktemp -d "$RUNNER_TEMP/oxidepath-emulator.XXXXXXXX")
+    archive="$work/emulator-linux_x64-12325540.zip"
+    sha256=ce341c87c25327cfcd7a08caae7bdbd807d607485305e4a1a408982e95574a03
+    curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+        "https://dl.google.com/android/repository/$(basename "$archive")" --output "$archive"
+    printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check -
+    unzip -q "$archive" -d "$work"
+    emulator="$work/emulator/emulator"
+    for backend in aarch64 armel; do
+        engine="$work/emulator/qemu/linux-x86_64/qemu-system-$backend"
+        if [[ ! -x "$engine" || ! -x "$engine-headless" ]]; then
+            echo "missing emulator backend: $backend" >&2
+            exit 1
+        fi
+    done
+    export ANDROID_SDK_ROOT="$ANDROID_HOME"
+    gpu=swiftshader_indirect
     acceleration=off
     deadline=$((SECONDS + 2100))
+    if [[ "$IMAGE" == arm64-v8a ]]; then
+        # x86 主机上只能软件模拟 ARM64。记录内核和 Android 各阶段，
+        # 慢启动与设备未上线分别诊断，仍须等待完整开机。
+        extra+=(-show-kernel -feature -Vulkan -cores 1 -camera-front none -camera-back none)
+        prop_timeout=25
+        deadline=$((SECONDS + 2700))
+        grep -E '^(hw\.(cpu|ramSize|lcd)|skin\.)' "$ANDROID_AVD_HOME/$avd.avd/config.ini" || true
+    fi
 else
     acceleration=on
     deadline=$((SECONDS + 600))
 fi
-log="$RUNNER_TEMP/emulator.log"
 adb start-server
 devices=$(adb devices)
 if grep -q "^$ANDROID_SERIAL[[:space:]]" <<< "$devices"; then
     echo "$ANDROID_SERIAL already in use" >&2
     exit 1
 fi
-emulator -avd "$avd" -port 5554 -accel "$acceleration" -memory 2048 -no-window -no-audio \
-    -gpu swiftshader -no-boot-anim -no-snapshot -no-metrics > "$log" 2>&1 &
+logs=$(mktemp -d "$RUNNER_TEMP/oxidepath-avd-logs.XXXXXXXX")
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    printf 'logs=%s\n' "$logs" >> "$GITHUB_OUTPUT"
+fi
+log="$logs/emulator.log"
+"$emulator" -avd "$avd" -port 5554 -accel "$acceleration" -memory 2048 -no-window -no-audio \
+    -gpu "$gpu" -no-boot-anim -no-snapshot -no-metrics "${extra[@]}" > "$log" 2>&1 &
 pid=$!
+our_device() {
+    local name
+    name=$(timeout 10 adb emu avd name | tr -d '\r') || return 1
+    [[ "${name%%$'\n'*}" == "$avd" ]]
+}
 cleanup() {
-    if (( $? != 0 )); then tail -100 "$log" >&2; fi
+    local status=$? code=0 transport
+    if (( status != 0 )); then
+        tail -100 "$log" >&2 || true
+        if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid" || code=$?
+            echo "Android emulator exited before cleanup (exit $code)" >&2
+            return "$status"
+        fi
+        # 先固定本次 adb 连接，再核对 AVD 名称，防止端口易主时采集别的设备日志。
+        transport=$(timeout 10 adb devices -l | awk -v serial="$ANDROID_SERIAL" '
+            $1 == serial && $2 == "device" {
+                for (i = 3; i <= NF; i++) if (sub(/^transport_id:/, "", $i)) print $i
+            }') || transport=
+        if [[ "$transport" =~ ^[0-9]+$ ]] && our_device; then
+            timeout 20 env -u ANDROID_SERIAL adb -t "$transport" logcat -b all -d -t 400 \
+                -s SystemServer:I ActivityManager:I AndroidRuntime:E \
+                PackageManager:I dex2oat:I art:W > "$logs/logcat.log" || true
+            tail -100 "$logs/logcat.log" >&2 || true
+        fi
+    fi
     kill "$pid" 2>/dev/null || true
     wait "$pid" || true
 }
 trap cleanup EXIT
-while ! timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' | grep -qx 1; do
-    if ! kill -0 "$pid" 2>/dev/null || (( SECONDS >= deadline )); then
-        echo "Android emulator failed to boot: $image" >&2
+progress=$((SECONDS + 60))
+while ! timeout "$prop_timeout" adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' | grep -qx 1; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+        echo "Android emulator exited during boot: $image" >&2
         exit 1
+    fi
+    if (( SECONDS >= deadline )); then
+        echo "Android emulator boot timed out (${SECONDS}s): $image" >&2
+        exit 1
+    fi
+    if (( SECONDS >= progress )); then
+        echo "Waiting for $IMAGE to boot (${SECONDS}s)"
+        ps -p "$pid" -o pid,stat,etime,time,pcpu,rss,comm || true
+        timeout 10 adb get-state || true
+        our_device && timeout 15 adb shell '
+            cat /proc/uptime
+            (ps -A 2>/dev/null || ps) | grep -E "zygote|system_server|dex2oat|installd|surfaceflinger" || true
+            for key in sys.boot_completed init.svc.zygote init.svc.bootanim init.svc.netd; do
+                echo "$key=$(getprop "$key")"
+            done
+        ' || true
+        progress=$((SECONDS + 60))
     fi
     sleep 4
 done
 # 启动过程中端口也可能被占用，确认连接的是本次的设备再提权。
-name=$(timeout 10 adb emu avd name | tr -d '\r')
-[[ "${name%%$'\n'*}" == "$avd" ]]
+our_device
 timeout 90 adb root
 # adbd 会重启，wait-for-device 也可能返回仍未断开的旧连接。
 deadline=$((SECONDS + 90))
@@ -86,5 +178,5 @@ timeout 30 adb shell -T '
     done
     if [ -c /dev/tun ]; then ls -l /dev/tun; else echo "/dev/tun missing"; fi
 '
-python3 -B compat/platform_smoke.py "$directory/oxidepath" --reference "$directory/mihomo" --adb --tun \
+python3 -B compat/platform_smoke.py "$directory/oxidepath" --reference "$directory/mihomo" --adb --tun --route-recovery \
     --version "$(cat "$directory/VERSION")" --json "$directory/result.json"

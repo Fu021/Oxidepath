@@ -12,9 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures_util::{Sink, SinkExt, Stream as FuturesStream, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt, Stream as FuturesStream, StreamExt};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
 };
 use tokio_util::{
@@ -69,13 +69,27 @@ impl Pool {
     }
 
     fn take(&self) -> Option<(IpAddr, Transport)> {
-        let now = Instant::now();
-        let mut entries = self.0.lock().unwrap();
-        entries.retain(|(finished, _, _)| now.duration_since(*finished) < Duration::from_secs(15));
-        entries
-            .pop()
-            .map(|(_, remote, transport)| (remote, transport))
+        loop {
+            let (_, remote, mut transport) = {
+                let now = Instant::now();
+                let mut entries = self.0.lock().unwrap();
+                entries.retain(|(finished, _, _)| {
+                    now.duration_since(*finished) < Duration::from_secs(15)
+                });
+                entries.pop()?
+            };
+            if idle(&mut transport) {
+                return Some((remote, transport));
+            }
+        }
     }
+}
+
+// 只有双方都发过结束帧的连接才能入池。新请求尚未写入，此时即使只剩一字节
+// 也属于旧会话。只试读一次，EOF、错误或残留数据都换连接，不重放任何请求。
+fn idle<Io: AsyncRead + Unpin>(transport: &mut Framed<Io, Codec>) -> bool {
+    transport.read_buffer().is_empty()
+        && transport.get_mut().read(&mut [0]).now_or_never().is_none()
 }
 
 pub(crate) struct Association {
@@ -395,4 +409,33 @@ impl Association {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reuse_checks_only_idle_connections() -> io::Result<()> {
+        let (socket, mut peer) = tokio::io::duplex(64);
+        let mut transport = Framed::new(socket, Codec::new(Mode::V6Raw, Bytes::new()));
+        assert!(idle(&mut transport));
+        // 新请求的应答分两次到达。首字节不足以构成帧，后续读取应保留它。
+        peer.write_all(&[4]).await?;
+        assert!(transport.next().now_or_never().is_none());
+        peer.write_all(&[0, 0, 0, 0, 0, 1, b'x']).await?;
+        assert_eq!(transport.next().await.unwrap()?.as_ref(), b"x");
+        assert!(idle(&mut transport));
+        peer.shutdown().await?;
+        assert!(!idle(&mut transport));
+
+        let (socket, mut peer) = tokio::io::duplex(64);
+        let mut transport = Framed::new(socket, Codec::new(Mode::V6Raw, Bytes::new()));
+        transport.read_buffer_mut().extend_from_slice(&[4]);
+        assert!(!idle(&mut transport));
+        transport.read_buffer_mut().clear();
+        peer.write_all(&[4]).await?;
+        assert!(!idle(&mut transport));
+        Ok(())
+    }
 }

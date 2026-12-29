@@ -68,9 +68,9 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - uses: ./.github/actions/patch
+        if: inputs.patch != ''
       - uses: ./.github/actions/rust
-        with:
-          patch: ${{ inputs.patch }}
       - name: Install the cross compiler
         if: matrix.build == 'zig'
         run: pip install --break-system-packages ziglang==0.17.1 cargo-zigbuild==0.25.1

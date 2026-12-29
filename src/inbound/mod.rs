@@ -231,63 +231,6 @@ enum Listener {
 }
 
 impl Listener {
-    fn route_source<'a>(
-        &'a self,
-        address: SocketAddr,
-        inbound_port: u16,
-        network: Network,
-        inbound_type: &'static str,
-        dscp: u8,
-        user: &'a str,
-    ) -> RouteSource<'a> {
-        match self {
-            Self::Inner(proxy) => RouteSource {
-                address,
-                inbound_port,
-                inbound_type,
-                dscp,
-                name: "",
-                proxy,
-                rule: "",
-                user,
-                sniff_host: "",
-            },
-            Self::Default(protocol) => RouteSource {
-                address,
-                inbound_port,
-                inbound_type,
-                dscp,
-                name: protocol.route_name(network),
-                proxy: "",
-                rule: "",
-                user,
-                sniff_host: "",
-            },
-            Self::Named(listener) => RouteSource {
-                address,
-                inbound_port,
-                inbound_type,
-                dscp,
-                name: &listener.name,
-                proxy: &listener.proxy,
-                rule: &listener.rule,
-                user,
-                sniff_host: "",
-            },
-            Self::Tunnel(tunnel) => RouteSource {
-                address,
-                inbound_port,
-                inbound_type,
-                dscp,
-                name: &tunnel.name,
-                proxy: &tunnel.proxy,
-                rule: &tunnel.rule,
-                user,
-                sniff_host: "",
-            },
-        }
-    }
-
     fn metadata_name(&self, network: Network) -> Cow<'static, str> {
         match self {
             Self::Inner(_) => Cow::Borrowed(""),
@@ -320,6 +263,9 @@ impl Listener {
 
 #[derive(Clone)]
 struct Peer {
+    /// The client connected directly to this TCP listener. Virtual streams, TUN and
+    /// redirected connections cannot identify the peer by the listening address.
+    accepted_tcp: bool,
     source: SocketAddr,
     inbound: SocketAddr,
     dscp: u8,
@@ -327,6 +273,32 @@ struct Peer {
 }
 
 impl Peer {
+    fn route_source<'a>(
+        &'a self,
+        network: Network,
+        inbound_type: &'static str,
+        user: &'a str,
+    ) -> RouteSource<'a> {
+        let (name, proxy, rule): (&str, &str, &str) = match &self.listener {
+            Listener::Inner(proxy) => ("", proxy, ""),
+            Listener::Default(protocol) => (protocol.route_name(network), "", ""),
+            Listener::Named(listener) => (&listener.name, &listener.proxy, &listener.rule),
+            Listener::Tunnel(tunnel) => (&tunnel.name, &tunnel.proxy, &tunnel.rule),
+        };
+        RouteSource {
+            address: self.source,
+            inbound_port: self.inbound.port(),
+            tcp_listener: (self.accepted_tcp && network == Network::Tcp).then_some(&self.inbound),
+            inbound_type,
+            dscp: self.dscp,
+            name,
+            proxy,
+            rule,
+            user,
+            sniff_host: "",
+        }
+    }
+
     fn mux_padding(&self, target: &Target) -> Option<bool> {
         if target.host == crate::outbound::mux::DESTINATION
             && target.port == crate::outbound::mux::PORT
@@ -507,14 +479,7 @@ impl Peer {
         let config = &snapshot.config;
         let mode = config.settings().mode;
         let resolver = snapshot.resolver.as_deref();
-        let mut source = self.listener.route_source(
-            self.source,
-            self.inbound.port(),
-            Network::Tcp,
-            inbound_type,
-            self.dscp,
-            user,
-        );
+        let mut source = self.route_source(Network::Tcp, inbound_type, user);
         source.sniff_host = sniff_host;
         // Dialing and routing need far more state than the relay that follows, so their futures
         // are allocated separately and freed before the connection settles.
@@ -649,4 +614,30 @@ async fn write_prefix(origin: &mut Metered<TcpTunnel>, prefix: &[u8]) -> io::Res
         origin.flush().await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_native_tcp_connections_have_a_known_local_endpoint() {
+        let mut peer = Peer {
+            accepted_tcp: true,
+            source: ([127, 0, 0, 1], 49152).into(),
+            inbound: ([127, 0, 0, 1], 7890).into(),
+            dscp: 0,
+            listener: Listener::Default(Protocol::Vmess),
+        };
+        let tcp = peer.route_source(Network::Tcp, "Vmess", "");
+        assert_eq!(tcp.tcp_listener, Some(&peer.inbound));
+        let udp = peer.route_source(Network::Udp, "Vmess", "");
+        assert!(udp.tcp_listener.is_none());
+        assert_eq!(udp.inbound_port, 7890);
+        // The same protocol over mKCP has a UDP listener, even for a TCP destination.
+        peer.accepted_tcp = false;
+        let virtual_tcp = peer.route_source(Network::Tcp, "Vmess", "");
+        assert!(virtual_tcp.tcp_listener.is_none());
+        assert_eq!(virtual_tcp.inbound_port, 7890);
+    }
 }

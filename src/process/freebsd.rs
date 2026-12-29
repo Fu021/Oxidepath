@@ -15,14 +15,19 @@ const UDP_ENTRY: usize = 400;
 /// The size of `struct xfile`.
 const FILE: usize = 128;
 
-pub(super) fn find(network: Network, source: SocketAddr) -> Result<Owner, String> {
+pub(super) fn find(
+    network: Network,
+    source: SocketAddr,
+    listener: Option<SocketAddr>,
+) -> Result<Owner, String> {
     let (list, size, offset) = match network {
         Network::Tcp => (c"net.inet.tcp.pcblist", TCP_ENTRY, 8),
         Network::Udp => (c"net.inet.udp.pcblist", UDP_ENTRY, 0),
     };
     let read = |name| sysctl(name).map_err(|error| go_errno(&error));
     let udp = network == Network::Udp;
-    let socket = socket(&read(list)?, size, offset, source, udp).ok_or("process not found")?;
+    let socket =
+        socket(&read(list)?, size, offset, source, udp, listener).ok_or("process not found")?;
     let files = read(c"kern.file")?;
     let pid = files
         .chunks_exact(FILE)
@@ -41,6 +46,7 @@ fn socket(
     offset: usize,
     source: SocketAddr,
     udp: bool,
+    listener: Option<SocketAddr>,
 ) -> Option<[u8; 8]> {
     let ip = source.ip().to_canonical();
     let mut unspecified = None;
@@ -57,6 +63,17 @@ fn socket(
         } else {
             continue;
         };
+        // xinpcb.inp_inc.inc_ie holds the foreign port and address before the local ones.
+        if let Some(peer) = listener {
+            let remote = if ip.is_ipv4() {
+                &entry[268..272]
+            } else {
+                &entry[256..272]
+            };
+            if !super::peer_matches(peer, &entry[252..254], remote) {
+                continue;
+            }
+        }
         let socket = entry[16..24].try_into().unwrap();
         if local == ip {
             return Some(socket);

@@ -12,15 +12,19 @@ use crate::{logging::go_errno, tunnel::Network};
 const SOCKET: u32 = 1;
 const PROTOCOL_BLOCK: u32 = 0x10;
 
-pub(super) fn find(network: Network, source: SocketAddr) -> Result<Owner, String> {
+pub(super) fn find(
+    network: Network,
+    source: SocketAddr,
+    listener: Option<SocketAddr>,
+) -> Result<Owner, String> {
     let list = match network {
         Network::Tcp => c"net.inet.tcp.pcblist_n",
         Network::Udp => c"net.inet.udp.pcblist_n",
     };
     let list = sysctl(list).map_err(|error| go_errno(&error))?;
     let ip = source.ip().to_canonical();
-    let pid =
-        search(&list, ip, source.port(), network == Network::Udp).ok_or("process not found")?;
+    let pid = search(&list, ip, source.port(), network == Network::Udp, listener)
+        .ok_or("process not found")?;
     let path = executable(pid).map_err(|error| go_errno(&error))?;
     Ok(Owner::at(path))
 }
@@ -69,7 +73,13 @@ fn number(data: &[u8], offset: usize) -> Option<u32> {
 
 /// Every socket is a series of records that start with their length and kind. The protocol block
 /// comes first and holds the local address, the socket record then names the process.
-fn search(list: &[u8], ip: IpAddr, port: u16, udp: bool) -> Option<u32> {
+fn search(
+    list: &[u8],
+    ip: IpAddr,
+    port: u16,
+    udp: bool,
+    listener: Option<SocketAddr>,
+) -> Option<u32> {
     let mut fallback = None;
     let mut matched = None;
     // The list starts with a header of its own.
@@ -80,7 +90,7 @@ fn search(list: &[u8], ip: IpAddr, port: u16, udp: bool) -> Option<u32> {
         }
         let record = &rest[..length as usize];
         match kind {
-            PROTOCOL_BLOCK => matched = local_address(record, ip, port),
+            PROTOCOL_BLOCK => matched = local_address(record, ip, port, listener),
             SOCKET => match matched.take() {
                 Some(true) => return number(record, 68),
                 // An unconnected UDP socket is bound to no particular address.
@@ -99,10 +109,25 @@ fn round(length: u32) -> usize {
 }
 
 /// Whether the socket uses the port at exactly this address, or at the unspecified one.
-fn local_address(record: &[u8], ip: IpAddr, port: u16) -> Option<bool> {
+fn local_address(
+    record: &[u8],
+    ip: IpAddr,
+    port: u16,
+    listener: Option<SocketAddr>,
+) -> Option<bool> {
     let record: &[u8; 80] = record.first_chunk()?;
     if u16::from_be_bytes([record[18], record[19]]) != port {
         return None;
+    }
+    if let Some(peer) = listener {
+        let remote = if ip.is_ipv4() {
+            &record[60..64]
+        } else {
+            &record[48..64]
+        };
+        if !super::peer_matches(peer, &record[16..18], remote) {
+            return None;
+        }
     }
     let flags = record[44];
     let local = if ip.is_ipv4() && flags & 1 != 0 {

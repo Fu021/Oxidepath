@@ -1371,6 +1371,7 @@ fn resolve_listener(snapshot: &crate::runtime::Snapshot, name: Option<&str>) -> 
 
 fn peer(source: SocketAddr, listener: Listener) -> Peer {
     Peer {
+        accepted_tcp: false,
         source,
         inbound: SocketAddr::from(([0, 0, 0, 0], 0)),
         dscp: 0,

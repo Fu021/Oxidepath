@@ -644,6 +644,46 @@ def restore_cases(binary, settings, mixed, controller):
                 if rule["priority"] not in (0, 32766, 32767):
                     command("ip", family, "rule", "del", "pref", str(rule["priority"]))
 
+    def current_group():
+        return [r for r in ip_json(4, "rule", "show") if r["priority"] == 9002]
+
+    def edit_group(operation, *selectors):
+        command("ip", "-4", "rule", operation, "pref", "9002", *selectors)
+
+    # One of three rules at the same priority. This one alone protects new local sockets.
+    local = ("from", "0.0.0.0/32", "iif", "lo", "lookup", "2022")
+    other = ("not", "iif", "lo", "ipproto", "tcp", "lookup", "2022")
+
+    def partial(services):
+        def group():
+            # All three have the same action. The kernel appends a restored rule after its peers.
+            return Counter(json.dumps(rule, sort_keys=True) for rule in current_group())
+
+        initial = group()
+        assert len(initial) == 3, initial
+
+        def recovered():
+            deadline = time.monotonic() + 10
+            while group() != initial:
+                assert time.monotonic() < deadline, f"Not restored: {current_group()}"
+                time.sleep(0.05)
+            assert not reached(*services), "Partial rule loss still bypasses the TUN"
+
+        edit_group("del", *local)
+        recovered()
+        for _ in initial:
+            edit_group("del")
+        recovered()
+        for foreign in [("to", "203.0.113.0/24", "lookup", "main"), other]:
+            edit_group("add", *foreign)
+            edit_group("del", *local)
+            occupied = group()
+            # Same rule count as before, but different selectors. Do not take it over.
+            time.sleep(1.2)
+            assert group() == occupied, "Another program's rule was overridden"
+            edit_group("del", *foreign)
+            recovered()
+
     count = 0
     for extra in ({}, {"auto-redirect": True, "strict-route": True}, marked):
         contents = json.dumps(settings | {"tun": settings["tun"] | extra, "rule-providers": providers})
@@ -660,6 +700,20 @@ def restore_cases(binary, settings, mixed, controller):
                 time.sleep(0.2)
                 expected = state()
                 assert not reached(*services), "Traffic bypasses the TUN"
+                if not extra:
+                    # The main-table lookup must precede the other rule at its priority.
+                    for family, pref in [("-4", "9001"), ("-6", "9000")]:
+                        command("ip", family, "rule", "del", "pref", pref, "not", "dport", "53",
+                                "lookup", "main", "suppress_prefixlength", "0")
+                    restored(expected, services)
+                    local6 = ip_json(6, "route", "get", "fd90::2", "from", "fdfe:dcba:9876::1")
+                    assert local6[0]["dev"] == "wan0", local6
+                    partial(services)
+                    count += 5
+                if extra == marked:
+                    command("ip", "-4", "rule", "del", "pref", "32770", "lookup", "2022")
+                    restored(expected, services)
+                    count += 1
                 flush_rules()
                 assert reached(*services), "Removing the rules had no effect"
                 restored(expected, services)
@@ -693,7 +747,15 @@ def restore_cases(binary, settings, mixed, controller):
                 log = (directory / "proxy.log").read_text()
                 assert "routing was removed by another program" in log, log
                 assert "opening it again" in log, log
+                if not extra:
+                    # A broad RTM_DELRULE would also match this other program's TCP-only rule.
+                    edit_group("del", "not", "iif", "lo", "lookup", "2022")
+                    edit_group("add", *other)
+                    foreign, = [r for r in current_group() if "ipproto" in r]
             assert process.returncode == 0, f"Service exited with {process.returncode}"
+            if not extra:
+                assert current_group() == [foreign], current_group()
+                edit_group("del", *other)
             after = routing(2022, 9000)
             assert not any(value for family in after.values() for value in family.values()), after
             assert nft_tables() == initial, "The redirect table was left behind"

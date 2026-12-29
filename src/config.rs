@@ -466,6 +466,12 @@ impl Config {
     ) -> Result<Self, Box<dyn Error>> {
         crate::logging::print(LogLevel::Info, "Start initial configuration in progress");
         let started = std::time::Instant::now();
+        if raw.tls.ignored_custom_certificates {
+            crate::logging::print(
+                LogLevel::Warning,
+                "Ignoring tls.custom-certificates. Use tls.custom-certifactes to specify trusted certificates.",
+            );
+        }
         if raw
             .global_client_fingerprint
             .as_deref()

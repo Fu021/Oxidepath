@@ -1,14 +1,13 @@
 //! 直连出站的回环检测。
 //!
-//! 每个直连实例记录自己发起的 TCP 本地地址和 UDP 本地端口。入站连接的来源与
-//! 同一实例的记录相同时，说明该实例的出站连回了本进程，拒绝再次直连以免形成
-//! 环路。环境变量 `DISABLE_LOOPBACK_DETECTOR` 按 Go `strconv.ParseBool` 的规则
-//! 解析，为真时关闭检测。
+//! 每个直连实例记录自己发起的 TCP 连接两端和 UDP 本地端口。入站连接与同一实例
+//! 的记录相同时拒绝再次直连，以免形成环路。环境变量 `DISABLE_LOOPBACK_DETECTOR`
+//! 按 Go `strconv.ParseBool` 的规则解析，为真时关闭检测。
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     io,
-    net::{IpAddr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::{Arc, LazyLock, Mutex},
 };
 
@@ -19,7 +18,8 @@ static DISABLED: LazyLock<bool> = LazyLock::new(|| {
 
 #[derive(Default)]
 pub(crate) struct Detector {
-    connections: Mutex<HashSet<SocketAddr>>,
+    // 按来源排序，透明入站没有可靠的监听地址时也能按来源查找。
+    connections: Mutex<BTreeMap<Connection, usize>>,
     // 同一端口可能同时被 IPv4 和 IPv6 套接字占用，按引用计数删除。
     ports: Mutex<HashMap<u16, usize>>,
 }
@@ -31,12 +31,34 @@ pub(crate) struct Registration {
 }
 
 enum Key {
-    Connection(SocketAddr),
+    Connection(Connection),
     Port(u16),
 }
 
-fn canonical(address: SocketAddr) -> SocketAddr {
-    SocketAddr::new(address.ip().to_canonical(), address.port())
+// 将 IPv4 统一成映射地址，和原来的匹配规则一样忽略 IPv6 流标签和作用域。
+type Endpoint = (Ipv6Addr, u16);
+
+fn endpoint(address: SocketAddr) -> Endpoint {
+    let ip = match address.ip() {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+        IpAddr::V6(ip) => ip,
+    };
+    (ip, address.port())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Connection {
+    source: Endpoint,
+    destination: Option<Endpoint>,
+}
+
+impl Connection {
+    pub(crate) fn new(source: SocketAddr, destination: Option<SocketAddr>) -> Self {
+        Self {
+            source: endpoint(source),
+            destination: destination.map(endpoint),
+        }
+    }
 }
 
 const REJECTION: &str = "reject loopback connection to: ";
@@ -66,12 +88,14 @@ impl Detector {
     pub(crate) fn register_connection(
         self: &Arc<Self>,
         local: io::Result<SocketAddr>,
+        peer: io::Result<SocketAddr>,
     ) -> Option<Registration> {
-        let local = canonical(local.ok()?);
-        self.connections.lock().unwrap().insert(local);
+        let connection = Connection::new(local.ok()?, peer.ok());
+        let mut connections = self.connections.lock().unwrap();
+        *connections.entry(connection).or_default() += 1;
         Some(Registration {
             detector: Arc::clone(self),
-            key: Key::Connection(local),
+            key: Key::Connection(connection),
         })
     }
 
@@ -87,12 +111,20 @@ impl Detector {
         })
     }
 
-    pub(crate) fn check_connection(&self, source: SocketAddr, target: &str) -> io::Result<()> {
-        if self
-            .connections
-            .lock()
-            .unwrap()
-            .contains(&canonical(source))
+    pub(crate) fn check_connection(&self, incoming: Connection, target: &str) -> io::Result<()> {
+        let connections = self.connections.lock().unwrap();
+        // 内核允许多个 TCP 连接共享一个临时端口。若入站监听地址或出站对端
+        // 不可知，仍按来源保守拒绝。未知对端（None）排在同一来源的首位。
+        let start = Connection {
+            destination: None,
+            ..incoming
+        };
+        if let Some((first, _)) = connections.range(start..).next()
+            && first.source == incoming.source
+            && (first.destination.is_none()
+                || incoming.destination.is_none()
+                || *first == incoming
+                || connections.contains_key(&incoming))
         {
             return Err(rejected(target));
         }
@@ -114,8 +146,14 @@ impl Detector {
 impl Drop for Registration {
     fn drop(&mut self) {
         match self.key {
-            Key::Connection(address) => {
-                self.detector.connections.lock().unwrap().remove(&address);
+            Key::Connection(connection) => {
+                let mut connections = self.detector.connections.lock().unwrap();
+                if let Some(count) = connections.get_mut(&connection) {
+                    *count -= 1;
+                    if *count == 0 {
+                        connections.remove(&connection);
+                    }
+                }
             }
             Key::Port(port) => {
                 let mut ports = self.detector.ports.lock().unwrap();
@@ -139,15 +177,57 @@ mod tests {
         let detector = Arc::new(Detector::default());
         let local: SocketAddr = "127.0.0.1:40000".parse().unwrap();
         let mapped: SocketAddr = "[::ffff:127.0.0.1]:40000".parse().unwrap();
-        let registration = detector.register_connection(Ok(local)).unwrap();
-        assert!(detector.check_connection(mapped, "t").is_err());
+        let peer = "127.0.0.1:7890".parse().unwrap();
+        let mapped_peer = "[::ffff:127.0.0.1]:7890".parse().unwrap();
+        let registration = detector.register_connection(Ok(local), Ok(peer)).unwrap();
+        let incoming = Connection::new(mapped, Some(mapped_peer));
+        assert!(detector.check_connection(incoming, "t").is_err());
         assert!(
             detector
-                .check_connection("127.0.0.1:40001".parse().unwrap(), "t")
+                .check_connection(
+                    Connection::new("127.0.0.1:40001".parse().unwrap(), Some(peer)),
+                    "t"
+                )
                 .is_ok()
         );
         drop(registration);
-        assert!(detector.check_connection(local, "t").is_ok());
+        assert!(detector.check_connection(incoming, "t").is_ok());
+    }
+
+    #[test]
+    fn tcp_port_reuse_matches_both_endpoints_until_the_last_registration_expires() {
+        let detector = Arc::new(Detector::default());
+        let local = "127.0.0.1:40000".parse().unwrap();
+        let first = "127.0.0.1:7890".parse().unwrap();
+        let second = "127.0.0.1:7891".parse().unwrap();
+        let third = "127.0.0.2:7890".parse().unwrap();
+        let register = |peer| detector.register_connection(Ok(local), Ok(peer)).unwrap();
+        let blocked = |peer| {
+            detector
+                .check_connection(Connection::new(local, peer), "t")
+                .is_err()
+        };
+        let first_one = register(first);
+        assert!(!blocked(Some(second)));
+        assert!(!blocked(Some(third)));
+        let first_two = register(first);
+        let other = register(second);
+        drop(first_one);
+        assert!(blocked(Some(first)));
+        assert!(blocked(Some(second)));
+        assert!(blocked(None));
+        drop(first_two);
+        assert!(!blocked(Some(first)));
+        assert!(blocked(Some(second)));
+        assert!(blocked(None));
+        let unknown = detector
+            .register_connection(Ok(local), Err(io::ErrorKind::NotConnected.into()))
+            .unwrap();
+        assert!(blocked(Some(first)));
+        drop(unknown);
+        assert!(!blocked(Some(first)));
+        drop(other);
+        assert!(!blocked(None));
     }
 
     #[test]

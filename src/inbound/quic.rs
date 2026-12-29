@@ -74,6 +74,7 @@ pub(crate) async fn listen(
                         (conn, None)
                     };
                     let peer = Peer {
+                        accepted_tcp: false,
                         source: connection.remote_address(),
                         inbound: local,
                         dscp: 0,

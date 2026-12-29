@@ -347,7 +347,7 @@ pub(crate) async fn listen_udp(
             Some((source, stream)) = rx.recv() => {
                 let snapshot = runtime.snapshot();
                 let Some(listener) = binding.listener(&snapshot) else { continue };
-                let peer = Peer { source, inbound: local, dscp: 0, listener };
+                let peer = Peer { accepted_tcp: false, source, inbound: local, dscp: 0, listener };
                 let manager = Arc::clone(&manager);
                 tasks.spawn(async move {
                     if let Listener::Named(named) = &peer.listener

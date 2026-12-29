@@ -55,6 +55,11 @@ class Failure(Exception):
     pass
 
 
+def windows_adapter_check(route_recovery, remote):
+    return (WINDOWS and route_recovery and not remote and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted")
+
+
 def receive(stream, size):
     data = b""
     while len(data) < size:
@@ -400,7 +405,11 @@ class Android(Local):
         return f"{self.home}/{name}"
 
     def run(self, *arguments):
-        return self.adb("shell", shlex.join([*self.program, *arguments]), check=False)
+        # Android 7 的动态链接器会向 stderr 输出 DT_FLAGS_1 的警告。
+        # 直接保留在日志里，版本仍须由程序的标准输出首行精确匹配。
+        command = ["adb", "shell", "-T", shlex.join([*self.program, *arguments])]
+        result = subprocess.run(command, stdout=subprocess.PIPE, timeout=60)
+        return result.returncode, result.stdout.decode(errors="replace")
 
     def shell(self, command, *, required=False):
         text = self.adb("shell", command, check=required)[1]
@@ -435,11 +444,21 @@ class Android(Local):
         proc = f"/proc/{self.pid}"
         action = f"kill -{send} {self.pid} && " if send else ""
         command = (
-            f'if [ "$(readlink {proc}/exe 2>/dev/null)" = "{self.home}/program" ]; then {action}echo running; '
-            f"elif [ ! -d {proc} ] || grep -q '^State:.*Z' {proc}/status; then echo stopped; "
+            f'exe=$(readlink {proc}/exe 2>/dev/null); '
+            f'if [ "$exe" = "{self.home}/program" ]; then {action}echo running; '
+            f"elif [ ! -d {proc} ] || grep -q '^State:.*Z' {proc}/status 2>/dev/null; then echo stopped; "
+            'elif [ -z "$exe" ]; then echo unreadable; '
             f"else echo 'unexpected executable for pid {self.pid}'; exit 1; fi"
         )
-        state = self.shell(command, required=True).strip()
+        # 退出中的进程可能已释放 exe，但尚未变为僵尸或从 procfs 消失。
+        # 空路径不能证明它已经退出，也绝不能据此发送信号。
+        for attempt in range(5):
+            state = self.shell(command, required=True).strip()
+            if state != "unreadable":
+                break
+            if attempt == 4:
+                raise Failure(f"cannot identify Android process {self.pid}")
+            time.sleep(0.1)
         if state == "stopped":
             self.pid = None
             return False
@@ -507,17 +526,22 @@ class Android(Local):
             address = self.resolve(("127.0.0.1", smoke.dns), "real.smoke.test", relay=port)
         return "ok" if address == "127.0.0.1" else address
 
-    def observe_process(self, smoke):
-        # 此时没有其他请求访问 origin。在 /hold 期间记录固定版和候选程序实际看到的进程。
+    def observe_process(self, smoke, *, shell=False):
+        # 上一条连接可能还没从控制器中消失。只认本次 /hold 新建的连接，再核对源端口。
+        existing = {c["id"] for c in smoke.api("GET", "/connections")[1]["connections"] or [] if "id" in c}
         Origin.release.clear()
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             port = smoke.fixtures.origin
-            worker = pool.submit(self.probe, "socks", ("127.0.0.1", smoke.mixed), smoke.origin_request("/hold"), 35, port)
+            mode = "socks-shell" if shell else "socks"
+            worker = pool.submit(self.probe, mode, ("127.0.0.1", smoke.mixed), smoke.origin_request("/hold"), 35, port)
             try:
                 deadline = time.monotonic() + 15
                 while True:
                     connections = smoke.api("GET", "/connections")[1]["connections"] or []
-                    entries = [c["metadata"] for c in connections if str(c["metadata"]["destinationPort"]) == str(port)]
+                    entries = [
+                        c["metadata"] for c in connections
+                        if c.get("id") not in existing and str(c["metadata"]["destinationPort"]) == str(port)
+                    ]
                     if len(entries) == 1:
                         data = {key: entries[0].get(key) for key in ("process", "processPath", "uid", "sourcePort")}
                         break
@@ -530,14 +554,27 @@ class Android(Local):
             finally:
                 Origin.release.set()
             answer = worker.result()
-            if answer[2:].partition(b"\r\n\r\n")[2] != PROBE:
+            command, _, response = answer[6:].partition(b"\0")
+            if not response.startswith(b"HTTP/") or response.partition(b"\r\n\r\n")[2] != PROBE:
                 raise Failure("wrong Android /hold response")
-            if str(struct.unpack("!H", answer[:2])[0]) != str(data["sourcePort"]):
+            source, uid = struct.unpack("!HI", answer[:6])
+            if str(source) != str(data["sourcePort"]):
                 raise Failure("Android /hold connection source port mismatch")
         line = "[Android probe] " + json.dumps(data, ensure_ascii=False)
         self.observations.append(line)
         print(line, flush=True)
-        return data
+        name = command.decode()
+        if name != "org.oxidepath.probe:worker" or data["processPath"] != name:
+            raise Failure(f"Android processPath does not match argv[0] {name!r}")
+        if type(data["uid"]) is not int or data["uid"] != uid or uid != (2000 if shell else 0):
+            raise Failure(f"Android process UID mismatch for {mode}: probe {uid}, controller {data['uid']}")
+        if shell:
+            if not isinstance(data["process"], str) or not data["process"]:
+                raise Failure("missing Android shell process name")
+            return {key: data[key] for key in ("uid", "process", "processPath")}
+        if data["process"] != name:
+            raise Failure(f"Android process name does not match {name!r}")
+        return "found"
 
     def close(self):
         for direction, address in self.mappings:
@@ -760,9 +797,14 @@ class Smoke:
                 time.sleep(0.5)
                 connections = self.api("GET", "/connections")[1]["connections"] or []
                 for connection in connections:
-                    if connection["metadata"]["sourcePort"] == source:
-                        name = connection["metadata"]["process"].lower()
-                        return "found" if name == process_name() else name or "unknown"
+                    metadata = connection["metadata"]
+                    if metadata["sourcePort"] == source:
+                        name = metadata["process"].lower()
+                        if name != process_name():
+                            return name or "unknown"
+                        if LINUX and metadata.get("uid") != os.getuid():
+                            return f"UID {metadata.get('uid')!r} does not match client UID {os.getuid()}"
+                        return "found"
                 return "connection not listed"
         finally:
             Origin.release.set()
@@ -946,10 +988,42 @@ class Smoke:
             raise Failure(f"unexpected test route: {routes[0]}")
         return gateway
 
+    def linux_test_route(self):
+        # 保留完整的表号、网卡和网关检查，避免误删主表或别的 VPN 的同前缀路由。
+        network = f"{TEST_NETWORK}.0/24"
+        table = self.host.shell("ip route show table all", required=True)
+        routes = [line.split() for line in table.splitlines() if line.split()[:1] == [network]]
+        if not routes:
+            return False
+        if len(routes) != 1:
+            raise Failure(f"ambiguous test route: {routes}")
+        route = routes[0]
+
+        def values(key):
+            return [value for attr, value in zip(route, route[1:]) if attr == key]
+
+        if (values("table") != ["2022"] or values("dev") != [TUN_DEVICE]
+                or values("via") != ([] if self.host.remote else ["198.18.0.2"])):
+            raise Failure(f"unexpected test route: {route}")
+        return True
+
     def repair_route(self):
         """只移除本次测试网卡通往文档网段的路由。等系统重新出现这条路由后才发请求。"""
         network = f"{TEST_NETWORK}.0/24"
-        if MACOS:
+        if self.host.linux:
+            if not self.linux_test_route():
+                raise Failure(f"expected a route via {TUN_DEVICE} in table 2022")
+            command = ["ip", "route", "del", network, "dev", TUN_DEVICE, "table", "2022"]
+            if self.host.remote:
+                self.host.adb("shell", *command)
+            else:
+                subprocess.run([*command, "via", "198.18.0.2"], check=True, timeout=10)
+            deadline = time.monotonic() + 12
+            while not self.linux_test_route():
+                if time.monotonic() >= deadline:
+                    return "missing route"
+                time.sleep(0.5)
+        elif MACOS:
             gateway = self.macos_test_route()
             if gateway is None:
                 raise Failure(f"expected a route via {TUN_DEVICE}")
@@ -977,7 +1051,7 @@ class Smoke:
             if code or message.strip() != "restored":
                 return message.strip() or "failed to check the test route"
         else:
-            raise Failure("route recovery requires macOS or Windows")
+            raise Failure("unsupported system for route recovery")
         return self.tun_fetch(f"{TEST_NETWORK}.15")
 
     def unsupported_tun(self, offset):
@@ -1107,13 +1181,17 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
 
     def tun(self):
         self.before = self.network()
+        if self.route_recovery and self.host.linux:
+            if any(line.startswith(f"{TEST_NETWORK}.0/24 ") or re.search(rf"\b{TUN_DEVICE}\b", line)
+                   for line in self.before):
+                raise Failure("test device or test network already in use")
         if (WINDOWS or MACOS) and not self.host.remote:
             if any(re.search(rf"\b{TUN_DEVICE}\b", line, re.IGNORECASE) for line in self.before):
                 raise Failure(f"adapter {TUN_DEVICE} already exists, refusing to reuse it")
             # Windows 仅改测试网卡的 DNS。网卡名和 DNS 地址都应在退出后一并消失。
             if any(re.search(r"\b198\.18\.0\.2\b", line) for line in self.before):
                 raise Failure("test DNS address 198.18.0.2 already in use")
-        if MACOS and self.route_recovery and self.macos_routes(self.before):
+        if MACOS and not self.host.remote and self.route_recovery and self.macos_routes(self.before):
             raise Failure(f"a route for {TEST_NETWORK}.0/24 already exists")
         unsupported = FREEBSD and not self.host.remote
         if unsupported:
@@ -1146,6 +1224,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
                 self.check("tun.forwarded", self.forwarded)
                 self.check("tun.forwarded.udp", self.forwarded_udp)
             self.check("tun.load", self.tun_load)
+            if windows_adapter_check(self.route_recovery, self.host.remote):
+                from windows_guard import reload_adapter
+                self.check("tun.reload", lambda: reload_adapter(self, output))
             if self.route_recovery:
                 self.check("tun.route-restored", self.repair_route)
         self.check("tun.disable", lambda: self.set_tun(False))
@@ -1223,6 +1304,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
             self.start()
             self.check("restart", lambda: self.socks_probe("127.0.0.1"))
             self.host.stop()
+            if windows_adapter_check(self.route_recovery, self.host.remote):
+                from windows_guard import collision
+                self.check("tun.adapter-collision", lambda: collision(self, output))
         except BaseException:
             print(self.host.read_log()[-20000:], file=sys.stderr)
             with contextlib.suppress(Exception):
@@ -1256,7 +1340,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         else:
             self.check("socks5.udp", lambda: self.host.socks_udp(self))
             self.check("dns.udp", lambda: self.host.resolve(("127.0.0.1", self.dns), "real.smoke.test"))
-            self.host.observe_process(self)
+            if self.host.shell("id -u", required=True).strip() == "0":
+                self.check("process", lambda: self.host.observe_process(self))
+            self.check("process.android-shell", lambda: self.host.observe_process(self, shell=True))
         self.check("reload", self.reload)
 
 
@@ -1306,6 +1392,8 @@ EXPECTED = {
     "tun.dns.tcp": "fake address",
     "tun.load": "ok",
     "tun.route-restored": f"via {TEST_NETWORK}.15:80",
+    "tun.adapter-collision": "unchanged",
+    "tun.reload": f"via {TEST_NETWORK}.16:80",
     "tun.fake-ip": f"via {FAKE_NAME}:80",
     "tun.firewall": "accepted",
     "tun.forwarded": f"via {TEST_NETWORK}.20:80",
@@ -1337,6 +1425,13 @@ def compare(candidate, reference, *, process_unsupported=False):
     """检查实际功能，避免两个程序都无法转发时误报通过。"""
     failures = []
     for name, value in candidate.items():
+        if name == "process.android-shell":
+            # 共享 UID 名称取决于系统镜像及包列表权限。在设备上先验证 UID 和启动名，再逐项对照固定版。
+            if not isinstance(value, dict) or not value.get("process"):
+                failures.append(f"{name}: {value!r}")
+            elif reference is not None and value != reference.get(name):
+                failures.append(f"{name}: got {value!r}, mihomo gives {reference.get(name)!r}")
+            continue
         expected = EXPECTED[name]
         if type(value) is type(expected) and value == expected:
             continue
@@ -1365,14 +1460,18 @@ def main():
     parser.add_argument("--adb", action="store_true", help="在 adb 连接的 Android 设备上运行")
     parser.add_argument("--tun", action="store_true", help="同时检查 TUN，需要管理员权限")
     parser.add_argument("--windows-strict", action="store_true", help="仅限 Windows 隔离测试机，启用严格路由，暂时限制系统 IPv6 和 DNS")
-    parser.add_argument("--route-recovery", action="store_true", help="仅限 Windows 和 macOS 隔离测试机，删除并验证测试网卡的一条路由")
+    parser.add_argument("--route-recovery", action="store_true", help="仅限隔离测试机，删除并验证测试网卡的一条路由")
     parser.add_argument("--openwrt", action="store_true", help="同时检查 auto-redirect 与 OpenWrt 防火墙")
     parser.add_argument("--json", type=Path, help="保存两个程序的结果和内存占用")
     arguments = parser.parse_args()
     if arguments.windows_strict and (not WINDOWS or not arguments.tun or arguments.adb):
         parser.error("--windows-strict requires local Windows and --tun")
-    if arguments.route_recovery and (not (WINDOWS or MACOS) or not arguments.tun or arguments.adb):
-        parser.error("--route-recovery requires local Windows or macOS and --tun")
+    if arguments.route_recovery:
+        if not (arguments.tun or arguments.openwrt) or not (WINDOWS or MACOS or LINUX or arguments.adb):
+            parser.error("--route-recovery requires Windows, macOS, Linux or Android with TUN")
+        if arguments.adb and not any(Android.adb("shell", "getprop", key)[1].strip() == "1"
+                                     for key in ("ro.kernel.qemu", "ro.boot.qemu")):
+            parser.error("--route-recovery requires an Android emulator")
 
     report = {}
     failures = []

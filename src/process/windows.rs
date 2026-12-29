@@ -46,7 +46,13 @@ impl Layout {
         }
     }
 
-    fn search(&self, table: &[u8], ip: IpAddr, port: u16) -> Option<u32> {
+    fn search(
+        &self,
+        table: &[u8],
+        ip: IpAddr,
+        port: u16,
+        listener: Option<SocketAddr>,
+    ) -> Option<u32> {
         let number = |row: &[u8], offset: usize| {
             u32::from_ne_bytes(row[offset..offset + 4].try_into().unwrap())
         };
@@ -59,6 +65,16 @@ impl Layout {
                     .is_none_or(|state| number(row, state) == ESTABLISHED)
             })
             .filter(|row| u16::from_be_bytes([row[self.port], row[self.port + 1]]) == port)
+            .filter(|row| {
+                listener.is_none_or(|peer| {
+                    // MIB_TCPROW_OWNER_PID and MIB_TCP6ROW_OWNER_PID.
+                    if ip.is_ipv4() {
+                        super::peer_matches(peer, &row[16..18], &row[12..16])
+                    } else {
+                        super::peer_matches(peer, &row[44..46], &row[24..40])
+                    }
+                })
+            })
             .find(|row| {
                 let bytes = &row[self.address..];
                 let local = if ip.is_ipv4() {
@@ -105,11 +121,15 @@ fn table(network: Network, ipv4: bool) -> io::Result<Vec<u8>> {
     }
 }
 
-pub(super) fn find(network: Network, source: SocketAddr) -> Result<Owner, String> {
+pub(super) fn find(
+    network: Network,
+    source: SocketAddr,
+    listener: Option<SocketAddr>,
+) -> Result<Owner, String> {
     let ip = source.ip().to_canonical();
     let table = table(network, ip.is_ipv4()).map_err(|error| go_errno(&error))?;
     let pid = Layout::new(network, ip.is_ipv4())
-        .search(&table, ip, source.port())
+        .search(&table, ip, source.port(), listener)
         .ok_or("process not found")?;
     let path = match pid {
         0 => ":System Idle Process".to_owned(),

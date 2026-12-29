@@ -20,6 +20,7 @@ const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 const NLM_F_REQUEST: u16 = 0x1;
 const NLM_F_ACK: u16 = 0x4;
+const NLM_F_ECHO: u16 = 0x8;
 const NLM_F_DUMP: u16 = 0x300;
 const NLM_F_REPLACE: u16 = 0x100;
 const NLM_F_EXCL: u16 = 0x200;
@@ -98,7 +99,7 @@ pub(crate) struct Route {
     pub usable: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Action {
     #[default]
     Nop,
@@ -108,7 +109,7 @@ pub(crate) enum Action {
 }
 
 /// A policy rule. Selectors left empty match everything.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Rule {
     pub priority: u32,
     pub action: Action,
@@ -183,6 +184,10 @@ impl Request {
     }
 
     fn apply(&mut self) -> io::Result<()> {
+        self.acknowledge(|_| {})
+    }
+
+    fn acknowledge(&mut self, mut echo: impl FnMut(&[u8])) -> io::Result<()> {
         self.flags |= NLM_F_ACK;
         let socket = self.send()?;
         let mut buffer = vec![0; 8192];
@@ -190,7 +195,11 @@ impl Request {
             let (size, _) = recv(&socket, &mut buffer[..], RecvFlags::empty())?;
             for (kind, _, data) in messages(&buffer[..size]) {
                 if kind == NLMSG_ERROR {
+                    // Some kernels do not echo a change. Never wait past the ACK.
                     return error(data);
+                }
+                if kind == self.kind {
+                    echo(data);
                 }
             }
         }
@@ -417,6 +426,25 @@ pub(crate) fn rule_priorities(family: Family) -> io::Result<Vec<u32>> {
     })
 }
 
+/// Keep unrecognised rules as None. A caller checking ownership must see them too.
+pub(crate) fn rules(
+    family: Family,
+    selected: impl Fn(u32) -> bool,
+) -> io::Result<Vec<(u32, Option<Rule>)>> {
+    let mut header = [0; 12];
+    header[0] = family.number();
+    Request::new(RTM_GETRULE, NLM_F_DUMP, &header).dump(|data| {
+        let (header, rest) = data.split_first_chunk::<12>()?;
+        if header[0] != family.number() {
+            return None;
+        }
+        let priority = attributes(rest)
+            .find(|(kind, _)| *kind == 6)
+            .map_or(Some(0), |(_, value)| number(value))?;
+        selected(priority).then(|| (priority, Rule::decode(family, header, rest)))
+    })
+}
+
 /// What a policy rule of Android says about the network it leads to.
 struct NetworkRule {
     mask: u32,
@@ -495,6 +523,68 @@ fn network_rules(family: Family) -> io::Result<Vec<NetworkRule>> {
 }
 
 impl Rule {
+    /// Inverse of request for the subset we install. The kernel adds a few defaults on dump.
+    fn decode(family: Family, header: &[u8; 12], rest: &[u8]) -> Option<Self> {
+        const UNRESOLVED: u32 = 4; // A goto target can itself be missing.
+        const INPUT_DETACHED: u32 = 8;
+        let flags = number(&header[8..])?;
+        if header[3] != 0 || flags & !(FIB_RULE_INVERT | UNRESOLVED | INPUT_DETACHED) != 0 {
+            return None;
+        }
+        let mut rule = Self {
+            invert: flags & FIB_RULE_INVERT != 0,
+            ..Self::default()
+        };
+        let mut table = u32::from(header[4]);
+        let mut target = None;
+        for (kind, value) in attributes(rest) {
+            match kind {
+                1 => rule.to = Some(IpNet::new(family.address(value)?, header[1]).ok()?),
+                2 => rule.from = Some(IpNet::new(family.address(value)?, header[2]).ok()?),
+                3 => {
+                    rule.input = Some(
+                        CStr::from_bytes_until_nul(value)
+                            .ok()?
+                            .to_str()
+                            .ok()?
+                            .to_owned(),
+                    )
+                }
+                4 => target = Some(number(value)?),
+                6 => rule.priority = number(value)?,
+                10 => rule.mark = Some(number(value)?),
+                14 => {
+                    let prefix = number(value)?;
+                    rule.suppress_prefix = (prefix != u32::MAX).then_some(prefix);
+                }
+                15 => table = number(value)?,
+                16 => rule.mask = Some(number(value)?),
+                20 => rule.uids = Some((number(value)?, number(value.get(4..)?)?)),
+                21 if value == [0] => {} // FRA_PROTOCOL, unspecified by our requests
+                24 => {
+                    let [a, b, c, d] = *value.first_chunk::<4>()?;
+                    if [a, b] != [c, d] {
+                        return None;
+                    }
+                    rule.port = Some(u16::from_ne_bytes([a, b]));
+                }
+                29 if value == [0xff, 0xff] => {} // FRA_DPORT_MASK on newer kernels
+                _ => return None,
+            }
+        }
+        if rule.mark.is_some() && rule.mask == Some(u32::MAX) {
+            rule.mask = None;
+        }
+        rule.action = match (header[7], table, target) {
+            (FR_ACT_TO_TBL, table, None) => Action::Lookup(table),
+            (2, 0, Some(target)) => Action::Goto(target),
+            (3, 0, None) => Action::Nop,
+            (7, 0, None) => Action::Unreachable,
+            _ => return None,
+        };
+        Some(rule)
+    }
+
     fn request(&self, kind: u16, flags: u16, family: Family) -> Request {
         let (action, table) = match self.action {
             Action::Lookup(table) => (FR_ACT_TO_TBL, table),
@@ -552,6 +642,47 @@ impl Rule {
         self.request(RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL, family)
             .apply()
             .map_err(|error| describe("add rule", self.priority, &error))
+    }
+
+    /// Old kernels may silently omit a selector. Only trust the echo of our own creation,
+    /// never relax matching against later dumps of other programs' rules.
+    pub(crate) fn add_with_echo(&mut self, family: Family) -> io::Result<()> {
+        self.request(RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL | NLM_F_ECHO, family)
+            .acknowledge(|message| self.record_echo(family, message))
+            .map_err(|error| describe("add rule", self.priority, &error))
+    }
+
+    fn record_echo(&mut self, family: Family, message: &[u8]) {
+        let Some((header, rest)) = message.split_first_chunk::<12>() else {
+            return;
+        };
+        if header[0] != family.number() {
+            return;
+        }
+        let Some(actual) = Self::decode(family, header, rest) else {
+            return;
+        };
+        if actual == *self {
+            return;
+        }
+        // Linux introduced FRA_PROTOCOL together with FRA_DPORT_RANGE.
+        let mut legacy = self.clone();
+        if !attributes(rest).any(|(kind, _)| kind == 21) {
+            legacy.port = None;
+        }
+        legacy.uids = None;
+        if actual == legacy {
+            *self = actual;
+        }
+    }
+
+    /// Equal priorities are ordered by insertion. Append a copy before deleting the first
+    /// match so packets are still covered throughout the move. The caller checks ownership.
+    pub(crate) fn move_to_end(&self, family: Family) -> io::Result<()> {
+        self.request(RTM_NEWRULE, NLM_F_CREATE, family)
+            .apply()
+            .map_err(|error| describe("append rule", self.priority, &error))?;
+        self.delete(family)
     }
 
     pub(crate) fn delete(&self, family: Family) -> io::Result<()> {
@@ -689,6 +820,7 @@ mod tests {
         assert_eq!(header[4], 0, "a large table only fits the attribute");
         assert_eq!(header[7], 1);
         assert_eq!(number(&header[8..]), Some(FIB_RULE_INVERT));
+        assert_eq!(Rule::decode(Family::V4, header, rest), Some(rule));
         let attributes = attributes(rest).collect::<Vec<_>>();
         assert!(attributes.contains(&(6, &9001u32.to_ne_bytes())));
         assert!(attributes.contains(&(15, &2022u32.to_ne_bytes())));
@@ -697,5 +829,78 @@ mod tests {
         assert!(attributes.iter().all(|(kind, _)| *kind != 10));
         assert!(attributes.contains(&(3, b"lo\0")));
         assert!(attributes.contains(&(24, &[53u16.to_ne_bytes(), 53u16.to_ne_bytes()].concat())));
+    }
+
+    #[test]
+    fn a_dump_includes_kernel_defaults_but_unknown_selectors_are_foreign() {
+        let decode = |request: &Request| {
+            let (header, rest) = request.body.split_first_chunk::<12>().unwrap();
+            Rule::decode(Family::V6, header, rest)
+        };
+        let rule = Rule {
+            priority: 9000,
+            action: Action::Goto(9010),
+            from: Some("fd00::/64".parse().unwrap()),
+            input: Some("tun0".into()),
+            mark: Some(0x2023),
+            uids: Some((10000, 10010)),
+            ..Rule::default()
+        };
+        let mut dumped = rule.request(RTM_NEWRULE, 0, Family::V6);
+        dumped.body[8..12].copy_from_slice(&4u32.to_ne_bytes()); // target removed
+        dumped.number(14, u32::MAX);
+        dumped.number(16, u32::MAX);
+        dumped.attribute(21, &[0]);
+        assert_eq!(decode(&dumped), Some(rule));
+        dumped.attribute(22, &[6]); // another program restricted its rule to TCP
+        assert_eq!(decode(&dumped), None);
+
+        let dns = Rule {
+            priority: 9001,
+            action: Action::Lookup(MAIN_TABLE),
+            port: Some(53),
+            ..Rule::default()
+        };
+        let mut dumped = dns.request(RTM_NEWRULE, 0, Family::V6);
+        dumped.attribute(29, &u16::MAX.to_ne_bytes());
+        assert_eq!(decode(&dumped), Some(dns));
+        dumped.attribute(99, &[1]);
+        assert_eq!(decode(&dumped), None);
+    }
+
+    #[test]
+    fn only_an_unambiguous_echo_can_record_an_omitted_selector() {
+        let family = Family::V4;
+        let installed = Rule {
+            priority: 9001,
+            action: Action::Lookup(MAIN_TABLE),
+            invert: true,
+            suppress_prefix: Some(0),
+            ..Rule::default()
+        };
+        let legacy = installed.request(RTM_NEWRULE, 0, family);
+        let mut request = Rule {
+            port: Some(53),
+            ..installed.clone()
+        };
+        let mut current = installed.request(RTM_NEWRULE, 0, family);
+        current.attribute(21, &[0]);
+        request.record_echo(family, &current.body);
+        assert_eq!(request.port, Some(53));
+        request.record_echo(family, &legacy.body);
+        assert_eq!(request, installed);
+
+        let mut uid = Rule {
+            uids: Some((10000, 10005)),
+            ..installed.clone()
+        };
+        let mut unknown = installed.request(RTM_NEWRULE, 0, family);
+        unknown.attribute(99, &[1]);
+        for message in [&[][..], &unknown.body] {
+            uid.record_echo(family, message);
+            assert!(uid.uids.is_some());
+        }
+        uid.record_echo(family, &legacy.body);
+        assert_eq!(uid, installed);
     }
 }

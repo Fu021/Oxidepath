@@ -4,7 +4,13 @@
 
 同机 TCP/UDP 转发、短连接和 DNS 的吞吐、延迟、内存与 CPU 对比见[性能基准](../docs/benchmark.md)。
 
-本页的大规模差分运行在 Linux x86-64 和 ARM64 上。其他系统和架构单独用 `compat/platform_smoke.py` 对照 `compat/platform_reference.json` 中的同平台固定版，覆盖情况见[多平台安装包](../packaging/platforms/README.md)。平台冒烟结果不计入 Linux 主基线。FreeBSD 与固定版一样不创建 TUN，32 位 FreeBSD 不查本机进程。Android ARM 的工作流只构建安装包。
+本页的大规模差分运行在 Linux x86-64 和 ARM64 上。其他系统和架构单独用 `compat/platform_smoke.py` 对照 `compat/platform_reference.json` 中的同平台固定版，覆盖情况见[多平台安装包](../packaging/platforms/README.md)。平台冒烟结果不计入 Linux 主基线。FreeBSD 与固定版一样不创建 TUN，32 位 FreeBSD 不查本机进程。
+
+Windows 的同名设备用例（`compat/windows_guard.py`）在隔离的 x86-64 系统上创建独立、空闲的 Wintun 网卡。固定版会给原网卡改名，退出后原名没有恢复。旧开发包会接管原网卡，停用后仍留下新地址、MTU、DNS 和路由。oxidepath 创建 TUN 时使用临时名称，确认目标名空闲后只更改自己的接口。测试按 GUID 核对原接口，排除 Windows 自动分配的链路本地 IPv4 地址。
+
+Android 的设备探针分别以 root 和 shell 身份建立 SOCKS5 长连接，核对控制器返回的源端口、UID、进程名和路径。在 API 30 的官方 x86_64 镜像上，固定版 i686 程序对两次连接都把启动名 `org.oxidepath.probe:worker` 写入 `processPath`。root 的 `process` 与启动名一致。shell 由单独的线程发起连接，`process` 为共享 UID 2000 的名称 `android.uid.shell`。不同镜像上的包名和包列表权限可能不同，测试逐台对照固定版。
+
+若 Android 允许查询套接字归属，却禁止读取进程命令行，固定版会丢弃这次进程查询结果。oxidepath 保留已知 UID 和可用的包名，路径留空，并记录调试日志。套接字归属未知时不会推断 UID。
 
 行为基准为 mihomo `v1.19.35`，提交 `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0`。`reference.json` 固定了官方 Linux x86-64 v1 和 AArch64 压缩包及其校验和。测试自行生成规则文件，无需外部规则或地理数据。新增外部测试数据时应固定版本及校验和。
 
@@ -64,7 +70,9 @@ python3 compat/quic_shutdown_cases.py --candidate target/release/oxidepath \
 
 顶层 `iptables` 使用独立的 Linux 差分：`python3 compat/iptables_cases.py --candidate target/debug/oxidepath`。每个场景在新的 `unshare -rn` 命名空间中运行，需要 `ip`、`iptables`、`iptables-save` 和 `sysctl`。脚本比较去掉计数器的 `iptables-save` 输出、IPv4 策略规则、路由表 `0x2d0` 和 `net.ipv4.ip_forward`，并在 raw 表 OUTPUT 链用计数规则确认代理出站使用的标记。脚本还比较日志中与 iptables 有关的行（`-log` 键），链名同样换成 `core_`。固定版先运行两轮，固定结果保存在 `iptables_expected.json`。
 
-`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`iptables`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 158 项场景、123 项自动路由及重定向场景（含静态网段与动态规则集组合、规则集刷新、单地址前缀和网段末地址的网关选择、没有 nftables 时的 iptables 规则、`dns-mode` 和系统缺少公网 IPv6 地址的情形）、35 项命名 `type: tun` 监听器场景、33 项 `PATCH /configs` 动态启停场景和 320 项 DNS 劫持报文场景，共 669 项。首次 IPv4 和 IPv6 PTR 查询各等待最多 7 秒，以免延迟的上游记录归入下一项。固定版在 GitHub 的 ARM 主机上偶尔有一次反查未送达上游并返回 SERVFAIL，因此报文场景的固定版最多观测 5 轮，须有两轮与固化结果一致。候选首轮有差异时再运行一轮，只用第二轮结果复核首轮有差异的项。自动路由场景之后另对候选程序运行接管恢复检查，在普通、`auto-redirect` 加 `strict-route`、规则集标记三种配置下，依次清空策略规则、把 TUN 网卡 down 再 up、执行 `nft flush ruleset`，确认几秒内复原且没有流量绕过 TUN。固定版没有这项行为，因此不参与对照。可用 `--stack` 选定一个配置，自动路由、重定向、命名监听器、动态启停和 DNS 劫持报文场景随 `gvisor` 运行，默认设备名和 TUN 启动日志的 6 项场景也随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
+`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`iptables`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 158 项场景、123 项自动路由及重定向场景（含静态网段与动态规则集组合、规则集刷新、单地址前缀和网段末地址的网关选择、没有 nftables 时的 iptables 规则、`dns-mode` 和系统缺少公网 IPv6 地址的情形）、35 项命名 `type: tun` 监听器场景、33 项 `PATCH /configs` 动态启停场景和 320 项 DNS 劫持报文场景，共 669 项。首次 IPv4 和 IPv6 PTR 查询各等待最多 7 秒，以免延迟的上游记录归入下一项。固定版在 GitHub 的 ARM 主机上偶尔有一次反查未送达上游并返回 SERVFAIL，因此报文场景的固定版最多观测 5 轮，须有两轮与固化结果一致。候选首轮有差异时再运行一轮，只用第二轮结果复核首轮有差异的项。自动路由场景之后另对候选程序运行接管恢复检查，在普通、`auto-redirect` 加 `strict-route`、规则集标记三种配置下，依次清空策略规则、把 TUN 网卡 down 再 up、执行 `nft flush ruleset`，确认几秒内复原，并在恢复后用真实连接验证流量再次经过 TUN。固定版没有这项行为，因此不参与这批自动恢复断言。可用 `--stack` 选定一个配置，自动路由、重定向、命名监听器、动态启停和 DNS 劫持报文场景随 `gvisor` 运行，默认设备名和 TUN 启动日志的 6 项场景也随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
+
+在隔离网络里只删除 IPv4 同优先级的三条规则中匹配 `from 0.0.0.0/32 iif lo` 的一条，即使配置 `MATCH,REJECT`，固定版也会允许本机新连接直连。恢复检查覆盖单条和整组丢失、IPv4 和 IPv6 主路由表的规则顺序、标记模式的后备规则，以及同优先级被其他程序占用和释放。退出时额外检查带 `ipproto tcp` 的外来规则，避免按较宽条件误删。运行中的恢复存在短暂窗口，不能保证从规则丢失到恢复期间始终阻断直连。
 
 Linux TUN 的系统 DNS 接管另由 `tun_system_dns_cases.py` 在隔离环境中检查。脚本用临时 `resolvectl` 记录参数，分别测试顶层 TUN、禁用接管和命名 TUN，以及解析器启用、重载、关闭、重新启用。固定版在没有内置解析器时也会把系统 DNS 指向 TUN，导致系统查询收到 `SERVFAIL`。Oxidepath 此时保留原有的系统 DNS 设置，命名 TUN 退出时也会显式执行 `revert`。直接交给 TUN 的 DNS 请求仍保留固定版的报文行为。
 
@@ -212,6 +220,14 @@ TUIC 订阅链接用例覆盖 v5（`UUID:密码`）与 v4（`token`）认证信�
 测试为子进程设置 `SKIP_SYSTEM_IPV6_CHECK=true`，使仅有 IPv6 回环地址的环境也能验证 fake-IPv6 分配。差分和长测只在固定版 mihomo 测试进程关闭回环检测，避免其把同机回显服务误判为代理环路。未设置该变量且各网卡都没有公网 IPv6 地址时，双方都不给 TUN 分配 IPv6 地址，也不使用 `fake-ip-range6`，由 TUN 的自动路由场景验证。
 
 `python3 compat/loopback_cases.py --candidate target/debug/oxidepath` 单独比较回环检测，两端分别以默认设置和 `DISABLE_LOOPBACK_DETECTOR=true` 运行，结果固定在 `loopback_expected.json`。配置含混合端口、SOCKS 端口和命名直连 `second`，按 `IN-PORT` 将 SOCKS 端口的流量交给 `second`，其余走 `DIRECT`。TCP 用例经 HTTP CONNECT 或 SOCKS5 先连到本进程的监听端口，再在隧道内发起下一跳，比较是否到达回显源站；UDP 用例让 SOCKS5 数据报的目标是本进程的 UDP 中继，内层再指向回显源站。固定版开启检测时，同一直连实例的第二跳被拒，跨实例（`DIRECT` 到 `second` 或反向）照常转发；关闭检测后全部转发。被拒的一跳可能先回复成功再断开，回复受时序影响，用例只比较回显结果、源站是否收到连接，以及是否在 2 秒内结束。
+
+`python3 -B compat/loopback_reuse_cases.py --candidate target/debug/oxidepath --reference-archive 官方压缩包路径` 复现 FreeBSD 并发下载时的 TCP 端口复用。用例在 Linux 6.3 及以上用 `IP_LOCAL_PORT_RANGE` 为单个客户端指定代理出站正在使用的源端口，分别让两条连接的目标只差端口或只差 IP。固定版默认误拒这两种连接，关闭检测后能转发，但 `/connections` 有时把客户端进程识别为代理自身。oxidepath 对能确认监听地址的 TCP 入站核对连接两端，要求两种连接都能转发，进程名和路径都属于实际客户端，同时默认仍拒绝真正连回代理的嵌套请求。透明入站等无法确认监听地址时，回环检测保留按来源判断的行为。脚本由兼容性测试自动发现，内核不支持该套接字选项时明确报错。
+
+同一脚本还让双栈客户端用 IPv6 套接字连接 `::ffff:127.0.0.1`。监听端看到 IPv4 来源，而 Linux 将客户端套接字列在 IPv6 表中。实测固定版未返回进程名和路径，脚本只记录其结果。oxidepath 补查 IPv6 表，须识别出实际客户端的进程名和路径。
+
+在 QEMU 用户态运行 MIPS 程序时，内核套接字诊断接口可能返回 `EPROTONOSUPPORT`，固定版在此环境下未识别出测试客户端。oxidepath 仅在这个错误下尝试按 TCP 两端从 `/proc/net` 识别进程。读取失败、来源不唯一或缺少另一端地址时不猜测进程。平台测试直接核对控制器返回的进程和 UID。
+
+Linux 还允许两张网卡上的 TCP 连接具有完全相同的两端地址和端口。用两对虚拟网卡隔离复现时，一条绑定网卡的 IPv4 映射连接和一条未绑定网卡的 IPv4 连接也可以同时建立。已知 TCP 两端时，oxidepath 在同一个网络命名空间内核对 IPv4 和映射 IPv6 记录，发现不同的 UID 或 inode 就把进程视为未知。内核不支持 IPv6 诊断时保留精确的 IPv4 结果。
 
 DNS 过期缓存用例阻塞上游刷新响应，检查 UDP 和 TCP 查询继续得到 TTL 为 1 的旧记录，随后读取后台刷新写入的新记录。
 
@@ -371,6 +387,8 @@ Snell 入站用例用固定版客户端覆盖 v1 至 v6，核对域名和 IPv6 �
 
 Snell 出站用例验证各版本和三种 v6 模式的 TCP 和 UDP，以及加密模式拒绝错误 PSK。TCP 探针在收到目标首包后发送载荷，以同步固定版服务端的连接预读阶段。九种配置都检查关闭写端前的 128 字节是否交付。源站读到 EOF 后回写的内容只有 v2 和开启复用的 v4 能收到。复用用例检查两次半关闭的独立请求在固定版服务端使用相同的 TCP 源端口。simple-obfs 用例验证 HTTP `Host` 和 TLS SNI，并通过固定版 Snell v4 入站转发 TCP 和 UDP。ShadowTLS 用例连接固定版 Snell v4 和 v6 的 ShadowTLS 上游，覆盖 v1、v2（缺省版本、Chrome 指纹与错误密码拒绝）和 v3（Firefox 指纹、v4/v6 连接复用、UDP 与错误密码拒绝）。v6 整形用例用 12 组 PSK 分别验证 TCP 和 UDP 往返。
 
+Snell 复用连接恢复用例（`compat/snell_recovery_cases.py`）在 v2、开启 `reuse` 的 v4 和 v6 上，先用同一连接完成两次请求，再重启上游并发起两次请求。中继拆开发送应答首字节和其余数据，记录连接数，目标端逐次记录收到的请求。固定版在重启后仍尝试使用已经关闭的连接，首次请求丢失，第二次才成功。候选在写入新请求前检查池中连接，已收到 EOF、报错或有旧数据时另取连接。四次请求各送达一次，重启前后各用一条底层连接。此检查无法提前识别没有任何关闭信号的断网。
+
 VLESS WebSocket 用例验证路径与查询参数、`Host` 和自定义头、握手拒绝、WSS 证书校验、TCP 转发和 UDP 多目标。early data 用例检查路径后缀、自定义头及 `ed` 查询参数。HTTP Upgrade Fast Open 用例观察上游发送 `101` 前能否收到 VLESS 请求头。
 
 VLESS gRPC 用例分别验证 Oxidepath 出站和入站与固定版互通。明文 HTTP/2 和 TLS 均覆盖默认及自定义服务路径、错误服务名拒绝、共用监听端口的 WebSocket、跨多个 HTTP/2 帧的 TCP 载荷、IPv6，以及 XUDP 和 packetaddr 的多目标转发。
@@ -394,6 +412,12 @@ Trojan、VMess 和 VLESS 的 ShadowTLS 用例连接固定版 ShadowTLS 上游，
 UDP 入站用例检查固定目标数据报的长度前缀和连接元数据，并通过固定版客户端验证 XUDP 与 packetaddr 的多目标、IPv6、客户端会话隔离，以及带 early data 的 WSS 转发。
 
 健康检查用例使用本机 HEAD 源站和真正转发的 HTTP CONNECT 上游，验证测速历史、预期状态码、重定向不跟随、超时、订阅懒检查、组注册测试 URL，以及 `fallback` 的故障切换、恢复、固定选择和两条路径上的端到端载荷。`url-test` 覆盖基本选择与组测速。代理组韧性与固定选择用例另覆盖 `max-failed-times` 与已废弃 `routing-mark`/`interface-name` 字段配置校验、`fallback` 固定选择在节点失效时清空且恢复后不自动跳回、`PUT /proxies/{group}` 固定不存活节点时同步探测复活、`url-test` 失效时保留 `fixed` 直到 `DELETE /proxies/{group}`，以及 `fallback`/`url-test`/`load-balance` 在 1 秒冷却后遇到 `connection refused` 或累计失败达到 `max-failed-times` 时异步触发健康检查并切换至存活节点。超出这些用例的容差时序仍待差分。健康检查日志用例（`compat/health_log_cases.py`）比较 `url-test` 组与内联代理集定时检查时每轮开始与结束、每个成员检查前后的 `debug` 日志（检查编号与成功延迟归一化），以及懒惰模式无人使用时跳过检查的提示。组注册测速地址时的“忽略”“已存在”提示在解析配置时输出，固定版启动时尚未应用日志级别，只有重载时可见，用例未覆盖重载。
+
+DNS 代理组故障切换（`compat/dns_group_failover_cases.py`，[上游 #1044](https://github.com/MetaCubeX/mihomo/issues/1044)）让 TCP DNS、DoT、DoH 及 `#RULES` 经选择组转入 `fallback`。主节点停止监听后，首次查询返回 `SERVFAIL`，代理组复查后下一次查询由备用节点完成。并发失败只触发一轮检查，HTTP CONNECT 返回 502 时按 `max-failed-times` 累计。DoH 上游返回 503、直接指定节点及重载前发起的旧拨号都不会触发当前组的额外检查。候选只上报 TCP 代理拨号失败，解析代理服务器自身地址时跳过通知，避免检查反复触发自身。
+
+代理组复查与重载（`compat/health_reload_cases.py`）让 `fallback` 的首个节点拒绝连接，其余 12 个节点中有 10 个已开始探测，2 个仍在排队。重载失败时，两端均完成全部 12 次探测。成功删除代理组后，固定版仍发出余下 2 次探测，oxidepath 等待在途的 10 个请求完成并停止发起新探测。
+
+自定义 CA 配置用例（`compat/tls_config_key_cases.py`）用回环 DoT 服务验证 [上游 #3351](https://github.com/MetaCubeX/mihomo/issues/3351)。14 组配置覆盖 `-t`、启动、`PUT /configs`、证书撤销、两种键顺序和无效值。双方只使用[官方示例](https://github.com/MetaCubeX/mihomo/blob/v1.19.35/docs/config.yaml)中的 `tls.custom-certifactes`。即使该项为空、为 `null` 或证书无效，也不会信任 `tls.custom-certificates` 中的证书。固定版静默忽略后者，oxidepath 在检查和加载时提示使用官方拼写，告警不输出该字段的内容。
 
 测速失败用例（`compat/delay_failure_cases.py`）比较控制器测速在真实拨号失败时的状态码与正文。节点端口拒绝连接、源站拒绝连接、源站读完请求后断开、测速 URL 无法解析或主机名不存在时，`GET /proxies/{name}/delay` 返回 503 和 `An error occurred in the delay test`；源站不应答直到超时返回 504 和 `Timeout`；组内成员全部失败时 `GET /group/{name}/delay` 返回 504 和 `get delay: all proxies timeout`，部分失败时只列出成功的成员。状态码不符合 `expected` 时固定版仍返回 200 和延迟。代理节点可以指向本进程自己的混合端口，再由规则直连到源站，测速照常成功；固定版对代理出站不做环路拦截。信任池用例（`compat/ca_pool_cases.py`）让 Trojan 节点以本进程的 Trojan 入站为服务器、入站证书由临时 CA 签发，比较 `SSL_CERT_FILE`、`SSL_CERT_DIR`、`DISABLE_SYSTEM_CA`（含 `1`、`T`、`yes`、`false` 等取值）、`DISABLE_EMBED_CA` 与 `tls.custom-certifactes` 组合下能否连通。内嵌根证书本身需要公网证书，离线用例无法区分，Oxidepath 使用 `webpki-roots` 提供的 Mozilla 根证书列表，与固定版内嵌的 `ca-certificates.crt` 版本可能略有差异。本进程入站用例（`compat/self_listener_cases.py`）让 Shadowsocks、Hysteria2、TUIC 和 SOCKS5 节点分别以本进程的同协议入站为服务器，经命名混合入站的 `proxy` 选中后按 `IN-NAME` 直连到回显源站，比较 TCP 与 UDP 是否到达。
 
@@ -503,6 +527,8 @@ ECH 入站用例（`compat/ech_inbound_cases.py`）由带 `ech-opts` 的固定�
 
 HTTP 请求头用例（`compat/http_request_head_cases.py`）在默认 HTTP 端口和混合端口发送残缺、畸形、分段到达和只用 LF 换行的首个请求头，以及带后续负载的 CONNECT，比较收到的原始字节和连接是否仍在等待。固定版一行未读完时继续等待（包括 TLS 记录开头这类非 HTTP 字节），读完的一行无法解析时直接断开、不回响应；本地生成的 `400` 使用 `Connection`、`Content-Length` 这样的规范大小写头名。源站返回的响应只比较状态行。
 
+HTTP 认证重试用例（`compat/http_auth_retry_cases.py`）在混合端口复现 [上游 #3446](https://github.com/MetaCubeX/mihomo/issues/3446)。12 个场景均先收到 `407`。固定版承诺保活，空正文可以在同一连接重试，4 字节和 16 KiB 正文重试时收到 `501`，分块正文重试时断开。对恰好 64 KiB 的正文和含尾部字段的分块正文，脚本记录固定版的重试结果，不限定错误码。oxidepath 读完上限以内的正文后允许同连接重试，回环源站只收到一次完整的重试正文。正文超过 64 KiB（包括只多 1 字节）、带 `Expect: 100-continue`、未发送或未发完时，oxidepath 明确回复关闭连接，不要求客户端继续上传。
+
 HTTP 保活请求头用例（`compat/http_keepalive_head_cases.py`）用一个对每个请求都返回带两字节正文 `200` 并保持连接的源站，先发带 `Proxy-Connection: keep-alive` 的请求，再在同一连接上发送合法、畸形、残缺或紧随 `Content-Length` 与分块请求体的后续请求，并把一组 Go 请求读取器会拒绝或接受的请求头分别作为首个和第二个请求发送，比较各响应的状态码以及连接最后是被关闭还是仍在等待。固定版对每个请求头都使用 Go 的请求读取器：重复 Host、多个不同或无法解析的 Content-Length、`chunked` 以外或重复的 Transfer-Encoding、无法解析的目标 URI、值里的控制字符和请求行中多余的空格都会静默断开；HTTP/1.0 请求忽略 Transfer-Encoding，`HTTP/1.2` 这类版本号按 HTTP/1.1 处理，头名含空格或目标为不透明 URI 时回 `502`；请求体读完后才开始解析下一个请求头。是否保持连接只看首个 `Proxy-Connection` 是否为 `keep-alive`（不区分大小写），`Connection: close` 不会让连接关闭，只有 `Connection: keep-alive` 也不会保持连接，HTTP/1.0 请求同样如此。
 
 命名监听器端口争用用例（`compat/named_port_contention_cases.py`）让多个命名监听器使用同一端口，分别用强制和普通 `PUT /configs` 重载。固定版逐个处理新配置中的监听器：名称和配置未变时保留，配置变化时先关闭同名旧监听器再绑定，绑定失败的监听器不登记，下次重载会重新尝试；不再出现的名称最后才关闭，所以改名后的新名称第一次绑定会失败。处理顺序来自 Go map 遍历，用例只记录与顺序无关的结果。
@@ -570,6 +596,8 @@ UDP 会话共用用例（`compat/udp_nat_shared_cases.py`）配置一个直连�
 `url-test` 容差用例（`compat/url_test_tolerance_cases.py`）让三个 HTTP 节点指向回环伪代理，伪代理收到 CONNECT 后按设定延迟回复，或直接断开表示不可用。容差为 300 毫秒与默认值的两个组各轮先经 `GET /group/{name}/delay` 测速，再读取当前节点。固定版的最快节点在容差内时保持原节点，超出容差时切换；当前节点是第一个成员时不适用容差，延迟稍有起伏就会切走（#2945），Oxidepath 此时同样保持原节点；第一个成员不可用时仍以它为初始候选，再从其余可用成员中取更快者；全部不可用时测速返回 504 和 `get delay: all proxies timeout`，组回到第一个成员。随后只经 `GET /proxies/{name}/delay` 测单个节点，组的选择在上次计算后缓存 10 秒，期间读取不延长缓存，过期后才按新延迟切换。固定版控制器先于配置加载开始监听，用例等待代理组出现后再测速。
 
 嵌套组用例（`compat/nested_group_cases.py`）沿用上述伪代理，内层 `url-test` 组包含 A、B，外层 `url-test` 与 `fallback` 组包含内层组和 C。固定版测外层组时经内层组当前选中的节点拨号：内层组未测速时停在第一个成员 A，外层 `url-test` 因此选 C；先测内层组后它选 B，外层改选内层组。内层成员全部不可用时内层测速返回 504，外层只剩 C 可用；恢复后若只测外层组，内层仍停在 A。手动固定内层组的成员后，外层测速经该成员进行。
+
+内层组恢复后，外层 `fallback` 仍按上次经内层组探测的结果选路（[上游 #2588](https://github.com/MetaCubeX/mihomo/issues/2588)）。回环实测中，内层 `url-test` 已能经 B 转发，外层仍用备用 C。两者各用自己的检查记录，单独对内层测速不会更新外层结果。外层重新检查成功后才恢复走 B。
 
 报文探测用例（`compat/sniffer_payload_cases.py`）经 HTTP CONNECT 发送 HTTP/1、HTTP/2 和 TLS 首包，经 SOCKS5 UDP 发送自行加密的 QUIC Initial，共 231 项，比较探测出的域名、命中的规则与嗅探日志。覆盖分段与截断、非法方法、主机名和扩展、HPACK 与哈夫曼编码、QUIC 各版本、连接标识长度、合并包、乱序与重复的 CRYPTO 帧、认证失败的数据报，以及读取超时和对端关闭时的错误文案。另一组改写目标并设置 `skip-domain`，覆盖混合大小写域名。客户端使用 `127.0.0.2`，避免源端口与代理出站端口相同而触发固定版的回环检测。
 

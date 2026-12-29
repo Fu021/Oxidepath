@@ -28,6 +28,15 @@ pub(crate) struct Material {
     ech_key: String,
     #[serde(rename = "custom-certifactes")]
     pub(crate) custom_certificates: Vec<String>,
+    #[serde(rename = "custom-certificates", deserialize_with = "ignored_roots")]
+    pub(crate) ignored_custom_certificates: bool,
+}
+
+// Detect the other spelling even for null or malformed values, without retaining
+// certificate data or changing which roots are trusted.
+fn ignored_roots<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(input)?;
+    Ok(true)
 }
 
 #[derive(Clone)]

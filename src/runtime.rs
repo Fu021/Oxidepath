@@ -285,6 +285,13 @@ impl Snapshot {
         self.loading.load(Ordering::Acquire)
     }
 
+    /// 重载真正替换配置后，旧连接仍可用原快照，但不再启动后台检查。
+    pub(crate) fn is_current(&self) -> bool {
+        self.config.dns_runtime.upgrade().is_some_and(|runtime| {
+            Arc::ptr_eq(&self.config, &runtime.current.read().unwrap().config)
+        })
+    }
+
     fn new(
         mut config: Config,
         manager: &Arc<Manager>,
@@ -775,9 +782,7 @@ impl Runtime {
         tokio::spawn(async move {
             {
                 let _updates = runtime.provider_updates.write().await;
-                runtime
-                    .reload_services(config, force, replace_controller)
-                    .await;
+                Box::pin(runtime.reload_services(config, force, replace_controller)).await;
             }
             if !replace_controller {
                 runtime.initialize_ui().await;

@@ -505,6 +505,19 @@ python3 benchmarks/bench_udp_startup.py --summarize udp-startup.json
 
 比较首包时需同时检查监听就绪、启动到回显的总耗时和第二包。单独看第一包的往返时间，无法判断等待是否转移到了启动阶段。
 
+### Linux 进程规则与首个 TCP 回显
+
+[`bench_process.py`](../benchmarks/bench_process.py) 在同一台 Linux 主机上轮换四个程序，比较关闭进程查找和按进程名匹配两条路径。后者只有发起连接的 Python 进程名匹配才直连，其余连接拒绝。每轮还将规则改成不存在的进程名，检查回显确实被拦截。代理即使应答 SOCKS5 握手，也必须正确转发两次回显才算成功。
+
+```sh
+python3 -B benchmarks/bench_process.py --meow /path/to/meow \
+  --baseline /path/to/previous --candidate /path/to/oxidepath \
+  --reference-archive /path/to/mihomo.gz > tmp/process.json
+python3 -B benchmarks/bench_process.py --summarize tmp/process.json
+```
+
+每个程序每种模式默认测 4 轮，每轮启动后预热 5 次，再逐条新建 80 条 SOCKS5 连接。延迟从发起连接算到读完首个 80 字节回显，汇总各成功轮的原始计时，报告中位数和 P95。CPU 时间使用代理进程的时钟，每轮除以连接数，再取各轮中位数。RSS 分别在预热前、负载期间和结束 250 毫秒后采集，短负载的采样峰值可能低于瞬时峰值。出错的轮次保留阶段和已完成的计时，不计入统计。比较前先看各方成功轮数。
+
 ### 新进程的 TCP 回显
 
 [`bench_tcp_first.py`](../benchmarks/bench_tcp_first.py) 在同一协议的各次测量中复用一组回环端口和临时证书。每次启动一个独立的被测进程，经本地 SOCKS5 CONNECT 连接回显端。除 DIRECT 外，另一端都用固定版 mihomo。默认比较 16 种配置，包括 HTTP、SOCKS5、VLESS 的明文与 TLS 两组设置。每轮轮换四个程序的顺序，每种等待时间各启一个新进程。首次和再次回显各 80 字节、内容不同，两次都匹配才算成功。

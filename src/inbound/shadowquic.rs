@@ -224,7 +224,7 @@ impl Server {
                             connection.close(0u32.into(), b"");
                             return;
                         };
-                        let peer = Peer { source: connection.remote_address(), inbound: local, dscp: 0, listener };
+                        let peer = Peer { accepted_tcp: false, source: connection.remote_address(), inbound: local, dscp: 0, listener };
                         let _ = serve(Arc::new(Session::new(connection)), peer, snapshot, manager, user.into(), bandwidth).await;
                     });
                 }

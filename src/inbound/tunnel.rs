@@ -166,6 +166,7 @@ pub(crate) async fn serve_tcp(
         let tunnel = Arc::clone(&tunnel);
         tokio::spawn(async move {
             let peer = Peer {
+                accepted_tcp: true,
                 source,
                 inbound,
                 dscp: 0,

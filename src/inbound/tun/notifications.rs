@@ -42,6 +42,15 @@ impl Changes {
         Ok(Self(unsafe { AsyncFd::register(socket) }?))
     }
 
+    /// The socket is nonblocking. Leave pending updates for the next call to settled.
+    pub(super) fn pending(&self) -> io::Result<bool> {
+        match recv(self.0.get_ref(), &mut [0; 1][..], RecvFlags::PEEK) {
+            Ok(_) | Err(Errno::NOBUFS | Errno::INTR) => Ok(true),
+            Err(Errno::AGAIN) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Waits for a burst of changes to pass. Cancelling keeps the changes for the next call.
     pub(super) async fn settled(&self) -> io::Result<()> {
         self.0.readable().await?.retain_ready();

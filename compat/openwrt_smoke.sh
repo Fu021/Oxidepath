@@ -45,5 +45,5 @@ else
     iptables -S FORWARD | grep -q '^-A FORWARD -i lan0 .*zone_lan_forward'
 fi
 
-python3 compat/platform_smoke.py "$directory/oxidepath" --reference "$directory/mihomo" --openwrt \
+python3 compat/platform_smoke.py "$directory/oxidepath" --reference "$directory/mihomo" --openwrt --route-recovery \
     --version "$(cat "$directory/VERSION")" --json "$directory/result.json"

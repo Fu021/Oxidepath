@@ -22,7 +22,7 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 </p>
 
 > [!NOTE]
-> 已发布的 Alpha 预览版提供 Linux x86-64 和 ARM64 程序。其他平台正在 [main 分支适配](packaging/platforms/README.md)。换用前请先用自己的配置试运行，并保留原来的内核。
+> 已发布的 Alpha 预览版提供 Linux x86-64 和 ARM64 程序。`main` 另有 [26 个开发包](packaging/platforms/README.md)，覆盖 Windows、macOS、FreeBSD、Android 命令行和 Linux / OpenWrt 等环境。换用前请先用自己的配置试运行，并保留原来的内核。
 
 ## 为什么用它
 

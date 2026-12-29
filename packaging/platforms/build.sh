@@ -27,10 +27,12 @@ flags=()
 
 prebuilt=1
 available=$(rustup target list)
-if grep -Eq "^$target( |\$)" <<< "$available"; then
+# Rust 1.95 的 ARMv7 标准库也可能用到 d16 以上的浮点寄存器。
+# 龙芯的预编译标准库使用 LSX，旧处理器需要一并重建。
+if [[ "$package" != linux-armv7 && "$package" != linux-loong64 ]] && grep -Eq "^$target( |\$)" <<< "$available"; then
     rustup target add "$target" >&2
 else
-    # 没有预编译标准库的目标随项目一起编译标准库。
+    # 没有适用的预编译标准库时，让标准库和程序使用相同的 CPU 选项。
     prebuilt=
     rustup component add rust-src >&2
     options+=(-Zbuild-std=std,panic_abort)
@@ -51,6 +53,37 @@ case "$build" in
         ;;
     zig)
         command=(cargo-zigbuild build)
+        case "$package" in
+            linux-armv7)
+                # 包括无 NEON、只有 16 个双精度寄存器的处理器。
+                flags+=(-C target-feature=-neon,-d32,+vfp3d16)
+                ;;
+            linux-mips|linux-mipsle)
+                # 4Kc 等第一代 MIPS32 没有 r2 的 ins 指令。
+                flags+=(-C target-cpu=mips32 -C target-feature=-mips32r2,+mips32)
+                ;;
+            linux-mips64|linux-mips64le)
+                flags+=(-C target-cpu=mips64 -C target-feature=-mips64r2,-mips32r2,+mips64)
+                ;;
+            linux-loong64)
+                flags+=(-C target-cpu=generic-la64 -C target-feature=-lsx)
+                # cargo-zigbuild 只转发 CPU 名。Zig 的 generic_la64 默认不含 LP64D 需要的双精度浮点。
+                export CARGO_ZIGBUILD_ZIG_COMMAND="$work/zig-loong64"
+                unset CARGO_ZIGBUILD_ZIG_COMMAND_ARGS
+                cat > "$CARGO_ZIGBUILD_ZIG_COMMAND" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+args=("$@")
+for index in "${!args[@]}"; do
+    if [[ "${args[index]}" == -mcpu=generic_la64 ]]; then
+        args[index]=-mcpu=generic_la64+d
+    fi
+done
+exec python3 -m ziglang "${args[@]}"
+EOF
+                chmod +x "$CARGO_ZIGBUILD_ZIG_COMMAND"
+                ;;
+        esac
         flags+=(-C target-feature=+crt-static)
         # 启动文件由 zig 提供。只有自带标准库的目标才有另一份，其路径会被 cargo-zigbuild 去掉。
         if [[ -z "$prebuilt" ]]; then

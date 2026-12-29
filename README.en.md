@@ -22,7 +22,7 @@ Oxidepath is an open-source proxy core written in Rust. It reads mihomo configur
 </p>
 
 > [!NOTE]
-> The published alpha preview includes Linux binaries for x86-64 and ARM64. Work on [additional platforms](packaging/platforms/README.md) is underway on `main`. Try it with your own configuration before switching, and keep your current core at hand.
+> The published alpha preview includes Linux binaries for x86-64 and ARM64. The `main` branch adds [26 development packages](packaging/platforms/README.md) for Windows, macOS, FreeBSD, the Android command line, and Linux systems including OpenWrt. Try your own configuration before switching and keep your current core at hand.
 
 ## Why Oxidepath
 

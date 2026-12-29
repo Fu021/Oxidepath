@@ -543,9 +543,39 @@ fn persistence(response: &mut Response<Body>, keep: bool) {
     }
 }
 
+/// Before a 407 promises another request on this connection, consume the refused
+/// request's body. Never send a 100 Continue just to discard the upload.
+async fn drain_for_retry(request: &mut Request<Incoming>) -> bool {
+    const LIMIT: usize = 64 * 1024;
+    if request.body().is_end_stream() {
+        return true;
+    }
+    if request.headers().contains_key(header::EXPECT)
+        || request.body().size_hint().lower() > LIMIT as u64
+    {
+        return false;
+    }
+    let drain = async {
+        let mut remaining = LIMIT;
+        while let Some(frame) = request.body_mut().frame().await {
+            let Ok(frame) = frame else {
+                return false;
+            };
+            let Some(left) = remaining.checked_sub(frame.data_ref().map_or(0, Bytes::len)) else {
+                return false;
+            };
+            remaining = left;
+        }
+        true
+    };
+    timeout(Duration::from_millis(250), drain)
+        .await
+        .unwrap_or(false)
+}
+
 impl Proxy {
     async fn respond<Stream: RelayStream>(&self, mut request: Request<Incoming>) -> Response<Body> {
-        let keep = request
+        let mut keep = request
             .headers()
             .get(PROXY_CONNECTION)
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"keep-alive"));
@@ -556,7 +586,12 @@ impl Proxy {
             state.trusted = true;
         }
         let mut response = match authorization.filter(|_| !state.trusted) {
-            Some(code) => status(code),
+            Some(code) => {
+                if keep && code == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                    keep = drain_for_retry(&mut request).await;
+                }
+                status(code)
+            }
             None if request.method() == Method::CONNECT => {
                 return self.connect::<Stream>(&mut request, user);
             }

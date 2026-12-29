@@ -1159,7 +1159,8 @@ impl RuleContext<'_> {
         if self.process.is_none() {
             let found = if self.find_process {
                 let (network, source) = (self.network, self.source.address);
-                match task::spawn_blocking(move || process::find(network, source)).await {
+                let listener = self.source.tcp_listener.copied();
+                match task::spawn_blocking(move || process::find(network, source, listener)).await {
                     Ok(Ok(owner)) => Some(Arc::new(owner)),
                     Ok(Err(error)) => {
                         crate::logging::log(crate::config::LogLevel::Debug, || {

@@ -97,22 +97,68 @@ fn latest_tag(body: &[u8]) -> io::Result<String> {
     Ok(tag.to_owned())
 }
 
-/// The release package this program came from, such as `linux-x86_64`. The release workflow
-/// names it, because the program itself cannot tell some variants apart.
+/// Prefer the release builder's exact choice. A source build can only infer
+/// targets whose CPU and ABI Rust exposes unambiguously.
 fn package_target() -> io::Result<String> {
     if let Some(target) = option_env!("OXIDEPATH_PACKAGE").filter(|target| !target.is_empty()) {
         return Ok(target.to_owned());
     }
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        (
-            os @ ("linux" | "windows" | "macos" | "freebsd" | "android"),
-            architecture @ ("x86_64" | "aarch64"),
-        ) => Ok(format!("{os}-{architecture}")),
-        (os, architecture) => Err(io::Error::new(
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let unsupported = || {
+        io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("no release package for {os}-{architecture}"),
-        )),
+            format!("no release package for {os}-{arch}"),
+        )
+    };
+    // Reject x32/ILP32, pre-SSE2 x86 and nonstandard Linux ABIs. In
+    // particular, OpenWrt's MIPS64 soft-float target is also called mips64.
+    if cfg!(any(
+        all(
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            target_pointer_width = "32"
+        ),
+        all(target_arch = "x86", not(target_feature = "sse2")),
+        all(
+            target_os = "linux",
+            not(any(target_env = "gnu", target_env = "musl"))
+        ),
+        all(
+            target_arch = "mips64",
+            not(all(target_vendor = "unknown", target_abi = "abi64"))
+        ),
+    )) {
+        return Err(unsupported());
     }
+    native_package(
+        os,
+        arch,
+        cfg!(target_env = "musl"),
+        cfg!(target_endian = "little"),
+    )
+    .ok_or_else(unsupported)
+}
+
+fn native_package(os: &str, arch: &str, musl: bool, little: bool) -> Option<String> {
+    let name = match (os, arch) {
+        ("linux", "x86_64" | "aarch64") if little && musl => {
+            return Some(format!("linux-{arch}-musl"));
+        }
+        ("linux" | "windows" | "macos" | "freebsd" | "android", "x86_64" | "aarch64") if little => {
+            arch
+        }
+        ("linux" | "windows" | "freebsd" | "android", "x86") => "i686",
+        ("linux", "mips" | "mips64") if musl => {
+            let suffix = if little { "le" } else { "" };
+            return Some(format!("linux-{arch}{suffix}"));
+        }
+        ("linux", "powerpc64") if little => "ppc64le",
+        ("linux", "riscv64") if little => arch,
+        ("linux", "s390x") if !little => arch,
+        // Neither the 32-bit Arm generation nor legacy LoongArch ABIs
+        // can be inferred from the architecture name.
+        _ => return None,
+    };
+    Some(format!("{os}-{name}"))
 }
 
 fn package_name(version: &str) -> io::Result<String> {
@@ -200,54 +246,66 @@ pub(crate) async fn update(
         .map_err(|error| error.to_string())?
 }
 
-/// Unpacks `package`, backs up `executable` and atomically replaces it.
+/// Unpacks and verifies the replacement before moving the running executable.
 fn install(
     executable: &Path,
     metadata: fs::Metadata,
     package: &[u8],
     version: &str,
 ) -> Result<(), String> {
-    let directory = executable
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let directory = crate::files::parent(executable);
     let update_directory = directory.join(UPDATE_DIRECTORY);
-    let _cleanup = Cleanup(&update_directory);
-    let unpacked = unpack(&update_directory, metadata.permissions(), package, version)
+    // Multiple installations may share a directory. Only remove our own
+    // staging files, never a previous update or another process's work.
+    let _cleanup = match fs::create_dir(&update_directory) {
+        Ok(()) => Some(Cleanup(&update_directory)),
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&update_directory).is_ok_and(|m| m.is_dir()) =>
+        {
+            None
+        }
+        Err(error) => return Err(format!("unpacking: {error}")),
+    };
+    let staging =
+        tempfile::tempdir_in(&update_directory).map_err(|error| format!("unpacking: {error}"))?;
+    let unpacked = unpack(staging.path(), metadata.permissions(), package, version)
         .map_err(|error| format!("unpacking: {error}"))?;
 
     let backup_directory = directory.join(BACKUP_DIRECTORY);
     let backup = backup_directory.join(executable.file_name().unwrap_or("oxidepath".as_ref()));
-    fs::create_dir_all(&backup_directory)
-        .and_then(|()| {
-            if cfg!(windows) {
-                // Windows locks the running program, but lets it move.
-                fs::rename(executable, &backup)
-            } else {
-                fs::copy(executable, &backup).map(|_| ())
-            }
-        })
-        .map_err(|error| format!("backuping: {error}"))?;
+    fs::create_dir_all(&backup_directory).map_err(|error| format!("backuping: {error}"))?;
+    replace(executable, &unpacked, &backup)
+}
 
-    // Renaming within the same directory replaces the path without touching the
-    // running image, so a failure never leaves a truncated executable behind.
-    let staged = directory.join(format!(".oxidepath-upgrade-{}", std::process::id()));
-    fs::rename(&unpacked, &staged)
-        .and_then(|()| fs::rename(&staged, executable))
-        .map_err(|error| {
-            let _ = fs::remove_file(&staged);
-            if cfg!(windows) {
-                let _ = fs::rename(&backup, executable);
-            }
-            format!("replacing: {error}")
-        })
+fn replace(executable: &Path, staged: &Path, backup: &Path) -> Result<(), String> {
+    if cfg!(windows) {
+        // Windows locks the running program, but lets it move.
+        fs::rename(executable, backup)
+    } else {
+        fs::copy(executable, backup).map(|_| ())
+    }
+    .map_err(|error| format!("backuping: {error}"))?;
+
+    if let Err(error) = fs::rename(staged, executable) {
+        if cfg!(windows)
+            && let Err(restore) = fs::rename(backup, executable)
+        {
+            return Err(format!(
+                "replacing: {error}, restoring from {}: {restore}",
+                backup.display()
+            ));
+        }
+        return Err(format!("replacing: {error}"));
+    }
+    Ok(())
 }
 
 struct Cleanup<'a>(&'a Path);
 
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(self.0);
+        let _ = fs::remove_dir(self.0);
     }
 }
 
@@ -257,11 +315,6 @@ fn unpack(
     package: &[u8],
     version: &str,
 ) -> io::Result<PathBuf> {
-    match fs::remove_dir_all(directory) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    fs::create_dir(directory)?;
     let output = directory.join(PROGRAM);
     let mut file = fs::File::create(&output)?;
     extract(package, &mut file)?;
@@ -338,6 +391,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_builds_keep_the_linux_libc_and_platform_names() {
+        for (os, arch, musl, little, expected) in [
+            ("linux", "x86_64", true, true, "linux-x86_64-musl"),
+            ("linux", "aarch64", true, true, "linux-aarch64-musl"),
+            ("linux", "aarch64", false, true, "linux-aarch64"),
+            ("windows", "x86", false, true, "windows-i686"),
+            ("freebsd", "x86", false, true, "freebsd-i686"),
+            ("android", "x86", false, true, "android-i686"),
+            ("linux", "mips", true, true, "linux-mipsle"),
+            ("linux", "mips64", true, false, "linux-mips64"),
+            ("linux", "powerpc64", true, true, "linux-ppc64le"),
+        ] {
+            assert_eq!(
+                native_package(os, arch, musl, little).as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(native_package("linux", "arm", true, true), None);
+        assert_eq!(native_package("android", "arm", false, true), None);
+        assert_eq!(native_package("linux", "mips64", false, true), None);
+        assert_eq!(native_package("linux", "powerpc64", true, false), None);
+        assert_eq!(native_package("linux", "aarch64", true, false), None);
+    }
+
+    #[test]
     fn selects_channels() {
         assert_eq!(
             Channel::select("release", "0.1.0-alpha.3"),
@@ -367,6 +445,79 @@ mod tests {
         verify_checksum(b"hello", digest.to_uppercase().as_bytes(), name).unwrap();
         assert!(verify_checksum(b"hellO", digest.as_bytes(), name).is_err());
         assert!(verify_checksum(b"hello", format!("{digest}  other").as_bytes(), name).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replaces_running_windows_executable() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        // Run just this test in a copy of the current test executable. Keep the
+        // image in use until the parent has attempted both renames.
+        const CHILD: &str = "OXIDEPATH_TEST_UPGRADE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            fs::write(std::env::current_exe().unwrap().with_extension("ready"), []).unwrap();
+            io::stdin().read_exact(&mut [0]).unwrap();
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("core.exe");
+        let staged = directory.path().join("new.exe");
+        let backup = directory.path().join("previous.exe");
+        let size = fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        fs::write(&staged, "replacement").unwrap();
+        fs::write(&backup, "older backup").unwrap();
+        let name = concat!(module_path!(), "::replaces_running_windows_executable");
+        let mut child = Command::new(&executable)
+            .args(["--exact", name.split_once("::").unwrap().1])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        // A mismatched --exact filter also exits successfully. Require proof
+        // that the child reached the test and is waiting on this pipe.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !executable.with_extension("ready").exists() {
+            assert!(child.try_wait().unwrap().is_none(), "upgrade child exited");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "upgrade child timed out"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let result = replace(&executable, &staged, &backup);
+        child.stdin.take().unwrap().write_all(&[1]).unwrap();
+        assert!(child.wait().unwrap().success());
+        result.unwrap();
+        assert_eq!(fs::read_to_string(executable).unwrap(), "replacement");
+        assert_eq!(fs::metadata(backup).unwrap().len(), size);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restores_windows_executable_if_replacement_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("core.exe");
+        let staged = directory.path().join("new.exe");
+        let backup = directory.path().join("previous.exe");
+        fs::write(&executable, "original").unwrap();
+        fs::write(&staged, "replacement").unwrap();
+        fs::write(&backup, "older backup").unwrap();
+        // Deny FILE_SHARE_DELETE, so only the second rename is blocked.
+        let _lock = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&staged)
+            .unwrap();
+        let error = replace(&executable, &staged, &backup).unwrap_err();
+        assert!(error.starts_with("replacing: "), "{error}");
+        assert_eq!(fs::read_to_string(executable).unwrap(), "original");
+        assert!(!backup.exists());
     }
 
     #[cfg(windows)]
@@ -431,6 +582,21 @@ mod tests {
             "previous"
         );
         assert!(!directory.path().join("meta-update").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_other_updates_in_the_same_directory_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let work = directory.path().join(UPDATE_DIRECTORY);
+        fs::create_dir(&work).unwrap();
+        let other = work.join(PROGRAM);
+        fs::write(&other, "unrelated").unwrap();
+        let executable = directory.path().join("core");
+        fs::write(&executable, "previous").unwrap();
+        let metadata = fs::metadata(&executable).unwrap();
+        assert!(install(&executable, metadata, b"bad archive", "1.0").is_err());
+        assert_eq!(fs::read_to_string(other).unwrap(), "unrelated");
     }
 
     #[cfg(unix)]

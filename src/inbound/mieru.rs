@@ -124,6 +124,7 @@ impl Server {
                 () = &mut underlay => break,
                 Some(session) = accepted.recv() => {
                     let peer = Peer {
+                        accepted_tcp: peer.accepted_tcp,
                         source: peer.source,
                         inbound: peer.inbound,
                         dscp: peer.dscp,
@@ -177,7 +178,7 @@ pub(crate) async fn listen_udp(
             Some(session) = accepted.recv() => {
                 let snapshot = runtime.snapshot();
                 let Some(listener) = binding.listener(&snapshot) else { continue };
-                let peer = Peer { source: session.remote, inbound: local, dscp: 0, listener };
+                let peer = Peer { accepted_tcp: false, source: session.remote, inbound: local, dscp: 0, listener };
                 let manager = Arc::clone(&manager);
                 sessions.spawn(async move {
                     let _ = handle(session, peer, snapshot, manager).await;

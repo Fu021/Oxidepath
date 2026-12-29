@@ -249,15 +249,22 @@ pub(super) async fn check_scheduled(
     checks: &[(Probe<'_>, &[crate::regexp2::Regex])],
 ) {
     let mut ongoing = FuturesUnordered::new();
-    for (probe, filters) in checks {
+    'checks: for (probe, filters) in checks {
         for member in members {
             if !filters.is_empty() && !filters.iter().any(|filter| filter.is_match(member.name())) {
                 continue;
             }
-            if ongoing.len() == 10 {
-                let _ = ongoing.next().await;
+            if ongoing.len() == 10 && ongoing.next().await == Some(false) {
+                break 'checks;
             }
-            ongoing.push(probe.member(snapshot, member.clone()));
+            // push 时尚未启动请求。首次轮询时再确认配置，重载后只等在途探测结束。
+            ongoing.push(async move {
+                if !snapshot.is_current() {
+                    return false;
+                }
+                let _ = probe.member(snapshot, member.clone()).await;
+                true
+            });
         }
     }
     while ongoing.next().await.is_some() {}

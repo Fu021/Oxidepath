@@ -589,6 +589,7 @@ impl Relay {
             let _permit = permit;
             if let Ok(address) = socket.local_addr() {
                 let inbound = Peer {
+                    accepted_tcp: false,
                     source: peer,
                     inbound: address,
                     dscp,
@@ -804,14 +805,7 @@ async fn serve_session(
 ) {
     let config = &snapshot.config;
     let resolver = snapshot.resolver.as_deref();
-    let source = inbound.listener.route_source(
-        inbound.source,
-        inbound.inbound.port(),
-        Network::Udp,
-        inbound_type,
-        inbound.dscp,
-        user,
-    );
+    let source = inbound.route_source(Network::Udp, inbound_type, user);
     let mut direct: Option<Arc<UdpSocket>> = None;
     let mut loopback = None;
     let mut direct_loopback = None;

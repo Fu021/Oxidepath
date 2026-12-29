@@ -39,11 +39,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Apply the uncommitted changes
+      - uses: ./.github/actions/patch
         if: inputs.patch != ''
-        env:
-          PATCH: ${{ inputs.patch }}
-        run: base64 -d <<< "$PATCH" | xz -d | git apply
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
@@ -105,10 +102,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - uses: ./.github/actions/patch
+        if: inputs.patch != ''
       - uses: ./.github/actions/rust
         id: rust
-        with:
-          patch: ${{ inputs.patch }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
@@ -125,4 +122,6 @@ jobs:
           cargo clippy --locked --keep-going --all-targets -- -D warnings
       - name: Test
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
-        run: cargo test --locked --no-fail-fast
+        run: |
+          cargo test --locked --no-fail-fast
+          cargo test --locked -p netstack-smoltcp --lib

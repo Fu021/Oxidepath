@@ -14,7 +14,8 @@ use crate::{
     outbound::{Entry, Policy, Selection, SelectionContext},
     rules::RuleTable,
     tunnel::{
-        Network, RouteSource, Target, TcpTunnel, dial_error, dial_policy, hysteria2, resolve_error,
+        Network, RouteSource, Target, TcpTunnel, dial_error, dial_policy, hysteria2,
+        notify_groups_failed, resolve_error,
     },
 };
 
@@ -101,6 +102,7 @@ impl Dialer<'_> {
                 let source = RouteSource {
                     address: SocketAddr::from(([0, 0, 0, 0], 0)),
                     inbound_port: 0,
+                    tcp_listener: None,
                     inbound_type: "Inner",
                     dscp: 0,
                     name: "",
@@ -171,7 +173,7 @@ impl Dialer<'_> {
                 .map_err(|error| dial_error(&addresses, error))?;
             return Ok(Either::Left(stream));
         }
-        match selection.policy {
+        match &selection.policy {
             Policy::Direct | Policy::Compatible => {
                 let addresses = if addresses.is_empty() {
                     self.dial_addresses(target).await?
@@ -182,15 +184,35 @@ impl Dialer<'_> {
             }
             policy => {
                 let attempt =
-                    || dial_policy(&policy, target, &self.resolver.config, Some(self.resolver));
-                let (tunnel, _) = if matches!(&policy, Policy::Proxy(entry) if matches!(entry.as_ref(), Entry::Hysteria2(_)))
+                    || dial_policy(policy, target, &self.resolver.config, Some(self.resolver));
+                let result = if matches!(policy, Policy::Proxy(entry) if matches!(entry.as_ref(), Entry::Hysteria2(_)))
                 {
-                    hysteria2::retry_handshake(attempt).await?
+                    hysteria2::retry_handshake(attempt).await
                 } else {
-                    attempt().await?
+                    attempt().await
                 };
+                let (tunnel, _) =
+                    result.inspect_err(|error| self.dial_failed(&selection, error))?;
                 Ok(Either::Right(Box::new(tunnel)))
             }
+        }
+    }
+
+    // 只通知代理拨号失败。DNS 应答、上游 TLS 和 HTTP 错误都不代表节点失效。
+    fn dial_failed(&self, selection: &Selection, error: &io::Error) {
+        if selection.groups.is_empty()
+            // 健康检查本身也可能解析节点地址，不能再借这次解析触发检查。
+            || crate::dns::PROXY_LOOKUPS.try_with(|chain| !chain.is_empty()).unwrap_or(false)
+        {
+            return;
+        }
+        let Some(runtime) = self.resolver.config.dns_runtime.upgrade() else {
+            return;
+        };
+        let snapshot = runtime.snapshot();
+        // 重载后的同名组可能使用完全不同的节点。
+        if !snapshot.loading() && Arc::ptr_eq(&snapshot.config, &self.resolver.config) {
+            notify_groups_failed(&snapshot, selection, error);
         }
     }
 

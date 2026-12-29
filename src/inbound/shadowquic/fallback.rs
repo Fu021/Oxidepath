@@ -281,6 +281,7 @@ impl Forward {
     pub(super) async fn run(self, snapshot: Arc<Snapshot>, manager: Arc<Manager>) {
         let unspecified = ([0, 0, 0, 0], 0).into();
         let peer = Peer {
+            accepted_tcp: false,
             source: unspecified,
             inbound: unspecified,
             dscp: 0,

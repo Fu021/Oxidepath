@@ -9,6 +9,8 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 进程正常退出时，`runtime.rs` 在退出脚本之后同时取消各 QUIC 监听器的 UDP 任务。任务沿用重载时的端点关闭流程，先向客户端发出关闭通知，再回收连接。总等待时间包括取得服务表锁的时间，任务执行期间不持有这把锁。
 
 - `inbound/` 解析入站协议并提取目标，将流量交给 `tunnel/`。Linux REDIRECT 和 TPROXY 从内核取得原始目标。Linux、Android、Windows 和 macOS 的 TUN 共享 Rust 用户态栈。`inbound/tun/{linux,windows,macos}.rs` 负责设备和系统配置，Android 复用 Linux 路由模块并在 `android.rs` 中处理应用筛选。FreeBSD 用 `other.rs` 返回不支持 TUN 的错误。命中 `dns-hijack` 的 TCP、UDP 查询交给 `dns/`，其余流量复用现有中继。`inbound/tun/route.rs` 管理策略路由，`inbound/tun/redirect.rs` 管理 nftables 自动重定向及规则集更新并复用 REDIRECT TCP 入站，`redirect/iptables.rs` 是没有 nftables 时的替代实现，`redirect/fw4.rs` 放行 OpenWrt 防火墙，`inbound/tun/resolved.rs` 配置 systemd-resolved，`egress.rs` 为出站、DNS 和下载套接字提供出口选择和标记模式下的绕过标记。`egress/` 和 `process/` 分别实现各系统的网卡绑定与进程查找。
+- TCP 监听器把客户端和实际接收连接的本地地址一起交给 `RouteSource`。同一个临时端口可以连接多个目标，`process/` 用连接两端查进程，`outbound/loopback.rs` 按两端登记直连套接字，最后一条相同登记释放时才撤销。TUN、透明代理和在 UDP 上承载的 TCP 流无法确认客户端原本连接的监听地址，仍按来源防回环。UDP 的进程查找和防回环不使用 TCP 的监听地址。
+- Linux 通过 `INET_DIAG` 查询套接字归属。只有内核返回 `EPROTONOSUPPORT` 且已知 TCP 两端时，才从 `/proc/net/tcp` 和 `tcp6` 查找唯一匹配的 UID 和 inode。用户态模拟下内核与程序的字节序可能不同，首次回退时绑定本机回环 UDP 套接字，用它的 inode 核对内核输出的字节序，不发送数据。Android 的查询和包名映射由 `process/android.rs`、`packages.rs` 处理。
 - `tunnel/` 统一目标归一化、路由和连接统计。`rules/` 匹配规则并管理规则集，`dns/` 管理解析、缓存和 fake-IP 映射，`outbound/` 处理出站协议、代理组和节点订阅。
 - 配置或订阅中首次出现需要进程随机源的指定出站类型时，`outbound/mod.rs` 的 `prepare_random_source` 在 Tokio 阻塞线程池中调用一次 AWS-LC 的随机数接口。调用只为提前完成库的首次初始化，监听器不会等待它返回。实际拨号仍向库请求新的随机数，并自行处理失败。HTTP、SOCKS5 和 VLESS 出站仅在使用 TLS 时预热。无插件的 Shadowsocks 2022 由上游库自行准备随机源，与同样没有插件的 `cipher: none` 一样，无需额外预热 AWS-LC。
 - 代理订阅、规则集和地理数据库共享下载实现。启动、刷新和重载按对应快照使用出站、规则与 DNS。完整重载与订阅刷新互斥。`runtime.rs` 在初始化订阅前发布新快照并释放监听器锁，允许 PATCH 更新刚发布的配置。新旧快照共享加载状态，以便对新建 TCP 转发和存量 UDP 会话执行相同的暂停策略。
@@ -125,7 +127,11 @@ Hysteria2、TUIC 和 ShadowQUIC 通过 `TransportConfig::receive_window_limits` 
 
 `vendor/maxminddb/` 来自 `maxminddb 0.34.1`，上游提交为 `cf5ba9ecbbec70a91788934cf48296c931a7c993`，crate 的 SHA-256 为 `50e2112ecc37812c977be0f9312bd570335b8b933497d2d6a1f35e51ffd63f0c`。仓库通过 Cargo 路径补丁构建并保留上游许可证，未带基准。唯一改动在 `metadata.rs`：元数据的无符号整数字段接受任意宽度，超出范围时报错。上游要求宽度与规范完全一致，固定版所用的 Go 库不作此要求，不放宽时这类数据库会被当作损坏文件重新下载。发布到 crates.io 前需改用包含该行为的可发布依赖。
 
-`vendor/netstack-smoltcp/` 来自 `netstack-smoltcp 0.2.4`，上游提交为 `0ec8fde80c775110492e7498e3f5d31a287dbb89`，crate 的 SHA-256 为 `4c38f66cdd673ff0e760752f27c6d34a7e3a140f0b1eea9efae3c46d8867c83d`。仓库通过 Cargo 路径补丁构建并保留上游许可证，未带示例和测试。唯一改动是三次握手完成后才关闭连接：smoltcp 在 SYN-RECEIVED 状态关闭时会算错确认号，不再发送 FIN，命中 `REJECT` 的 TUN 连接因此会一直挂起。
+`vendor/netstack-smoltcp/` 来自 `netstack-smoltcp 0.2.4`，上游提交为 `0ec8fde80c775110492e7498e3f5d31a287dbb89`，crate 的 SHA-256 为 `4c38f66cdd673ff0e760752f27c6d34a7e3a140f0b1eea9efae3c46d8867c83d`。仓库通过 Cargo 路径补丁构建并保留上游许可证，未带上游示例和测试。三次握手完成后才关闭连接，避免 smoltcp 在 SYN-RECEIVED 状态关闭时算错确认号、漏发 FIN，导致命中 `REJECT` 的 TUN 连接一直挂起。
+
+协议栈按源地址、源端口、目标地址和目标端口登记连接。重传的 SYN 仍交给 TCP 处理，同一条活动连接只向代理层交付一次。握手期间收到 RST 时，先让协议栈处理已入队的报文，回收退回 `LISTEN` 的套接字，再处理下一个 SYN。虚拟网卡出口满时，首个 SYN 也可能仍在排队，须等输入队列清空后才能判定。
+
+TCP 桥接层在首次写入时分配发送缓冲区。桥接队列和协议栈的发送队列都已清空、没有等候写入的任务，且间隔一秒的两次检查之间没有新写入时，释放该缓冲区。重新写入时按原容量分配。发送端已关闭时，两级发送队列清空即可释放。所有套接字共用一个检查时间，协议栈的接收窗口和重传缓冲区保持不变。读取时只初始化待复制的字节。最后一次 ACK 使套接字进入 `CLOSED` 时，通知等待发送结束的任务。若接收队列仍有数据，等数据移入桥接层或读端释放后再移除套接字。此时若客户端复用相同地址和端口，旧流按套接字句柄保留，读端仍能取出旧数据。
 
 `vendor/quinn-proto/` 来自 `quinn-proto 0.11.19`，上游提交为 `8192ed399a26a6e8f0aba43d10ec8badaa5b905e`，crate 的 SHA-256 为 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`。仓库构建通过 Cargo 路径补丁使用该版本，并保留上游许可证。握手第二次探测超时后，`connection/mod.rs` 将重传数据报限制到配置的最小 MTU，以适应本机路由表看不到的路径限制。
 

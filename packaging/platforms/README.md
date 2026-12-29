@@ -12,9 +12,9 @@
 | macOS | `macos-aarch64`、`macos-x86_64` | Apple 芯片选前者，Intel 选后者 |
 | Linux / OpenWrt，x86 或 ARM64 | `linux-x86_64-musl`、`linux-aarch64-musl`、`linux-i686` | 依次为 x86-64、ARM64、32 位 x86 |
 | Linux / OpenWrt，32 位 ARM | `linux-armv5`、`linux-armv6`、`linux-armv7` | ARMv5TE 用软浮点，ARMv6、ARMv7 用硬浮点，分别需要 VFPv2、VFPv3-D16 |
-| Linux / OpenWrt，32 位 MIPS | `linux-mips`、`linux-mipsle` | MIPS32r2 软浮点，前者大端，后者小端 |
-| Linux / OpenWrt，64 位 MIPS | `linux-mips64`、`linux-mips64le` | MIPS64r2、N64 ABI，前者大端，后者小端 |
-| Linux，其他 64 位架构 | `linux-loong64`、`linux-ppc64le`、`linux-riscv64`、`linux-s390x` | [龙芯目标](https://doc.rust-lang.org/stable/rustc/platform-support/loongarch-linux.html) 为 LoongArch64 新 ABI，需 LSX，旧 ABI1 未覆盖 |
+| Linux / OpenWrt，32 位 MIPS | `linux-mips`、`linux-mipsle` | MIPS32 Release 1 软浮点，前者大端，后者小端 |
+| Linux / OpenWrt，64 位 MIPS | `linux-mips64`、`linux-mips64le` | MIPS64 Release 1、N64 ABI、双精度硬浮点，前者大端，后者小端。不适用于 MIPS III 的龙芯 2F |
+| Linux，其他 64 位架构 | `linux-loong64`、`linux-ppc64le`、`linux-riscv64`、`linux-s390x` | [龙芯目标](https://doc.rust-lang.org/stable/rustc/platform-support/loongarch-linux.html) 为 LoongArch64 新 ABI（LP64D），不要求 LSX 或 LASX，旧 ABI1 未覆盖 |
 | FreeBSD | `freebsd-x86_64`、`freebsd-aarch64`、`freebsd-i686` | 无 TUN，32 位包也不支持进程查找 |
 | Android | `android-aarch64`、`android-armv7`、`android-x86_64`、`android-i686` | 命令行程序，无 APK。编译使用 [API 24](https://raw.githubusercontent.com/aosp-mirror/platform_bionic/master/libc/libc.map.txt) 提供的网卡枚举接口。四个目标均安排模拟器验证，仍需 Android 真机测试 |
 
@@ -88,6 +88,8 @@ Windows 和 macOS 在对应系统上原生构建，跳过 Zig 安装。Windows �
 
 ## 验证构建
 
+工作流用 QEMU 的 4Kc 和 5Kf 分别检查大、小端的 MIPS32 和 MIPS64 包。ARMv7 使用禁用 NEON 和高 16 个浮点寄存器的 Cortex-A9，覆盖只提供 VFPv3-D16 的处理器。LoongArch64 使用关闭 LSX 和 LASX 的 LA464。检查包含配置解析和代理转发，只运行 `-v` 无法发现配置解析等路径里的不兼容指令。用户态模拟共用宿主的 Linux 内核，路由和防火墙另在完整的 OpenWrt 系统里验证。
+
 在上面的 Linux x86-64 主机上继续执行。每个输入目录只放一对安装包和校验文件。`unpack.py` 检查校验文件中的包名、摘要、归档目录、程序架构、许可证和 `REVISION`，省略输出目录时只校验。还可以用 `--revision` 指定构建提交的完整 SHA，用 `--version` 指定不带 `v` 的版本号。随后下载并核对同架构的固定版 mihomo，使用回环服务检查配置、HTTP、SOCKS5、DNS、控制器、重载和重启。
 
 ```bash
@@ -103,7 +105,13 @@ python3 compat/platform_smoke.py "$smoke/oxidepath" --reference "$smoke/mihomo" 
 
 macOS 测试显式设置 `dns-mode: hijack`，通过 `scutil --dns` 验证系统解析器，关闭后核对恢复情况。Windows 和 macOS 还分别用 `getaddrinfo` 查询新的测试域名，检查系统解析器是否实际返回 fake-IP。FreeBSD 测试要求程序明确拒绝创建 TUN，并确认没有增加网卡和路由。只有 FreeBSD i686 包允许无法识别发起连接的进程。
 
-Windows 和 macOS 的隔离运行器还会开启 `--route-recovery`。脚本确认测试网卡、目标网段和网关后，删除本次 TUN 在 `198.51.100.0/24` 上的路由。路由自动恢复后，必须能再次通过代理转发。只有完成上述核对才会删除路由，不要在日用主机上执行。
+Windows、macOS、Linux、OpenWrt 的隔离环境和 Android 模拟器还会开启 `--route-recovery`。脚本确认测试网卡、目标网段、路由表或网关后，删除本次 TUN 在 `198.51.100.0/24` 上的路由。路由自动恢复后，必须能再次通过代理转发。只有完成上述核对才会删除路由，不要在日用主机上执行。
+
+Windows 的隔离测试还用独立的 Wintun 句柄保留一张随机命名的网卡。尝试创建同名 TUN 后，核对原网卡的名称、GUID、地址、DNS、MTU、优先级和路由。热重载测试修改本次 TUN 的 MTU，核对网卡身份和实际转发。
+
+Android 的完整测试需要支持 root 调试的隔离设备。删除路由的测试只允许在模拟器执行。脚本用两个不同身份的探针建立连接，检查控制器返回的 UID、进程启动名和共享 UID 名。第二个探针只将本次客户端切换到 shell 用户（UID 2000），再从独立线程发起请求。只跑 `-v` 和 `-t` 不需要安装探针。
+
+ARMv7 和 ARM64 分别使用 Android 7.0（API 24）的 `armeabi-v7a` 和 `arm64-v8a` 系统镜像。工作流在已配置 Android SDK 许可的 x86-64 运行器上使用支持 ARM 软件模拟的 [官方模拟器 35.1.21](https://developer.android.com/studio/emulator_archive)，核对归档摘要后在临时目录启动。32 位和 64 位 x86 程序分别在 API 30 和 API 34 上测试。API 24 的链接器可能输出 `unsupported flags DT_FLAGS_1=0x8000001` 警告，冒烟脚本保留这条诊断，并单独检查标准输出中的版本号。
 
 Android 上的 UDP 请求和进程查询需要设备端探针。以 Linux x86-64 主机和 ARM64 测试设备为例，先将 `android-aarch64` 包和对应固定版解到同一个目录，再运行下列命令。连接多个设备时须先用 `ANDROID_SERIAL` 指定目标。要测 TUN，需在有相应权限的隔离设备上额外传入 `--tun`。探针只用于验证，安装包不包含它。
 

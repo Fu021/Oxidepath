@@ -211,14 +211,46 @@ pub(super) fn open(config: &Config, name: &str, mtu: u16) -> io::Result<AsyncDev
     let library = library()?;
     // Windows keeps its network profile for an adapter with the same identifier.
     let identifier = u128::from_be_bytes(*md5::compute(format!("oxidepath{name}")));
-    // The builder itself retries, which a driver needs that times out right after a boot.
-    let device = DeviceBuilder::new()
-        .name(name)
-        .description("Oxidepath")
-        .device_guid(identifier)
-        .wintun_file(library.path.clone())
-        .ring_capacity(0x80_0000)
-        .build_async()?;
+    // tun-rs can open another program's idle adapter by name. WintunCreateAdapter
+    // can even rename the existing interface to make room for its requested name.
+    // Create under a private name, then rename our own interface before any IP changes.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let device = loop {
+        let temporary = format!("oxidepath-{}", uuid::Uuid::new_v4().simple());
+        let result = DeviceBuilder::new()
+            .name(temporary.as_str())
+            .description("Oxidepath")
+            .device_guid(identifier)
+            .wintun_file(library.path.clone())
+            .ring_capacity(0x80_0000)
+            .build_async();
+        match result {
+            Err(error)
+                if (error.kind() == io::ErrorKind::AlreadyExists
+                    || is(&error, ERROR_OBJECT_ALREADY_EXISTS))
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(device) if device.name()? == temporary => break device,
+            Ok(_) => return Err(io::Error::other("unexpected Wintun adapter name")),
+            Err(error) => return Err(error),
+        }
+    };
+    // A previous instance can take a moment to disappear during reload.
+    while egress::interface_index(name).is_ok() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("interface {name} already exists"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    device.set_name(name)?;
+    if egress::interface_index(name)? != device.if_index()? || device.name()? != name {
+        return Err(io::Error::other("unexpected Wintun adapter after rename"));
+    }
     let luid = device.if_luid()?;
     let networks = config.ipv4.iter().copied().map(IpNet::V4);
     for network in networks.chain(config.ipv6.iter().copied().map(IpNet::V6)) {

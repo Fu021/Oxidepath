@@ -1,4 +1,10 @@
-use std::{io, net::IpAddr, ops::RangeInclusive};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    net::IpAddr,
+    ops::RangeInclusive,
+    sync::Arc,
+};
 
 use ipnet::IpNet;
 use tun_rs::AsyncDevice;
@@ -16,28 +22,18 @@ use super::{
 };
 
 pub(super) struct Routes {
-    applied: Vec<Change>,
     addresses: Vec<IpNet>,
-    takeover: Takeover,
+    takeover: Arc<Takeover>,
 }
 
-/// What has to stay in place for traffic to keep reaching the TUN.
-#[derive(Clone)]
+/// Shared with the blocking routing-table reader. Keep only one copy of the installed selectors.
 struct Takeover {
+    applied: Vec<Change>,
     device: u32,
     table: u32,
     priorities: RangeInclusive<u32>,
-    families: Vec<Expected>,
-    /// Only on Android: rules that keep the sockets of a VPN app itself out of the TUN. They come
-    /// and go with the VPN, so nothing else uses their priorities, and `families` leaves them out.
+    /// Android adds these rules only while another VPN is active.
     protected: Vec<(Family, Rule)>,
-}
-
-#[derive(Clone)]
-struct Expected {
-    family: Family,
-    rules: usize,
-    routes: usize,
 }
 
 enum Change {
@@ -74,13 +70,6 @@ impl Change {
             Self::Rule(family, rule) => rule.delete(*family),
         }
     }
-
-    fn family(&self) -> Family {
-        match self {
-            Self::Route { network, .. } => Family::of(network.addr()),
-            Self::Rule(family, _) => *family,
-        }
-    }
 }
 
 impl Routes {
@@ -91,17 +80,18 @@ impl Routes {
         let priority = config.rule_index();
         let ipv4 = config.ipv4.first();
         let ipv6 = config.ipv6.first();
-        let mut routes = Self {
-            applied: Vec::new(),
+        // Keep the drop guard in place even if only part of the setup succeeds.
+        let mut installed = Self {
             addresses: config.ipv6.iter().copied().map(IpNet::V6).collect(),
-            takeover: Takeover {
+            takeover: Arc::new(Takeover {
+                applied: Vec::new(),
                 device: index,
                 table,
                 priorities: priority..=priority + PRIORITY_SPAN,
-                families: Vec::new(),
                 protected: Vec::new(),
-            },
+            }),
         };
+        let routes = Arc::get_mut(&mut installed.takeover).unwrap();
         if let Some(network) = ipv4 {
             routes.add_networks(IpNet::V4(*network), config)?;
         }
@@ -126,36 +116,12 @@ impl Routes {
             }
         }
         routes.add_rules(config, device)?;
-        let span = &routes.takeover.priorities;
-        let families = [Family::V4, Family::V6]
-            .into_iter()
-            .map(|family| {
-                let applied = || {
-                    routes
-                        .applied
-                        .iter()
-                        .filter(move |change| change.family() == family)
-                };
-                Expected {
-                    family,
-                    // The fallback rule of the mark mode lies outside the range.
-                    rules: applied()
-                        .filter(|change| {
-                            matches!(change, Change::Rule(_, rule) if span.contains(&rule.priority))
-                        })
-                        .count(),
-                    routes: applied()
-                        .filter(|change| matches!(change, Change::Route { .. }))
-                        .count(),
-                }
-            })
-            .filter(|expected| expected.rules + expected.routes > 0)
-            .collect();
-        routes.takeover.families = families;
-        routes.takeover.follow_vpn()?;
-        Ok(routes)
+        routes.follow_vpn()?;
+        Ok(installed)
     }
+}
 
+impl Takeover {
     fn add_rules(&mut self, config: &Config, device: &str) -> io::Result<()> {
         let priority = config.rule_index();
         let ipv4 = config
@@ -346,7 +312,7 @@ impl Routes {
             priority += 1;
         }
         if cfg!(target_os = "android") {
-            self.takeover.protected.push((
+            self.protected.push((
                 family,
                 Rule {
                     priority,
@@ -368,8 +334,8 @@ impl Routes {
             self.apply(Change::Route {
                 network,
                 gateway,
-                device: self.takeover.device,
-                table: self.takeover.table,
+                device: self.device,
+                table: self.table,
             })?;
         }
         Ok(())
@@ -379,12 +345,29 @@ impl Routes {
         self.apply(Change::Rule(family, rule))
     }
 
-    fn apply(&mut self, change: Change) -> io::Result<()> {
-        change.add()?;
+    fn apply(&mut self, mut change: Change) -> io::Result<()> {
+        if let Change::Rule(family, rule) = &mut change
+            && (rule.port.is_some() || rule.uids.is_some())
+        {
+            let required = rule.uids;
+            rule.add_with_echo(*family)?;
+            if required != rule.uids {
+                // Record the actual entry so the setup guard can remove it on failure.
+                self.applied.push(change);
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "kernel ignored the TUN UID selector",
+                ));
+            }
+        } else {
+            change.add()?;
+        }
         self.applied.push(change);
         Ok(())
     }
+}
 
+impl Routes {
     /// Puts the routing back when another program removes it, which would otherwise silently send
     /// traffic past the TUN. A restarted systemd-networkd drops foreign rules by default, and
     /// taking the device down drops its routes.
@@ -392,13 +375,21 @@ impl Routes {
         let changes = Changes::routing()?;
         let mut reported = false;
         loop {
+            changes.settled().await?;
+            let takeover = Arc::clone(&self.takeover);
+            let result = tokio::task::spawn_blocking(move || takeover.missing()).await;
+            let Ok(Ok(Some(missing))) = result else {
+                reported = false;
+                continue;
+            };
+            // A concurrent change made the snapshot stale. Let the next burst settle first.
+            if changes.pending()? {
+                continue;
+            }
             if let Err(error) = self.takeover.follow_vpn() {
                 logging::print(LogLevel::Error, &format!("[TUN] follow the VPN: {error}"));
             }
-            changes.settled().await?;
-            let takeover = self.takeover.clone();
-            let lost = tokio::task::spawn_blocking(move || takeover.lost()).await;
-            if !matches!(lost, Ok(Ok(true))) {
+            if missing.is_empty() {
                 reported = false;
                 continue;
             }
@@ -408,7 +399,7 @@ impl Routes {
                     "[TUN] routing was removed by another program, restoring it",
                 );
             }
-            if let Err(error) = self.restore()
+            if let Err(error) = self.restore(&missing)
                 && !reported
             {
                 logging::print(LogLevel::Error, &format!("[TUN] restore routing: {error}"));
@@ -418,14 +409,20 @@ impl Routes {
     }
 
     /// Adds whatever is missing and leaves everything still in place alone.
-    fn restore(&self) -> io::Result<()> {
+    fn restore(&self, missing: &[usize]) -> io::Result<()> {
+        let changes = &self.takeover.applied;
         // Linux drops the IPv6 addresses of a device that is taken down.
-        for address in &self.addresses {
-            netlink::add_address(self.takeover.device, *address)?;
+        if missing
+            .iter()
+            .any(|&i| matches!(changes[i], Change::Route { .. }))
+        {
+            for address in &self.addresses {
+                netlink::add_address(self.takeover.device, *address)?;
+            }
         }
         let mut result = Ok(());
-        for change in &self.applied {
-            if let Err(error) = change.add()
+        for &i in missing {
+            if let Err(error) = self.takeover.restore_change(i)
                 && error.kind() != io::ErrorKind::AlreadyExists
                 && result.is_ok()
             {
@@ -447,6 +444,30 @@ fn route_gateway(interface: IpNet, android: bool) -> Option<IpAddr> {
 }
 
 impl Takeover {
+    fn restore_change(&self, index: usize) -> io::Result<()> {
+        let change = &self.applied[index];
+        change.add()?;
+        // Only the main-table lookup must precede other actions at its priority. Returning
+        // traffic on IPv4 and the local IPv6 addresses would otherwise bypass LAN routes.
+        if let Change::Rule(family, main) = change
+            && main.suppress_prefix == Some(0)
+        {
+            let state = self.inspect(*family)?;
+            if !state.foreign
+                && let Some(position) = state.present.iter().position(|&i| i == index)
+            {
+                for &other in &state.present[..position] {
+                    if let Change::Rule(_, rule) = &self.applied[other]
+                        && rule.priority == main.priority
+                    {
+                        rule.move_to_end(*family)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Android announces a VPN only through its policy rules.
     fn follow_vpn(&self) -> io::Result<()> {
         if self.protected.is_empty() {
@@ -457,43 +478,119 @@ impl Takeover {
 
     fn protect(&self, vpn: bool) -> io::Result<()> {
         for (family, rule) in &self.protected {
-            let present = netlink::rule_priorities(*family)?.contains(&rule.priority);
-            match (vpn, present) {
-                (true, false) => rule.add(*family)?,
-                (false, true) => rule.delete(*family)?,
+            let present = netlink::rules(*family, |priority| priority == rule.priority)?;
+            match (vpn, present.as_slice()) {
+                (true, []) => rule.add(*family)?,
+                // RTM_DELRULE removes the first match. Never skip past a foreign selector.
+                (false, [(_, Some(existing)), ..]) if existing == rule => rule.delete(*family)?,
                 _ => {}
             }
         }
         Ok(())
     }
 
-    /// Rules of another program in the priority range mean that it took over, as a second TUN
-    /// does, so rules only count as lost once the whole range is empty.
-    fn lost(&self) -> io::Result<bool> {
-        let mut rules_left = 0;
-        let mut rules_intact = true;
-        let mut routes_intact = true;
-        for expected in &self.families {
-            let rules = netlink::rule_priorities(expected.family)?
-                .iter()
-                .filter(|priority| self.priorities.contains(priority))
-                .filter(|priority| {
-                    !self.protected.iter().any(|(family, rule)| {
-                        *family == expected.family && rule.priority == **priority
-                    })
-                })
-                .count();
-            rules_left += rules;
-            rules_intact &= rules >= expected.rules;
-            if expected.routes > 0 {
-                let routes = netlink::routes(expected.family)?
-                    .iter()
-                    .filter(|route| route.table == self.table && route.device == self.device)
-                    .count();
-                routes_intact &= routes >= expected.routes;
+    fn inspect(&self, family: Family) -> io::Result<RuleState> {
+        let expected = self
+            .applied
+            .iter()
+            .enumerate()
+            .filter_map(|(i, change)| match change {
+                Change::Rule(f, rule) if *f == family => Some((rule, i)),
+                _ => None,
+            })
+            .collect::<HashMap<_, _>>();
+        if expected.is_empty() {
+            return Ok(RuleState::default());
+        }
+        // Only the fallback of the mark mode lies outside the reserved range.
+        let fallback = expected
+            .keys()
+            .map(|r| r.priority)
+            .find(|p| !self.priorities.contains(p));
+        let selected = |p| self.priorities.contains(&p) || Some(p) == fallback;
+        let protected = self
+            .protected
+            .iter()
+            .find(|(f, _)| *f == family)
+            .map(|(_, rule)| rule);
+        Ok(RuleState::compare(
+            expected,
+            protected,
+            netlink::rules(family, selected)?,
+        ))
+    }
+
+    /// None means that another program has taken over the range. Even a single extra rule
+    /// is enough, including one with a priority also used by this TUN.
+    fn missing(&self) -> io::Result<Option<Vec<usize>>> {
+        let mut missing = Vec::new();
+        for family in [Family::V4, Family::V6] {
+            let state = self.inspect(family)?;
+            if state.foreign {
+                return Ok(None);
+            }
+            if state.present.is_empty() && state.missing.is_empty() {
+                continue;
+            }
+            missing.extend(state.missing);
+            let present = netlink::routes(family)?
+                .into_iter()
+                .filter(|route| route.table == self.table && route.device == self.device)
+                .map(|route| route.network)
+                .collect::<HashSet<_>>();
+            for (index, change) in self.applied.iter().enumerate() {
+                if let Change::Route { network, .. } = change
+                    && Family::of(network.addr()) == family
+                    && !present.contains(network)
+                {
+                    missing.push(index);
+                }
             }
         }
-        Ok(rules_left == 0 || rules_intact && !routes_intact)
+        // Keep insertion order, in particular the goto target before rules jumping to it.
+        missing.sort_unstable();
+        Ok(Some(missing))
+    }
+}
+
+#[derive(Default)]
+struct RuleState {
+    present: Vec<usize>,
+    missing: Vec<usize>,
+    foreign: bool,
+}
+
+impl RuleState {
+    fn compare(
+        mut expected: HashMap<&Rule, usize>,
+        mut protected: Option<&Rule>,
+        current: Vec<(u32, Option<Rule>)>,
+    ) -> Self {
+        let mut present = Vec::new();
+        let mut blocked = None;
+        for (priority, rule) in current {
+            // The kernel deletes the first rule matching the supplied selectors. A rule with
+            // extra selectors can also match. Never delete past a stranger at the same priority.
+            if blocked == Some(priority) {
+                continue;
+            }
+            if let Some(rule) = rule {
+                if protected == Some(&rule) {
+                    protected = None;
+                    continue;
+                }
+                if let Some(index) = expected.remove(&rule) {
+                    present.push(index);
+                    continue;
+                }
+            }
+            blocked = Some(priority);
+        }
+        Self {
+            present,
+            missing: expected.into_values().collect(),
+            foreign: blocked.is_some(),
+        }
     }
 }
 
@@ -514,12 +611,30 @@ impl Drop for Routes {
                 &format!("[TUN] clean up routing: {error}"),
             );
         }
-        for change in self.applied.iter().rev() {
+        let remove = |change: &Change| {
             if let Err(error) = change.delete() {
                 logging::print(
                     LogLevel::Warning,
                     &format!("[TUN] clean up routing: {error}"),
                 );
+            }
+        };
+        for family in [Family::V4, Family::V6] {
+            match self.takeover.inspect(family) {
+                Ok(state) => {
+                    for index in state.present {
+                        remove(&self.takeover.applied[index]);
+                    }
+                }
+                Err(error) => logging::print(
+                    LogLevel::Warning,
+                    &format!("[TUN] read rules for cleanup: {error}"),
+                ),
+            }
+        }
+        for change in self.takeover.applied.iter().rev() {
+            if matches!(change, Change::Route { .. }) {
+                remove(change);
             }
         }
     }
@@ -528,6 +643,75 @@ impl Drop for Routes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_each_rule_at_the_same_priority_and_leaves_foreign_rules_alone() {
+        let first = Rule {
+            priority: 9002,
+            action: Action::Lookup(2022),
+            invert: true,
+            input: Some("lo".into()),
+            ..Rule::default()
+        };
+        let second = Rule {
+            invert: false,
+            from: Some("0.0.0.0/32".parse().unwrap()),
+            ..first.clone()
+        };
+        let last = Rule {
+            priority: 9010,
+            ..Rule::default()
+        };
+        let compare = |rules| {
+            RuleState::compare(
+                HashMap::from([(&first, 0), (&second, 1), (&last, 2)]),
+                None,
+                rules,
+            )
+        };
+        let partial = compare(vec![
+            (9002, Some(first.clone())),
+            (9010, Some(last.clone())),
+        ]);
+        assert!(!partial.foreign);
+        assert_eq!(partial.missing, [1]);
+        for foreign in [
+            None,
+            Some(Rule {
+                action: Action::Lookup(3333),
+                ..first.clone()
+            }),
+            Some(first.clone()),
+        ] {
+            let occupied = compare(vec![
+                (9002, Some(first.clone())),
+                (9002, foreign),
+                (9002, Some(second.clone())),
+                (9010, Some(last.clone())),
+            ]);
+            assert!(occupied.foreign);
+            // Clean up in kernel order, but never delete past the foreign selector at 9002.
+            assert_eq!(occupied.present, [0, 2]);
+        }
+    }
+
+    #[test]
+    fn android_vpn_protection_is_optional_but_its_mark_mask_must_match() {
+        let vpn = Rule {
+            priority: 9000,
+            action: Action::Goto(9010),
+            mask: Some(ANDROID_PROTECTED),
+            ..Rule::default()
+        };
+        let compare = |rules| RuleState::compare(HashMap::new(), Some(&vpn), rules);
+        assert!(!compare(Vec::new()).foreign);
+        assert!(!compare(vec![(9000, Some(vpn.clone()))]).foreign);
+        let other = Rule {
+            mask: Some(0xffff),
+            ..vpn.clone()
+        };
+        assert!(compare(vec![(9000, Some(other))]).foreign);
+    }
 
     #[test]
     fn gateways_stay_in_the_interface_prefix_and_are_omitted_on_android() {

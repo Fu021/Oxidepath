@@ -1,15 +1,18 @@
 """测试平台冒烟脚本的子进程、网络快照和判定逻辑，不修改宿主网络。"""
 
 import concurrent.futures
+import contextlib
 import io
+import json
 from pathlib import Path
 import subprocess
 import threading
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import platform_smoke as smoke
+import windows_guard
 
 
 class LifecycleTests(unittest.TestCase):
@@ -57,6 +60,63 @@ class LifecycleTests(unittest.TestCase):
 
 
 class CheckTests(unittest.TestCase):
+    def test_linux_process_needs_matching_uid_and_name(self):
+        check = Mock()
+        stream = MagicMock()
+        stream.getsockname.return_value = ("127.0.0.1", 41001)
+        check.socks.return_value = stream, None
+        metadata = dict(sourcePort="41001", process="python3", uid=1001)
+        check.api.return_value = 200, {"connections": [{"metadata": metadata}]}
+        with patch.object(smoke, "LINUX", True), patch.object(smoke.time, "sleep"), \
+                patch.object(smoke.os, "getuid", return_value=1001, create=True), \
+                patch.object(smoke, "process_name", return_value="python3"):
+            self.assertEqual(smoke.Smoke.connection_process(check), "found")
+            metadata["uid"] = 1002
+            self.assertIn("UID 1002", smoke.Smoke.connection_process(check))
+            metadata.update(uid=1001, process="")
+            self.assertEqual(smoke.Smoke.connection_process(check), "unknown")
+
+    def test_adapter_fixture_requires_opt_in_on_hosted_windows(self):
+        with patch.dict(smoke.os.environ, {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}), \
+                patch.object(smoke, "WINDOWS", True):
+            self.assertTrue(smoke.windows_adapter_check(True, False))
+            self.assertFalse(smoke.windows_adapter_check(False, False))
+            self.assertFalse(smoke.windows_adapter_check(True, True))
+            with patch.object(smoke, "WINDOWS", False):
+                self.assertFalse(smoke.windows_adapter_check(True, False))
+            smoke.os.environ["RUNNER_ENVIRONMENT"] = "self-hosted"
+            self.assertFalse(smoke.windows_adapter_check(True, False))
+
+    def test_adapter_collision_only_ignores_automatic_link_local_addresses(self):
+        baseline = dict(guid="original", alias="oxg", metric=88, mtu=65535, routes=[], dns=["192.0.2.53"],
+                        ips=[{"address": "192.0.2.233", "manual": True}])
+        extra = {"address": "169.254.170.22", "manual": False}
+        other = {**baseline, "ips": baseline["ips"] + [extra]}
+        self.assertEqual(windows_guard.stable(other), baseline)
+        for field, value in dict(guid="other", alias="oxg 1", mtu=9000, metric=None, dns=["198.18.0.2"],
+                                 routes=["198.51.100.0/24 via 198.18.0.2 metric 0"],
+                                 ips=baseline["ips"] + [{**extra, "manual": True}]).items():
+            with self.subTest(field=field):
+                self.assertNotEqual(windows_guard.stable({**other, field: value}), baseline)
+        check = Mock()
+        check.config.return_value = {"tun": {}}
+        check.host.running.return_value = False
+        with patch.object(windows_guard, "held_adapter", return_value=contextlib.nullcontext(("oxg", 19, "wrong"))), \
+                patch.object(windows_guard, "state", return_value=baseline):
+            with self.assertRaisesRegex(OSError, "invalid adapter baseline"):
+                windows_guard.collision(check, Mock())
+        check.set_tun.assert_not_called()
+
+    def test_reload_requires_same_adapter_and_restores_file_before_restart(self):
+        check = Mock()
+        check.config.side_effect = lambda: {"tun": {"device": "smoketun", "enable": False}}
+        check.reload.return_value = [204, "ok"]
+        with patch.object(windows_guard, "powershell", return_value="19"), \
+                patch.object(windows_guard, "state", side_effect=[dict(guid="old", mtu=9000), dict(guid="new", mtu=1370)]):
+            self.assertIn("after", windows_guard.reload_adapter(check, Mock()))
+        check.tun_fetch.assert_not_called()
+        self.assertEqual(json.loads(check.host.write.call_args.args[1]), check.config())
+
     def test_network_snapshot_must_not_include_command_errors(self):
         host = smoke.Local([])
         with patch.object(smoke, "output", return_value=(1, "command failed")):
@@ -197,8 +257,43 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(all(name.endswith(".fake.smoke.test.") for name in names))
         self.assertEqual([call.args[0] for call in check.resolve.call_args_list], [name.rstrip(".") for name in names])
 
+    def test_linux_route_recovery_requires_an_unambiguous_test_route(self):
+        check = smoke.Smoke(Mock(linux=True, remote=False), Mock(), True, False)
+        route = "198.51.100.0/24 via 198.18.0.2 dev smoketun table 2022"
+        check.tun_fetch = Mock(return_value=smoke.EXPECTED["tun.route-restored"])
+        with patch.object(smoke.subprocess, "run") as run, patch.object(smoke.time, "sleep"):
+            for table in [route.replace("smoketun", "eth0"), route.replace("2022", "2023"),
+                          route.replace("0.2 ", "0.3 "), route.replace("/24", "/28"),
+                          route + "\n" + route, route.replace(" table 2022", "")]:
+                check.host.shell.return_value = table
+                with self.subTest(table=table), self.assertRaises(smoke.Failure):
+                    check.repair_route()
+            run.assert_not_called()
+            check.tun_fetch.assert_not_called()
+            check.host.shell.side_effect = [route, "default dev eth0", route]
+            self.assertEqual(check.repair_route(), smoke.EXPECTED["tun.route-restored"])
+            run.assert_called_once_with(
+                ["ip", "route", "del", "198.51.100.0/24", "dev", "smoketun", "table", "2022", "via", "198.18.0.2"],
+                check=True, timeout=10)
+            check.tun_fetch.assert_called_once_with("198.51.100.15")
+
+    def test_android_route_recovery_touches_only_the_emulator_direct_route(self):
+        check = smoke.Smoke(Mock(linux=True, remote=True), Mock(), True, False)
+        route = "198.51.100.0/24 dev smoketun table 2022 scope link"
+        check.tun_fetch = Mock(return_value=smoke.EXPECTED["tun.route-restored"])
+        check.host.shell.return_value = route + " via 198.18.0.2"
+        with self.assertRaises(smoke.Failure):
+            check.repair_route()
+        check.host.adb.assert_not_called()
+        check.host.shell.side_effect = [route, "default dev eth0", route]
+        with patch.object(smoke.time, "sleep"):
+            self.assertEqual(check.repair_route(), smoke.EXPECTED["tun.route-restored"])
+        check.host.adb.assert_called_once_with("shell", "ip", "route", "del", "198.51.100.0/24",
+                                              "dev", "smoketun", "table", "2022")
+        check.tun_fetch.assert_called_once_with("198.51.100.15")
+
     def test_macos_route_recovery_touches_only_the_test_device_and_gateway(self):
-        check = smoke.Smoke(Mock(), Mock(), True, False)
+        check = smoke.Smoke(Mock(linux=False, remote=False), Mock(), True, False)
         check.tun_fetch = Mock(return_value="via 198.51.100.15:80")
         route = "198.51.100/24 198.18.0.1 UGSc utun225"
         with patch.object(smoke, "MACOS", True), patch.object(smoke, "TUN_DEVICE", "utun225"):
@@ -221,7 +316,7 @@ class CheckTests(unittest.TestCase):
             check.tun_fetch.assert_called_once_with("198.51.100.15")
 
     def test_macos_does_not_replace_an_existing_route_for_the_test_network(self):
-        check = smoke.Smoke(Mock(), Mock(), True, False, route_recovery=True)
+        check = smoke.Smoke(Mock(linux=False, remote=False), Mock(), True, False, route_recovery=True)
         check.network = Mock(return_value={"198.51.100 10.0.0.1 UGSc en0"})
         check.set_tun = Mock()
         with patch.object(smoke, "MACOS", True), self.assertRaises(smoke.Failure):
@@ -229,7 +324,7 @@ class CheckTests(unittest.TestCase):
         check.set_tun.assert_not_called()
 
     def test_windows_does_not_probe_if_route_was_not_repaired(self):
-        check = smoke.Smoke(Mock(), Mock(), True, False)
+        check = smoke.Smoke(Mock(linux=False, remote=False), Mock(), True, False)
         with patch.object(smoke, "WINDOWS", True), patch.object(smoke, "MACOS", False), \
                 patch.object(smoke, "output", return_value=(0, "missing route")) as command:
             self.assertEqual(check.repair_route(), "missing route")

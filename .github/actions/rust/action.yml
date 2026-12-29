@@ -1,26 +1,9 @@
 name: Set up the build
-description: 安装固定版本的 Rust、protoc 和 Windows 汇编器，并应用尚未提交的改动
-
-inputs:
-  patch:
-    description: git diff --binary | xz -9e | base64 -w0 的结果
-    default: ''
+description: 安装固定版本的 Rust、protoc 和 Windows 汇编器
 
 runs:
   using: composite
   steps:
-    - name: Apply the uncommitted changes
-      if: inputs.patch != ''
-      shell: bash
-      env:
-        PATCH: ${{ inputs.patch }}
-      run: |
-        python=python3
-        if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-        "$python" -c '
-        import base64, lzma, os, sys
-        sys.stdout.buffer.write(lzma.decompress(base64.b64decode(os.environ["PATCH"])))
-        ' | git apply
     - name: Install Rust
       shell: bash
       run: |

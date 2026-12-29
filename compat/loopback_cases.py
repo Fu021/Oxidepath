@@ -101,8 +101,8 @@ def read_exact(sock, size):
     return data
 
 
-def http_hop(sock, port):
-    authority = f"{LOOPBACK}:{port}"
+def http_hop(sock, port, host=LOOPBACK):
+    authority = f"{host}:{port}"
     sock.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode())
     response = b""
     while b"\r\n\r\n" not in response:

@@ -1,7 +1,12 @@
 /* 在 Android 设备上放一个短连接客户端。adb 只能转发 TCP 端口，不能代替
  * 设备本机发出的 UDP 包和经过 TUN 的连接。请求和响应均走 adb shell -T 的二进制管道。
  * 本程序只用于 compat/android_smoke.sh，不随安装包分发。 */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <arpa/inet.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,20 +46,12 @@ static int socks_connect(int fd, int port) {
     return n && recv(fd, response, n, MSG_WAITALL) == n ? 0 : -1;
 }
 
-int main(int argc, char **argv) {
+static int request(int argc, char **argv) {
     if (argc < 6)
         return 2;
     int socks = !strcmp(argv[1], "socks");
     if (argc != 6 + socks)
         return 2;
-    /* 让 argv[0] 与 /proc/<pid>/exe 不同，模拟应用进程和它的可执行文件。 */
-    char name[] = "org.oxidepath.probe:worker";
-    if (socks && strcmp(argv[0], name)) {
-        char *path = argv[0];
-        argv[0] = name;
-        execv(path, argv);
-        return fail("execv");
-    }
     int udp = !strcmp(argv[1], "udp");
     int dns = !strcmp(argv[1], "dns-tcp");
     int target = socks ? atoi(argv[6]) : 0;
@@ -78,12 +75,16 @@ int main(int argc, char **argv) {
             fputs("SOCKS5 handshake failed\n", stderr);
             return 1;
         }
-        /* 响应前附上探针的本地端口，供运行器与控制器记录交叉核对。 */
+        /* 响应前附上本地端口、实际 UID 和 argv[0]，供运行器与控制器记录交叉核对。 */
         struct sockaddr_in local;
         socklen_t size = sizeof(local);
+        uint32_t uid = htonl(getuid());
+        size_t name_length = strlen(argv[0]) + 1;
         if (getsockname(fd, (struct sockaddr *)&local, &size) < 0 ||
-            fwrite(&local.sin_port, 1, 2, stdout) != 2)
-            return fail("record local port");
+            fwrite(&local.sin_port, 1, 2, stdout) != 2 ||
+            fwrite(&uid, 1, 4, stdout) != 4 ||
+            fwrite(argv[0], 1, name_length, stdout) != name_length)
+            return fail("record process identity");
     }
     if (udp ? send(fd, buffer, length, 0) != length : send_all(fd, buffer, length))
         return fail("send");
@@ -111,4 +112,42 @@ int main(int argc, char **argv) {
     }
     close(fd);
     return fflush(stdout) ? fail("flush") : 0;
+}
+
+struct shell_probe {
+    char **argv;
+    int result;
+};
+
+static void *shell_worker(void *opaque) {
+    struct shell_probe *probe = opaque;
+    if (!pthread_setname_np(pthread_self(), "oxprobe-io"))
+        probe->result = request(7, probe->argv);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 7 || (strcmp(argv[1], "socks") && strcmp(argv[1], "socks-shell")))
+        return request(argc, argv);
+    /* 让 argv[0] 与 /proc/<pid>/exe 不同，模拟应用进程和它的可执行文件。 */
+    char name[] = "org.oxidepath.probe:worker";
+    if (strcmp(argv[0], name)) {
+        char *path = argv[0];
+        argv[0] = name;
+        execv(path, argv);
+        return fail("execv");
+    }
+    if (!strcmp(argv[1], "socks"))
+        return request(argc, argv);
+    /* 只让这次连接的客户端降权。另起一个名称不同的线程，验证返回的是进程的启动名。 */
+    if (getuid() == 0 && (setgid(2000) || setuid(2000)))
+        return fail("drop to Android shell UID");
+    if (getuid() != 2000 || geteuid() != 2000 || getgid() != 2000 || getegid() != 2000)
+        return 2;
+    argv[1] = "socks";
+    pthread_t thread;
+    struct shell_probe probe = {argv, 2};
+    if (pthread_create(&thread, NULL, shell_worker, &probe) || pthread_join(thread, NULL))
+        return 2;
+    return probe.result;
 }

@@ -1,0 +1,33 @@
+name: Apply the uncommitted changes
+description: 从手动触发工作流的原始事件中读取并应用补丁
+
+inputs:
+  ignore-whitespace:
+    description: 忽略上下文中的空白差异，供可能检出为 CRLF 的冒烟测试使用
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        IGNORE_WHITESPACE: ${{ inputs.ignore-whitespace }}
+      run: |
+        # 复用工作流保留最初的事件。Windows 的环境变量可能截断大补丁，只传文件路径。
+        python=python3
+        if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+        "$python" -I - <<'PY'
+        import base64, json, lzma, os, subprocess
+
+        if os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch":
+            raise SystemExit("only workflow_dispatch may supply a patch")
+        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8-sig") as event:
+            patch = json.load(event)["inputs"]["patch"]
+        if not isinstance(patch, str) or not patch:
+            raise SystemExit("missing workflow_dispatch patch")
+        data = lzma.decompress(base64.b64decode(patch, validate=True))
+        command = ["git", "apply"]
+        if os.environ["IGNORE_WHITESPACE"] == "true":
+            command.append("--ignore-whitespace")
+        subprocess.run(command, input=data, check=True)
+        PY

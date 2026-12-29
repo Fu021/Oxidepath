@@ -317,7 +317,7 @@ impl Group {
     }
 
     fn trigger_failed_health_check(&self, snapshot: &Snapshot) {
-        if self.failed_testing.swap(true, Ordering::AcqRel) {
+        if !snapshot.is_current() || self.failed_testing.swap(true, Ordering::AcqRel) {
             return;
         }
         let snapshot = snapshot.clone();
@@ -333,6 +333,9 @@ impl Group {
                 group.check_health(&snapshot).await;
             }
             for provider_name in &group.options.use_providers {
+                if !snapshot.is_current() {
+                    break;
+                }
                 if let Some(provider) = snapshot.config.outbounds.provider(provider_name) {
                     provider.check_health(&snapshot).await;
                 }

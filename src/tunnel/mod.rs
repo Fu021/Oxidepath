@@ -91,6 +91,7 @@ pub(crate) enum Network {
 pub(crate) struct RouteSource<'a> {
     pub address: SocketAddr,
     pub inbound_port: u16,
+    pub tcp_listener: Option<&'a SocketAddr>,
     pub inbound_type: &'static str,
     pub dscp: u8,
     pub name: &'a str,
@@ -142,8 +143,8 @@ pub(crate) struct Route {
     pub process: Option<Arc<Owner>>,
     pub rematch_name: String,
     pub special_rules: String,
-    pub source: Option<SocketAddr>,
-    /// 直连成功后登记的本地地址，交给连接记录持有。
+    source: Option<crate::outbound::loopback::Connection>,
+    /// 直连成功后登记的套接字两端，交给连接记录持有。
     pub loopback: Option<crate::outbound::loopback::Registration>,
 }
 
@@ -297,7 +298,7 @@ pub(crate) fn go_stage<Value>(
     }
 }
 
-fn notify_groups_failed(snapshot: &Snapshot, selection: &Selection, error: &io::Error) {
+pub(crate) fn notify_groups_failed(snapshot: &Snapshot, selection: &Selection, error: &io::Error) {
     for name in &selection.groups {
         if let Some(group) = snapshot.config.outbounds.group(name) {
             group.on_dial_failed(snapshot, &selection.policy, error);
@@ -593,16 +594,18 @@ fn register_direct(
     stream: &TcpTunnel,
 ) -> Option<crate::outbound::loopback::Registration> {
     match stream {
-        Either::Left(Either::Left(stream)) => detector.register_connection(stream.local_addr()),
+        Either::Left(Either::Left(stream)) => {
+            detector.register_connection(stream.local_addr(), stream.peer_addr())
+        }
         _ => None,
     }
 }
 
-/// 拨号前检查直连策略的回环，成功后登记本地地址。
+/// 拨号前检查直连策略的回环，成功后登记套接字两端。
 async fn dial_checked(
     policy: &Policy,
     target: &Target,
-    source: Option<SocketAddr>,
+    source: Option<crate::outbound::loopback::Connection>,
     loopback: &mut Option<crate::outbound::loopback::Registration>,
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
@@ -1277,7 +1280,9 @@ pub(crate) async fn route_target(
         process: decision.process,
         rematch_name: decision.rematch_name,
         special_rules: decision.special_rules,
-        source: Some(source.address),
+        source: (network == Network::Tcp).then(|| {
+            crate::outbound::loopback::Connection::new(source.address, source.tcp_listener.copied())
+        }),
         loopback: None,
     }))
 }
