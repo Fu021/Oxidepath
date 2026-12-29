@@ -4,6 +4,8 @@ use std::{
     net::IpAddr,
     os::fd::{FromRawFd, OwnedFd},
     process::Command,
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use ipnet::IpNet;
@@ -21,15 +23,18 @@ use system_configuration::{
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
 use super::{Config, networks};
-use crate::{config::LogLevel, logging};
+use crate::{config::LogLevel, egress, logging};
+
+/// How long the routes of a device that was just closed may take to disappear.
+const RELEASE: Duration = Duration::from_secs(2);
+const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The system only accepts `utun` with a number.
 pub(super) fn device_name(configured: &str) -> String {
     if !configured.is_empty() {
-        if configured
-            .strip_prefix("utun")
-            .is_some_and(|number| number.parse::<i16>().is_ok())
-        {
+        if configured.strip_prefix("utun").is_some_and(|number| {
+            number.bytes().all(|byte| byte.is_ascii_digit()) && number.parse::<i16>().is_ok()
+        }) {
             return configured.to_owned();
         }
         logging::print(
@@ -42,13 +47,23 @@ pub(super) fn device_name(configured: &str) -> String {
     // mihomo takes the first number that no interface uses.
     (0..)
         .map(|number| format!("utun{number}"))
-        .find(|name| crate::egress::interface_index(name).is_err())
+        .find(|name| egress::interface_index(name).is_err())
         .unwrap()
 }
 
+pub(super) fn name(device: &AsyncDevice) -> io::Result<String> {
+    device.name()
+}
+
+/// The device that the program starting this one opened.
+fn provided(config: &Config) -> Option<i32> {
+    i32::try_from(config.extra.file_descriptor)
+        .ok()
+        .filter(|descriptor| *descriptor > 0)
+}
+
 pub(super) fn open(config: &Config, name: &str, mtu: u16) -> io::Result<AsyncDevice> {
-    let provided = i32::try_from(config.extra.file_descriptor).unwrap_or_default();
-    if provided > 0 {
+    if let Some(provided) = provided(config) {
         // SAFETY: the configuration names an open utun descriptor that nothing else uses.
         return unsafe { AsyncDevice::from_fd(provided) };
     }
@@ -68,13 +83,24 @@ pub(super) fn open(config: &Config, name: &str, mtu: u16) -> io::Result<AsyncDev
     Ok(device)
 }
 
-/// The routes leave with the device, only the name server needs an owner.
+/// The routes leave with the device, even if the process is killed.
+#[derive(Default)]
 pub(super) struct Routes {
-    _dns: Option<Resolver>,
+    device: String,
+    index: u32,
+    taken: Vec<(IpNet, IpAddr)>,
+    servers: Vec<IpAddr>,
+    dns: Mutex<Option<Resolver>>,
 }
 
 impl Routes {
     pub(super) fn install(config: &Config, device: &AsyncDevice) -> io::Result<Self> {
+        if provided(config).is_some() {
+            // Whoever opened the device also routes traffic into it.
+            return Ok(Self::default());
+        }
+        let device = name(device)?;
+        let mut taken = Vec::new();
         if config.auto_route {
             let gateways = [
                 config
@@ -88,30 +114,126 @@ impl Routes {
             ];
             for gateway in gateways.into_iter().flatten() {
                 for network in routed(config, gateway.is_ipv4()) {
-                    add_route(network, gateway).map_err(|error| {
+                    let result = if own_networks(config).any(|own| own == network) {
+                        // The kernel may route the network of the device by itself.
+                        add_route(network, gateway).or_else(|error| match error.kind() {
+                            io::ErrorKind::AlreadyExists => Ok(()),
+                            _ => Err(error),
+                        })
+                    } else {
+                        add_released_route(network, gateway)
+                    };
+                    result.map_err(|error| {
                         io::Error::new(error.kind(), format!("add route: {network}: {error}"))
                     })?;
+                    taken.push((network, gateway));
                 }
             }
         }
-        let dns = match config.dns_mode_or_default() {
-            "disabled" => None,
-            _ => Some(Resolver::register(&device.name()?, &config.dns_servers())?),
+        let servers = match config.dns_mode_or_default() {
+            "disabled" => Vec::new(),
+            _ => config.dns_servers(),
+        };
+        let dns = if servers.is_empty() {
+            None
+        } else {
+            Some(Resolver::register(&device, &servers)?)
         };
         flush_dns_cache();
-        Ok(Self { _dns: dns })
+        Ok(Self {
+            index: egress::interface_index(&device)?.get(),
+            device,
+            taken,
+            servers,
+            dns: Mutex::new(dns),
+        })
     }
 
+    /// Other programs may flush the routing table, and waking up or changing networks may rebuild
+    /// it. Without the routes, traffic would silently bypass the TUN.
     pub(super) async fn watch(&self) -> io::Result<()> {
-        Ok(())
+        let mut blocked = false;
+        loop {
+            tokio::time::sleep(CHECK_INTERVAL).await;
+            self.restore_routes(&mut blocked);
+            self.restore_resolver();
+        }
+    }
+
+    fn restore_routes(&self, blocked: &mut bool) {
+        if self.taken.is_empty() {
+            return;
+        }
+        let Ok(present) = egress::networks_through(self.index) else {
+            return;
+        };
+        let missing = self
+            .taken
+            .iter()
+            .filter(|(network, _)| !present.contains(network))
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            *blocked = false;
+            return;
+        }
+        let result = missing
+            .into_iter()
+            .map(|(network, gateway)| add_route(*network, *gateway))
+            .fold(Ok(()), Result::and);
+        match result {
+            Ok(()) => {
+                *blocked = false;
+                logging::print(
+                    LogLevel::Warning,
+                    "[TUN] routes were removed by another program, restored them",
+                );
+            }
+            // Report a lasting failure once instead of on every check.
+            Err(error) if !*blocked => {
+                *blocked = true;
+                logging::print(LogLevel::Error, &format!("[TUN] restore routes: {error}"));
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// The system forgets the resolver if its configuration service restarts.
+    fn restore_resolver(&self) {
+        let mut dns = self.dns.lock().unwrap();
+        if self.servers.is_empty() || dns.as_ref().is_some_and(Resolver::registered) {
+            return;
+        }
+        let lost = dns.take().is_some();
+        match Resolver::register(&self.device, &self.servers) {
+            Ok(resolver) => {
+                *dns = Some(resolver);
+                flush_dns_cache();
+                logging::print(LogLevel::Warning, "[TUN] restored the DNS server");
+            }
+            Err(error) if lost => {
+                logging::print(LogLevel::Error, &format!("[TUN] restore DNS: {error}"));
+            }
+            Err(_) => {}
+        }
     }
 }
 
 impl Drop for Routes {
     fn drop(&mut self) {
-        self._dns = None;
+        if self.taken.is_empty() && self.servers.is_empty() {
+            return;
+        }
+        *self.dns.get_mut().unwrap() = None;
         flush_dns_cache();
     }
+}
+
+fn own_networks(config: &Config) -> impl Iterator<Item = IpNet> {
+    let ipv4 = config.ipv4.iter().copied().map(IpNet::V4);
+    let ipv6 = config.ipv6.iter().copied().map(IpNet::V6);
+    ipv4.chain(ipv6)
+        .filter(|network| network.prefix_len() < network.max_prefix_len())
+        .map(|network| network.trunc())
 }
 
 /// The primary interface keeps its default route, more specific ones lead into the TUN.
@@ -123,33 +245,21 @@ fn routed(config: &Config, ipv4: bool) -> Vec<IpNet> {
     let mut networks = networks::routed(config, ipv4);
     if configured {
         // The kernel does not route the network of the device itself.
-        networks.extend(
-            config
-                .ipv4
-                .iter()
-                .filter(|network| ipv4 && network.prefix_len() < 32)
-                .map(|network| IpNet::V4(network.trunc())),
-        );
-    } else {
-        networks = networks
-            .into_iter()
-            .flat_map(|network| {
-                if network.prefix_len() == 0 {
-                    without_first(network)
-                } else {
-                    vec![network]
-                }
-            })
-            .collect();
+        networks.extend(own_networks(config).filter(|network| network.addr().is_ipv4() == ipv4));
     }
+    // Do not combine the networks again afterwards. That could bring back a default route, which
+    // conflicts with the one of the primary interface.
     IpNet::aggregate(&networks)
         .into_iter()
-        .filter(|network| network.prefix_len() > 0)
+        .flat_map(without_first)
         .collect()
 }
 
-/// Everything except the first eighth-bit network, `0.0.0.0/8` or `::/8`, which stays local.
+/// The network except the first eight-bit one, `0.0.0.0/8` or `::/8`, which stays local.
 fn without_first(network: IpNet) -> Vec<IpNet> {
+    if network.prefix_len() >= 8 || !network.network().is_unspecified() {
+        return vec![network];
+    }
     let mut rest = network;
     let mut networks = Vec::with_capacity(8);
     while rest.prefix_len() < 8 {
@@ -173,6 +283,21 @@ fn socket_address(address: IpAddr) -> Vec<u8> {
             data[..2].copy_from_slice(&[28, libc::AF_INET6 as u8]);
             data[8..24].copy_from_slice(&address.octets());
             data
+        }
+    }
+}
+
+/// Reloading the configuration may open the next device before the kernel removed the last one.
+fn add_released_route(network: IpNet, gateway: IpAddr) -> io::Result<()> {
+    let deadline = Instant::now() + RELEASE;
+    loop {
+        match add_route(network, gateway) {
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
         }
     }
 }
@@ -219,17 +344,23 @@ fn flush_dns_cache() {
 
 /// A resolver in the system's dynamic store. It disappears together with this session, even if
 /// the process is killed.
-struct Resolver(#[allow(dead_code, reason = "keeps the session open")] SCDynamicStore);
+struct Resolver {
+    store: SCDynamicStore,
+    key: String,
+}
 
-// SAFETY: the store is only created and released, and Core Foundation counts references
-// atomically.
+// SAFETY: a mutex guards every use of the store, which is not tied to a thread, and Core
+// Foundation counts references atomically.
 unsafe impl Send for Resolver {}
-unsafe impl Sync for Resolver {}
 
 impl Resolver {
+    fn registered(&self) -> bool {
+        self.store.get(self.key.as_str()).is_some()
+    }
+
     fn register(device: &str, servers: &[IpAddr]) -> io::Result<Self> {
         let failed = || io::Error::other("set DNS: the system refused the resolver");
-        let store = SCDynamicStoreBuilder::<()>::new(format!("oxidepath {device}"))
+        let store = SCDynamicStoreBuilder::<()>::new(format!("oxidepath {device}").as_str())
             .session_keys(true)
             .build()
             .ok_or_else(failed)?;
@@ -260,7 +391,7 @@ impl Resolver {
             uuid::Uuid::new_v4().simple()
         );
         if store.set_raw(key.as_str(), &settings) {
-            Ok(Self(store))
+            Ok(Self { store, key })
         } else {
             Err(failed())
         }
@@ -288,5 +419,25 @@ mod tests {
                 "1.0.0.0/8"
             ]
         );
+        for network in ["10.0.0.0/7", "0.0.0.0/8", "8000::/1"] {
+            let network: IpNet = network.parse().unwrap();
+            assert_eq!(without_first(network), [network]);
+        }
+    }
+
+    #[test]
+    fn two_halves_do_not_combine_into_a_default_route() {
+        let raw: super::super::RawTun = serde_json::from_value(serde_json::json!({
+            "enable": true,
+            "route-address": ["0.0.0.0/1", "128.0.0.0/1", "2000::/3"],
+        }))
+        .unwrap();
+        let config = raw.parse(&Default::default(), true).unwrap();
+        let ipv4 = routed(&config, true);
+        assert_eq!(ipv4.len(), 8);
+        assert!(ipv4.iter().all(|network| network.prefix_len() > 0));
+        let networks = routed(&config, false);
+        let networks = networks.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(networks, ["2000::/3", "fdfe:dcba:9876::/126"]);
     }
 }

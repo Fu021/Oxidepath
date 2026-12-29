@@ -16,6 +16,10 @@ fn unsupported() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "invalid argument")
 }
 
+pub(super) fn name(device: &AsyncDevice) -> io::Result<String> {
+    device.name()
+}
+
 pub(super) fn open(_: &Config, _: &str, _: u16) -> io::Result<AsyncDevice> {
     Err(unsupported())
 }

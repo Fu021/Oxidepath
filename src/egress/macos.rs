@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     ffi::CString,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -23,7 +24,7 @@ pub(super) fn mark(_: &SockRef<'_>, _: u32) -> io::Result<()> {
 pub(super) fn bind(socket: &SockRef<'_>, _: IpAddr, name: &str) -> io::Result<()> {
     let index = Some(interface_index(name)?);
     // A dual-stack socket only takes the IPv6 option, which covers mapped IPv4 targets as well.
-    if socket.domain()? == socket2::Domain::IPV6 {
+    if socket.local_addr()?.is_ipv6() {
         socket.bind_device_by_index_v6(index)
     } else {
         socket.bind_device_by_index_v4(index)
@@ -186,17 +187,35 @@ fn prefix(mask: &[u8]) -> Option<u8> {
 }
 
 pub(super) fn routes(tun: &str) -> io::Result<Vec<Route>> {
+    // Looking up a name lists all interfaces, so do it once for each.
+    let mut devices = HashMap::<u32, Option<Arc<str>>>::new();
     Ok(parse(&table()?)
         .into_iter()
         .filter_map(|entry| {
-            let device = interface_name(entry.index)?;
+            let device = devices
+                .entry(entry.index)
+                .or_insert_with(|| {
+                    interface_name(entry.index)
+                        .filter(|name| name != tun && !name.starts_with("lo"))
+                        .map(Arc::from)
+                })
+                .clone()?;
             // Scoped routes belong to an interface other than the primary one.
-            (device != tun && !device.starts_with("lo")).then(|| Route {
+            Some(Route {
                 network: entry.network,
-                device: Arc::from(device),
+                device,
                 metric: entry.scoped.into(),
             })
         })
+        .collect())
+}
+
+/// The networks that are routed through the interface.
+pub(crate) fn networks_through(index: u32) -> io::Result<Vec<IpNet>> {
+    Ok(parse(&table()?)
+        .into_iter()
+        .filter(|entry| entry.index == index)
+        .map(|entry| entry.network)
         .collect())
 }
 

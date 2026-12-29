@@ -11,6 +11,29 @@ pub(super) fn device_name(configured: &str) -> String {
 }
 
 #[cfg(not(target_os = "android"))]
+pub(super) fn name(device: &AsyncDevice) -> io::Result<String> {
+    device.name()
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn name(device: &AsyncDevice) -> io::Result<String> {
+    // SAFETY: all-zero is a valid value, and the kernel only writes the request in the call.
+    let request = unsafe {
+        let mut request: libc::ifreq = std::mem::zeroed();
+        let descriptor = std::os::fd::AsRawFd::as_raw_fd(device);
+        if libc::ioctl(descriptor, libc::TUNGETIFF as _, &raw mut request) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        request
+    };
+    let name = request.ifr_name.iter().map(|&byte| byte as u8);
+    Ok(
+        String::from_utf8_lossy(&name.take_while(|&byte| byte != 0).collect::<Vec<_>>())
+            .into_owned(),
+    )
+}
+
+#[cfg(not(target_os = "android"))]
 pub(super) fn open(config: &Config, name: &str, mtu: u16) -> io::Result<AsyncDevice> {
     let mut builder = tun_rs::DeviceBuilder::new().name(name).mtu(mtu);
     if let Some(first) = config.ipv4.first() {

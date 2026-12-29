@@ -5,7 +5,7 @@ use std::{io, ptr, time::Duration};
 use axum::serve::Listener;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
-    Foundation::LocalFree,
+    Foundation::{ERROR_NO_DATA, LocalFree},
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
         PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
@@ -87,17 +87,21 @@ impl Pipe {
         }
     }
 
-    async fn connection(&mut self) -> io::Result<NamedPipeServer> {
+    /// The next client, or nothing if it left before it was accepted.
+    async fn connection(&mut self) -> io::Result<Option<NamedPipeServer>> {
         // Dropping this future while it waits keeps the instance for the next call.
         if self.next.is_none() {
             self.next = Some(self.instance(false)?);
         }
         let connected = self.next.as_ref().unwrap().connect().await;
         let server = self.next.take().unwrap();
-        connected?;
         // Clients must always find an instance to connect to.
         self.next = self.instance(false).ok();
-        Ok(server)
+        match connected {
+            Ok(()) => Ok(Some(server)),
+            Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -108,7 +112,8 @@ impl Listener for Pipe {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
             match self.connection().await {
-                Ok(server) => return (server, self.path.clone()),
+                Ok(Some(server)) => return (server, self.path.clone()),
+                Ok(None) => {}
                 Err(error) => {
                     logging::print(
                         LogLevel::Error,

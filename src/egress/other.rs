@@ -15,18 +15,29 @@ pub(super) fn mark(_: &SockRef<'_>, _: u32) -> io::Result<()> {
 /// These systems cannot tie a socket to a device, so like mihomo it leaves from an address of the
 /// device instead. UDP sockets are already bound by [`super::udp_address`].
 pub(super) fn bind(socket: &SockRef<'_>, address: IpAddr, name: &str) -> io::Result<()> {
-    let local = local_address(name, address.is_ipv6())?;
+    let local = local_address(name, address)?;
     if socket.r#type()? == Type::STREAM {
         socket.bind(&std::net::SocketAddr::new(local, 0).into())?;
     }
     Ok(())
 }
 
-pub(super) fn local_address(name: &str, ipv6: bool) -> io::Result<IpAddr> {
-    interface_networks()
+/// The address of the device in the network of the target, or else its first global one.
+pub(super) fn local_address(name: &str, target: IpAddr) -> io::Result<IpAddr> {
+    let networks = interface_networks()
         .into_iter()
-        .find(|(device, network)| device == name && network.addr().is_ipv6() == ipv6)
-        .map(|(_, network)| network.addr())
+        .filter(|(device, network)| device == name && network.addr().is_ipv6() == target.is_ipv6())
+        .map(|(_, network)| network)
+        .collect::<Vec<_>>();
+    let link_local = |address| match address {
+        IpAddr::V4(address) => std::net::Ipv4Addr::is_link_local(&address),
+        IpAddr::V6(address) => std::net::Ipv6Addr::is_unicast_link_local(&address),
+    };
+    networks
+        .iter()
+        .find(|network| network.contains(&target))
+        .or_else(|| networks.iter().find(|network| !link_local(network.addr())))
+        .map(|network| network.addr())
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::AddrNotAvailable,

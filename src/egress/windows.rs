@@ -125,7 +125,7 @@ pub(super) fn bind(socket: &SockRef<'_>, address: IpAddr, name: &str) -> io::Res
     if address.is_ipv4() { ipv4 } else { ipv6 }
 }
 
-pub(crate) fn from_sockaddr(address: &SOCKADDR_INET) -> Option<IpAddr> {
+fn from_sockaddr(address: &SOCKADDR_INET) -> Option<IpAddr> {
     // SAFETY: the family says which member of the union is set, and all bits are valid addresses.
     unsafe {
         match address.si_family {
@@ -138,7 +138,7 @@ pub(crate) fn from_sockaddr(address: &SOCKADDR_INET) -> Option<IpAddr> {
     }
 }
 
-pub(crate) fn forward_table() -> io::Result<Vec<MIB_IPFORWARD_ROW2>> {
+fn forward_table() -> io::Result<Vec<MIB_IPFORWARD_ROW2>> {
     let mut table = ptr::null_mut();
     // SAFETY: on success the call returns a table with `NumEntries` rows, which is copied before
     // it is released.
@@ -227,6 +227,37 @@ pub(super) fn routes(tun: &str) -> io::Result<Vec<Route>> {
         });
     }
     Ok(routes)
+}
+
+/// The networks that are routed into the interface with this index.
+pub(crate) fn networks_through(index: u32) -> io::Result<Vec<IpNet>> {
+    Ok(forward_table()?
+        .iter()
+        .filter(|row| row.InterfaceIndex == index)
+        .filter_map(|row| {
+            let address = from_sockaddr(&row.DestinationPrefix.Prefix)?;
+            IpNet::new(address, row.DestinationPrefix.PrefixLength).ok()
+        })
+        .collect())
+}
+
+/// A default route of a connected adapter that belongs to no VPN.
+pub(crate) struct Uplink {
+    pub(crate) device: Arc<str>,
+    pub(crate) ipv6: bool,
+    pub(crate) metric: u32,
+}
+
+pub(crate) fn uplinks(tun: &str) -> io::Result<Vec<Uplink>> {
+    Ok(routes(tun)?
+        .into_iter()
+        .filter(|route| route.network.prefix_len() == 0)
+        .map(|route| Uplink {
+            ipv6: route.network.addr().is_ipv6(),
+            device: route.device,
+            metric: route.metric,
+        })
+        .collect())
 }
 
 /// Calls `visit` for every network adapter.
@@ -337,6 +368,9 @@ mod tests {
         for route in &routes {
             interface_index(&route.device).unwrap();
         }
+        assert!(!uplinks("oxidepath-test").unwrap().is_empty());
+        let index = interface_index(&routes[0].device).unwrap();
+        assert!(!networks_through(index).unwrap().is_empty());
         let networks = interface_networks();
         assert!(
             networks

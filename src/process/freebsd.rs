@@ -21,7 +21,8 @@ pub(super) fn find(network: Network, source: SocketAddr) -> Result<Owner, String
         Network::Udp => (c"net.inet.udp.pcblist", UDP_ENTRY, 0),
     };
     let read = |name| sysctl(name).map_err(|error| go_errno(&error));
-    let socket = socket(&read(list)?, size, offset, source).ok_or("process not found")?;
+    let udp = network == Network::Udp;
+    let socket = socket(&read(list)?, size, offset, source, udp).ok_or("process not found")?;
     let files = read(c"kern.file")?;
     let pid = files
         .chunks_exact(FILE)
@@ -32,24 +33,39 @@ pub(super) fn find(network: Network, source: SocketAddr) -> Result<Owner, String
     Ok(Owner::at(path))
 }
 
-/// The kernel address of the socket bound to `source`.
-fn socket(list: &[u8], size: usize, offset: usize, source: SocketAddr) -> Option<[u8; 8]> {
+/// The kernel address of the socket bound to `source`. An unconnected UDP socket is bound to no
+/// particular address.
+fn socket(
+    list: &[u8],
+    size: usize,
+    offset: usize,
+    source: SocketAddr,
+    udp: bool,
+) -> Option<[u8; 8]> {
     let ip = source.ip().to_canonical();
-    list.get(HEADER..)?
-        .chunks_exact(size)
-        .map(|entry| &entry[offset..])
-        .filter(|entry| u16::from_be_bytes([entry[254], entry[255]]) == source.port())
-        .find(|entry| {
-            let flags = entry[392];
-            if ip.is_ipv4() && flags & 1 != 0 {
-                ip == IpAddr::from(<[u8; 4]>::try_from(&entry[284..288]).unwrap())
-            } else if ip.is_ipv6() && flags & 2 != 0 {
-                ip == IpAddr::from(<[u8; 16]>::try_from(&entry[272..288]).unwrap())
-            } else {
-                false
-            }
-        })
-        .map(|entry| entry[16..24].try_into().unwrap())
+    let mut unspecified = None;
+    for entry in list.get(HEADER..)?.chunks_exact(size) {
+        let entry = &entry[offset..];
+        if u16::from_be_bytes([entry[254], entry[255]]) != source.port() {
+            continue;
+        }
+        let flags = entry[392];
+        let local = if ip.is_ipv4() && flags & 1 != 0 {
+            IpAddr::from(<[u8; 4]>::try_from(&entry[284..288]).unwrap())
+        } else if ip.is_ipv6() && flags & 2 != 0 {
+            IpAddr::from(<[u8; 16]>::try_from(&entry[272..288]).unwrap())
+        } else {
+            continue;
+        };
+        let socket = entry[16..24].try_into().unwrap();
+        if local == ip {
+            return Some(socket);
+        }
+        if udp && local.is_unspecified() {
+            unspecified = Some(socket);
+        }
+    }
+    unspecified
 }
 
 fn sysctl(name: &CStr) -> io::Result<Vec<u8>> {

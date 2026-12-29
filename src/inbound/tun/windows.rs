@@ -1,9 +1,10 @@
 use std::{
+    collections::HashSet,
     io::{self, Write},
     net::IpAddr,
     os::windows::{fs::OpenOptionsExt, process::CommandExt},
     process::Command,
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -14,9 +15,10 @@ use windows_sys::{
         Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS},
         NetworkManagement::{
             IpHelper::{
-                ConvertInterfaceLuidToGuid, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
-                DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
-                DNS_SETTING_NAMESERVER, DNS_SETTING_REGISTRATION_ENABLED, GetIpInterfaceEntry,
+                ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
+                CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS,
+                DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
+                DNS_SETTING_REGISTRATION_ENABLED, GetIpInterfaceEntry, GetUnicastIpAddressEntry,
                 InitializeIpForwardEntry, InitializeIpInterfaceEntry,
                 InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
                 MIB_UNICASTIPADDRESS_ROW, SetIpInterfaceEntry,
@@ -38,13 +40,15 @@ use windows_sys::{
 use super::{Config, networks};
 use crate::{
     config::LogLevel,
-    egress::{check, wide},
+    egress::{self, check, wide},
     logging,
 };
 
 mod firewall;
 
-const ATTEMPTS: usize = 3;
+const CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const LIBRARY: &str = "wintun.dll";
+const LIBRARY_DIRECTORY: &str = "oxidepath-wintun-";
 
 /// The signed driver library from wintun.net, see `wintun/LICENSE.txt`.
 #[cfg(target_arch = "x86")]
@@ -66,13 +70,41 @@ struct Library {
     _directory: tempfile::TempDir,
 }
 
+/// A process cannot delete the library that it has loaded, so the next one does.
+fn remove_old_libraries() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let named = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(LIBRARY_DIRECTORY));
+        // Another process may be about to load a library that it just wrote.
+        let old = entry.metadata().is_ok_and(|metadata| {
+            metadata.is_dir()
+                && metadata
+                    .modified()
+                    .is_ok_and(|time| time.elapsed().is_ok_and(|age| age.as_secs() > 60))
+        });
+        if named && old {
+            // Both fail while another process uses the library.
+            let _ = std::fs::remove_file(entry.path().join(LIBRARY));
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
+}
+
 fn library() -> io::Result<&'static Library> {
-    static LIBRARY: OnceLock<Library> = OnceLock::new();
-    if let Some(library) = LIBRARY.get() {
+    static LOADED: OnceLock<Library> = OnceLock::new();
+    if let Some(library) = LOADED.get() {
         return Ok(library);
     }
-    let directory = tempfile::Builder::new().prefix("oxidepath-").tempdir()?;
-    let path = directory.path().join("wintun.dll");
+    remove_old_libraries();
+    let directory = tempfile::Builder::new()
+        .prefix(LIBRARY_DIRECTORY)
+        .tempdir()?;
+    let path = directory.path().join(LIBRARY);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -92,11 +124,15 @@ fn library() -> io::Result<&'static Library> {
         .into_os_string()
         .into_string()
         .map_err(|_| io::Error::other("the temporary directory has an invalid name"))?;
-    Ok(LIBRARY.get_or_init(|| Library {
+    Ok(LOADED.get_or_init(|| Library {
         path,
         _file: file,
         _directory: directory,
     }))
+}
+
+pub(super) fn name(device: &AsyncDevice) -> io::Result<String> {
+    device.name()
 }
 
 pub(super) fn open(config: &Config, name: &str, mtu: u16) -> io::Result<AsyncDevice> {
@@ -109,34 +145,18 @@ pub(super) fn open(config: &Config, name: &str, mtu: u16) -> io::Result<AsyncDev
     let library = library()?;
     // Windows keeps its network profile for an adapter with the same identifier.
     let identifier = u128::from_be_bytes(*md5::compute(format!("oxidepath{name}")));
-    let mut attempt = 1;
-    let device = loop {
-        let started = Instant::now();
-        let error = match DeviceBuilder::new()
-            .name(name)
-            .description("Oxidepath")
-            .device_guid(identifier)
-            .wintun_file(library.path.clone())
-            .ring_capacity(0x80_0000)
-            .build_async()
-        {
-            Ok(device) => break device,
-            Err(error) => error,
-        };
-        // Like mihomo, only retry when the driver timed out, as it does right after a boot.
-        if attempt == ATTEMPTS || started.elapsed() < Duration::from_secs(1) {
-            return Err(error);
-        }
-        logging::print(
-            LogLevel::Warning,
-            &format!("Start Tun interface timeout: {error} [retrying {attempt}/{ATTEMPTS}]"),
-        );
-        attempt += 1;
-    };
+    // The builder itself retries, which a driver needs that times out right after a boot.
+    let device = DeviceBuilder::new()
+        .name(name)
+        .description("Oxidepath")
+        .device_guid(identifier)
+        .wintun_file(library.path.clone())
+        .ring_capacity(0x80_0000)
+        .build_async()?;
     let luid = device.if_luid()?;
     let networks = config.ipv4.iter().copied().map(IpNet::V4);
     for network in networks.chain(config.ipv6.iter().copied().map(IpNet::V6)) {
-        add_address(luid, network).map_err(|error| {
+        add_released_address(luid, network).map_err(|error| {
             io::Error::new(error.kind(), format!("set address {network}: {error}"))
         })?;
     }
@@ -179,18 +199,78 @@ fn sockaddr(address: IpAddr) -> SOCKADDR_INET {
 fn add_address(luid: NET_LUID_LH, network: IpNet) -> io::Result<()> {
     let mut row = MIB_UNICASTIPADDRESS_ROW::default();
     // SAFETY: the call fills in the row, which stays valid for the second call.
-    let code = unsafe {
+    check(unsafe {
         InitializeUnicastIpAddressEntry(&mut row);
         row.InterfaceLuid = luid;
         row.Address = sockaddr(network.addr());
         row.OnLinkPrefixLength = network.prefix_len();
         row.DadState = IpDadStatePreferred;
         CreateUnicastIpAddressEntry(&row)
-    };
-    match code {
-        ERROR_OBJECT_ALREADY_EXISTS => Ok(()),
-        code => check(code),
+    })
+}
+
+/// Waits for an adapter that was just closed to give up the address.
+fn add_released_address(luid: NET_LUID_LH, network: IpNet) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match add_address(luid, network) {
+            Err(error) if is(&error, ERROR_OBJECT_ALREADY_EXISTS) => {
+                if has_address(luid, network.addr())? {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
     }
+}
+
+fn has_address(luid: NET_LUID_LH, address: IpAddr) -> io::Result<bool> {
+    let mut row = MIB_UNICASTIPADDRESS_ROW {
+        Address: sockaddr(address),
+        InterfaceLuid: luid,
+        ..Default::default()
+    };
+    // SAFETY: the row selects the address and receives its settings.
+    match unsafe { GetUnicastIpAddressEntry(&mut row) } {
+        ERROR_NOT_FOUND => Ok(false),
+        code => check(code).map(|()| true),
+    }
+}
+
+fn is(error: &io::Error, code: u32) -> bool {
+    error.raw_os_error() == Some(code as i32)
+}
+
+/// The settings of an interface for one address family.
+fn interface(luid: NET_LUID_LH, ipv6: bool) -> io::Result<MIB_IPINTERFACE_ROW> {
+    let mut row = MIB_IPINTERFACE_ROW::default();
+    // SAFETY: the row selects the interface and receives its settings.
+    check(unsafe {
+        InitializeIpInterfaceEntry(&mut row);
+        row.Family = if ipv6 { AF_INET6 } else { AF_INET };
+        row.InterfaceLuid = luid;
+        GetIpInterfaceEntry(&mut row)
+    })?;
+    Ok(row)
+}
+
+fn set_interface(mut row: MIB_IPINTERFACE_ROW) -> io::Result<()> {
+    // Windows refuses the value it reports itself.
+    row.SitePrefixLength = 0;
+    // SAFETY: the row is a live copy of the current settings with some changes.
+    check(unsafe { SetIpInterfaceEntry(&mut row) })
+}
+
+/// Makes the routes of the TUN win over those of other interfaces.
+fn prefer(row: &mut MIB_IPINTERFACE_ROW) {
+    row.UseAutomaticMetric = false;
+    row.Metric = 0;
+    // Another program may have told Windows to ignore default routes on this interface.
+    row.DisableDefaultRoutes = false;
 }
 
 fn configure_interface(
@@ -199,40 +279,27 @@ fn configure_interface(
     mtu: u16,
     auto_route: bool,
 ) -> io::Result<()> {
-    let family = if ipv6 { AF_INET6 } else { AF_INET };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let mut row = MIB_IPINTERFACE_ROW::default();
-        // SAFETY: the row selects the interface, and receives and then carries its settings.
-        let code = unsafe {
-            InitializeIpInterfaceEntry(&mut row);
-            row.Family = family;
-            row.InterfaceLuid = luid;
-            match GetIpInterfaceEntry(&mut row) {
-                0 => {
-                    row.ForwardingEnabled |= !ipv6;
-                    row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
-                    row.DadTransmits = 0;
-                    row.ManagedAddressConfigurationSupported = false;
-                    row.OtherStatefulConfigurationSupported = false;
-                    row.NlMtu = mtu.into();
-                    if auto_route {
-                        row.UseAutomaticMetric = false;
-                        row.Metric = 0;
-                    }
-                    // Windows refuses the value it reports itself.
-                    row.SitePrefixLength = 0;
-                    SetIpInterfaceEntry(&mut row)
-                }
-                code => code,
+        let result = interface(luid, ipv6).and_then(|mut row| {
+            row.ForwardingEnabled |= !ipv6;
+            row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
+            row.DadTransmits = 0;
+            row.ManagedAddressConfigurationSupported = false;
+            row.OtherStatefulConfigurationSupported = false;
+            row.NlMtu = mtu.into();
+            if auto_route {
+                prefer(&mut row);
             }
-        };
-        // The address family attaches to a new adapter with some delay.
-        if code == ERROR_NOT_FOUND && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
+            set_interface(row)
+        });
+        match result {
+            // The address family attaches to a new adapter with some delay.
+            Err(error) if is(&error, ERROR_NOT_FOUND) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
         }
-        return check(code);
     }
 }
 
@@ -313,21 +380,61 @@ fn flush_dns_cache() {
     }
 }
 
+/// Tells about a repair or its failure once, until a check finds everything in order again.
+#[derive(Default)]
+struct Report {
+    repaired: bool,
+    failed: bool,
+}
+
+impl Report {
+    /// `result` says whether anything had to be repaired.
+    fn update(&mut self, subject: &str, result: io::Result<bool>) {
+        match result {
+            Ok(false) => *self = Self::default(),
+            Ok(true) => {
+                if !self.repaired {
+                    logging::print(
+                        LogLevel::Warning,
+                        &format!("[TUN] another program changed the {subject}, restored it"),
+                    );
+                }
+                self.repaired = true;
+                self.failed = false;
+            }
+            Err(error) => {
+                if !self.failed {
+                    logging::print(
+                        LogLevel::Error,
+                        &format!("[TUN] restore the {subject}: {error}"),
+                    );
+                }
+                self.failed = true;
+            }
+        }
+    }
+}
+
 /// The routes leave with the adapter, the packet filters with their session.
+#[derive(Default)]
 pub(super) struct Routes {
-    auto_route: bool,
+    device: String,
+    luid: NET_LUID_LH,
+    index: u32,
+    addresses: Vec<IpNet>,
+    taken: Vec<(IpNet, IpAddr)>,
+    /// The interfaces, with their address family, that sent from addresses of others before.
+    weak: Mutex<Vec<(NET_LUID_LH, bool)>>,
     _filters: Option<firewall::Filters>,
 }
 
 impl Routes {
     pub(super) fn install(config: &Config, device: &AsyncDevice) -> io::Result<Self> {
         if !config.auto_route {
-            return Ok(Self {
-                auto_route: false,
-                _filters: None,
-            });
+            return Ok(Self::default());
         }
         let luid = device.if_luid()?;
+        let mut taken = Vec::new();
         let gateways = [
             config.ipv4.first().copied().map(IpNet::V4),
             config.ipv6.first().copied().map(IpNet::V6),
@@ -339,6 +446,7 @@ impl Routes {
                 add_route(luid, destination, gateway).map_err(|error| {
                     io::Error::new(error.kind(), format!("add route {destination}: {error}"))
                 })?;
+                taken.push((destination, gateway));
             }
         }
         flush_dns_cache();
@@ -346,20 +454,183 @@ impl Routes {
             .strict_route
             .then(|| firewall::Filters::install(config, device.if_index()?))
             .transpose()?;
+        let ipv4 = config.ipv4.iter().copied().map(IpNet::V4);
+        let ipv6 = config.ipv6.iter().copied().map(IpNet::V6);
         Ok(Self {
-            auto_route: true,
+            device: name(device)?,
+            luid,
+            index: device.if_index()?,
+            addresses: ipv4.chain(ipv6).collect(),
+            taken,
+            weak: Mutex::default(),
             _filters: filters,
         })
     }
 
+    /// Other programs may change the interface or the routing table. Without the routes, or if
+    /// Windows prefers others, traffic would silently bypass the TUN.
     pub(super) async fn watch(&self) -> io::Result<()> {
-        Ok(())
+        if self.taken.is_empty() {
+            return Ok(());
+        }
+        let mut addresses = Report::default();
+        let mut settings = Report::default();
+        let mut routes = Report::default();
+        let mut told = HashSet::new();
+        loop {
+            self.check_uplinks(&mut told);
+            tokio::time::sleep(CHECK_INTERVAL).await;
+            addresses.update("addresses of the interface", self.restore_addresses());
+            settings.update("settings of the interface", self.restore_settings());
+            // Removing an address also removes routes, so these come last.
+            routes.update("routing table", self.restore_routes());
+        }
     }
+
+    fn restore_addresses(&self) -> io::Result<bool> {
+        let mut changed = false;
+        for network in &self.addresses {
+            if !has_address(self.luid, network.addr())? {
+                add_address(self.luid, *network)?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    fn restore_settings(&self) -> io::Result<bool> {
+        let mut changed = false;
+        for ipv6 in [false, true] {
+            if !self.takes(ipv6) {
+                continue;
+            }
+            let mut row = interface(self.luid, ipv6)?;
+            if row.UseAutomaticMetric || row.Metric != 0 || row.DisableDefaultRoutes {
+                prefer(&mut row);
+                set_interface(row)?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    fn restore_routes(&self) -> io::Result<bool> {
+        let present = egress::networks_through(self.index)?;
+        let mut changed = false;
+        for (network, gateway) in &self.taken {
+            if !present.contains(network) {
+                add_route(self.luid, *network, *gateway)?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    fn takes(&self, ipv6: bool) -> bool {
+        self.taken
+            .iter()
+            .any(|(network, _)| network.addr().is_ipv6() == ipv6)
+    }
+
+    /// Looks for settings of the other interfaces that lead traffic around the TUN or the
+    /// connections of this program back into it. Each problem is told once.
+    fn check_uplinks(&self, told: &mut HashSet<String>) {
+        let mut tell = |level, message: String| {
+            if !told.contains(&message) {
+                logging::print(level, &message);
+                told.insert(message);
+            }
+        };
+        // Without a default route in the TUN, its routes are more specific than others.
+        let default = |ipv6| {
+            self.taken
+                .iter()
+                .any(|(network, _)| network.prefix_len() == 0 && network.addr().is_ipv6() == ipv6)
+        };
+        for uplink in egress::uplinks(&self.device).unwrap_or_default() {
+            let (device, ipv6) = (&uplink.device, uplink.ipv6);
+            if !self.takes(ipv6) {
+                continue;
+            }
+            let family = if ipv6 { "IPv6" } else { "IPv4" };
+            if uplink.metric == 0 && default(ipv6) {
+                tell(
+                    LogLevel::Warning,
+                    format!(
+                        "[TUN] the {family} default route of {device} has metric 0, traffic may \
+                         bypass the TUN; use an automatic metric for that interface"
+                    ),
+                );
+            }
+            // The interface may disappear at any time.
+            let Ok(row) = luid(device).and_then(|luid| interface(luid, ipv6)) else {
+                continue;
+            };
+            if row.ForwardingEnabled {
+                tell(
+                    LogLevel::Warning,
+                    format!(
+                        "[TUN] {family} forwarding is enabled on {device}, connections of this \
+                         program may not leave through it"
+                    ),
+                );
+            }
+            if row.WeakHostSend {
+                match set_weak_host_send(row.InterfaceLuid, ipv6, false) {
+                    Ok(()) => {
+                        self.remember_weak(row.InterfaceLuid, ipv6);
+                        tell(
+                            LogLevel::Warning,
+                            format!(
+                                "[TUN] disabled {family} weak host send on {device}, which would \
+                                 lead connections of this program back into the TUN"
+                            ),
+                        );
+                    }
+                    Err(error) => tell(
+                        LogLevel::Error,
+                        format!("[TUN] disable {family} weak host send on {device}: {error}"),
+                    ),
+                }
+            }
+        }
+    }
+
+    fn remember_weak(&self, luid: NET_LUID_LH, ipv6: bool) {
+        let mut weak = self.weak.lock().unwrap();
+        // SAFETY: every bit pattern is a valid number.
+        let value = |luid: &NET_LUID_LH| unsafe { luid.Value };
+        if !weak
+            .iter()
+            .any(|(known, family)| value(known) == value(&luid) && *family == ipv6)
+        {
+            weak.push((luid, ipv6));
+        }
+    }
+}
+
+fn luid(name: &str) -> io::Result<NET_LUID_LH> {
+    let name = wide(name);
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: the name is NUL-terminated, and the result is written to a live variable.
+    check(unsafe { ConvertInterfaceAliasToLuid(name.as_ptr(), &mut luid) })?;
+    Ok(luid)
+}
+
+/// Whether an interface sends packets that carry the address of another interface.
+fn set_weak_host_send(luid: NET_LUID_LH, ipv6: bool, enabled: bool) -> io::Result<()> {
+    let mut row = interface(luid, ipv6)?;
+    row.WeakHostSend = enabled;
+    set_interface(row)
 }
 
 impl Drop for Routes {
     fn drop(&mut self) {
-        if self.auto_route {
+        for (luid, ipv6) in self.weak.get_mut().unwrap().drain(..) {
+            // The interface may be gone.
+            let _ = set_weak_host_send(luid, ipv6, true);
+        }
+        if !self.taken.is_empty() {
             flush_dns_cache();
         }
     }

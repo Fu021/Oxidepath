@@ -22,11 +22,24 @@ const RESPONSE: usize = 72;
 
 pub(super) fn find(network: Network, source: SocketAddr) -> Result<Owner, String> {
     let (uid, inode) = socket_owner(network, source).map_err(|error| go_errno(&error))?;
-    let path = process_path(inode, uid)?;
+    // The owner is still good for UID rules if the program cannot be found.
+    let path = process_path(inode, uid).unwrap_or_else(|error| {
+        crate::logging::log(crate::config::LogLevel::Debug, || {
+            format!("[Process] find process error for {source}: {error}")
+        });
+        String::new()
+    });
+    #[cfg(not(target_os = "android"))]
+    let name_override = None;
+    // Apps all run the same program, so rules match their package instead.
+    #[cfg(target_os = "android")]
+    let name_override = crate::packages::Packages::load()
+        .ok()
+        .and_then(|packages| packages.name(uid).map(|name| name.to_owned().into()));
     Ok(Owner {
         uid,
         path,
-        name_override: None,
+        name_override,
     })
 }
 
@@ -34,11 +47,29 @@ pub(super) fn find(network: Network, source: SocketAddr) -> Result<Owner, String
 /// mihomo, the last socket reported is used when none matches exactly.
 fn socket_owner(network: Network, source: SocketAddr) -> io::Result<(u32, u32)> {
     let ip = source.ip().to_canonical();
-    let family = if ip.is_ipv4() {
+    let own = if ip.is_ipv4() {
         libc_family::AF_INET
     } else {
         libc_family::AF_INET6
     };
+    let found = dump_owner(network, ip, source.port(), own)?;
+    let exact = found.is_some_and(|(_, exact)| exact);
+    if !exact && ip.is_ipv4() {
+        // A dual-stack socket counts as IPv6 even when it talks to an IPv4 address.
+        let mapped = dump_owner(network, ip, source.port(), libc_family::AF_INET6)?;
+        if let Some((entry, true)) = mapped {
+            return Ok(entry);
+        }
+    }
+    found
+        .map(|(entry, _)| entry)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "process not found"))
+}
+
+type Found = Option<((u32, u32), bool)>;
+
+/// The owner of a socket of one address family, and whether its address matched exactly.
+fn dump_owner(network: Network, ip: IpAddr, port: u16, family: u8) -> io::Result<Found> {
     let protocol = match network {
         Network::Tcp => 6,
         Network::Udp => 17,
@@ -50,11 +81,14 @@ fn socket_owner(network: Network, source: SocketAddr) -> io::Result<(u32, u32)> 
     request.extend_from_slice(&[0; 8]);
     request.extend_from_slice(&[family, protocol, 0, 0]);
     request.extend_from_slice(&u32::MAX.to_ne_bytes());
-    request.extend_from_slice(&source.port().to_be_bytes());
+    request.extend_from_slice(&port.to_be_bytes());
     request.extend_from_slice(&[0; 2]);
     let mut address = [0; 16];
     match ip {
-        IpAddr::V4(ip) => address[..4].copy_from_slice(&ip.octets()),
+        IpAddr::V4(ip) if family == libc_family::AF_INET => {
+            address[..4].copy_from_slice(&ip.octets());
+        }
+        IpAddr::V4(ip) => address.copy_from_slice(&ip.to_ipv6_mapped().octets()),
         IpAddr::V6(ip) => address.copy_from_slice(&ip.octets()),
     }
     request.extend_from_slice(&address);
@@ -90,21 +124,22 @@ fn socket_owner(network: Network, source: SocketAddr) -> io::Result<(u32, u32)> 
             let length = u32::from_ne_bytes(messages[..4].try_into().unwrap()) as usize;
             let kind = u16::from_ne_bytes(messages[4..6].try_into().unwrap());
             if length < HEADER || length > messages.len() {
-                return finish(found);
+                return Ok(found);
             }
             match kind {
-                NLMSG_DONE => return finish(found),
+                NLMSG_DONE => return Ok(found),
                 NLMSG_ERROR => return Err(io::Error::other("inet_diag request failed")),
                 _ => {}
             }
             let data = &messages[HEADER..length];
-            if data.len() >= RESPONSE {
+            // Connections in TIME-WAIT have no owner any more.
+            if data.len() >= RESPONSE && data[68..72] != [0; 4] {
                 let field = |offset: usize| {
                     u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap())
                 };
                 let entry = (field(64), field(68));
                 if found.is_none_or(|(_, exact)| !exact) {
-                    let port = u16::from_be_bytes([data[4], data[5]]);
+                    let local_port = u16::from_be_bytes([data[4], data[5]]);
                     let local = match data[0] {
                         libc_family::AF_INET => {
                             Some(IpAddr::from(<[u8; 4]>::try_from(&data[8..12]).unwrap()))
@@ -115,19 +150,13 @@ fn socket_owner(network: Network, source: SocketAddr) -> io::Result<(u32, u32)> 
                         ),
                         _ => None,
                     };
-                    let exact = port == source.port() && local == Some(ip);
+                    let exact = local_port == port && local == Some(ip);
                     found = Some((entry, exact));
                 }
             }
             messages = &messages[length.next_multiple_of(4).min(messages.len())..];
         }
     }
-}
-
-fn finish(found: Option<((u32, u32), bool)>) -> io::Result<(u32, u32)> {
-    found
-        .map(|(entry, _)| entry)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "process not found"))
 }
 
 fn process_path(inode: u32, uid: u32) -> Result<String, String> {

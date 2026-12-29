@@ -20,6 +20,37 @@ pub(crate) fn interface_networks() -> Vec<(String, ipnet::IpNet)> {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn read_mask(mask: *const libc::sockaddr, _: IpAddr) -> Option<IpAddr> {
+        unsafe { read(mask) }
+    }
+    /// BSD 会截掉掩码末尾的零字节，长度以 `sa_len` 为准，地址族也可能为空。
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    unsafe fn read_mask(mask: *const libc::sockaddr, address: IpAddr) -> Option<IpAddr> {
+        if mask.is_null() {
+            return None;
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(mask.cast::<u8>(), usize::from((*mask).sa_len)) };
+        let copy = |target: &mut [u8], offset: usize| {
+            let bytes = bytes.get(offset..).unwrap_or_default();
+            let length = bytes.len().min(target.len());
+            target[..length].copy_from_slice(&bytes[..length]);
+        };
+        Some(match address {
+            IpAddr::V4(_) => {
+                let mut mask = [0; 4];
+                copy(&mut mask, 4);
+                mask.into()
+            }
+            IpAddr::V6(_) => {
+                let mut mask = [0; 16];
+                copy(&mut mask, 8);
+                mask.into()
+            }
+        })
+    }
+
     let mut list = ptr::null_mut();
     // SAFETY: getifaddrs 成功时返回的链表由 freeifaddrs 释放。
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
@@ -34,11 +65,12 @@ pub(crate) fn interface_networks() -> Vec<(String, ipnet::IpNet)> {
         if entry.ifa_flags & libc::IFF_UP as libc::c_uint == 0 {
             continue;
         }
-        // SAFETY: 两个指针由 getifaddrs 填写，可能为空。
-        let (address, mask) = unsafe { (read(entry.ifa_addr), read(entry.ifa_netmask)) };
-        let Some(address) = address else {
+        // SAFETY: 指针由 getifaddrs 填写，可能为空。
+        let Some(address) = (unsafe { read(entry.ifa_addr) }) else {
             continue;
         };
+        // SAFETY: 同上。
+        let mask = unsafe { read_mask(entry.ifa_netmask, address) };
         let network = mask
             .and_then(|mask| ipnet::IpNet::with_netmask(address, mask).ok())
             .unwrap_or_else(|| address.into());
