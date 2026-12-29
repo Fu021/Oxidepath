@@ -1,0 +1,72 @@
+name: Platforms
+
+# Linux 以外的系统和其他架构。check 只做类型检查，适合改动平台代码时快速发现编译错误。
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: JSON list of Rust targets to type-check
+        default: >-
+          ["x86_64-pc-windows-gnu","aarch64-apple-darwin","x86_64-unknown-freebsd","aarch64-linux-android",
+          "x86_64-unknown-linux-musl","armv7-unknown-linux-musleabihf","armv5te-unknown-linux-musleabi","mips-unknown-linux-musl","s390x-unknown-linux-gnu"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  check:
+    name: Check ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: platform-check-v1-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**') }}
+          restore-keys: |
+            platform-check-v1-${{ matrix.target }}-
+      - name: Install Rust and the cross compiler
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --component clippy,rust-src
+          rustup target add --toolchain 1.95.0 "$TARGET" || echo "no prebuilt std"
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+          pip install --break-system-packages ziglang==0.17.1 cargo-zigbuild
+      - name: Check
+        env:
+          TARGET: ${{ matrix.target }}
+          RUSTUP_TOOLCHAIN: 1.95.0
+        run: |
+          std=()
+          # 没有预编译标准库的目标随项目一起编译标准库。
+          if ! rustup target list --installed | grep -qx "$TARGET"; then
+            std=(-Zbuild-std=std,panic_abort); export RUSTC_BOOTSTRAP=1
+          fi
+          cargo zigbuild --help > /dev/null
+          case "$TARGET" in
+            *-android*)
+              export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+              bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+              clang="${TARGET/armv7-/armv7a-}21-clang"
+              name=${TARGET//-/_}
+              export "CC_$name=$bin/$clang" "AR_$name=$bin/llvm-ar" "CARGO_TARGET_${name^^}_LINKER=$bin/$clang"
+              cargo clippy --locked --keep-going --bin oxidepath --target "$TARGET" ;;
+            *) cargo-zigbuild clippy --locked --keep-going "${std[@]}" --bin oxidepath --target "$TARGET" ;;
+          esac
