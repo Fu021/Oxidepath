@@ -4,7 +4,10 @@ import time
 
 from controller_cases import request
 from dns_cases import LOOPBACK, TIMEOUT, dns_config, dns_query, dns_upstream, upstream_response
+from dns_upstream_route_cases import DnsConnectRelay
+from http_inbound_cases import forward_relay
 from reload_cases import available_ports
+from shadowsocks_cases import stream_origin, stream_probe, wait_for_stream
 from udp_cases import round_trip, udp_socket
 
 
@@ -121,4 +124,63 @@ def exercise_dns_direct(binary, running_service, check_config, echo_origin, prob
                     "proxy-dns": proxy_dns.queries[QUERY],
                     "upstreams": {name: server.queries[QUERY] - before[name] for name, server in servers.items()},
                 }
+    results.update(dialer_cases(binary, running_service, socks_address))
+    return results
+
+
+def dialer_cases(binary, running_service, socks_address):
+    # 三个上游都让节点可达，按实际查询次数区分，避免靠拨号超时判断。前置 HTTP 代理另记收到的主机名。
+    results = {}
+    relay_port, = available_ports(1)
+    relay_config = f"mixed-port: {relay_port}\nrules: ['MATCH,DIRECT']\n"
+    with (
+        dns_upstream(answer(LOOPBACK)) as primary,
+        dns_upstream(answer(LOOPBACK)) as direct,
+        dns_upstream(answer(LOOPBACK)) as node,
+        stream_origin() as ready_port,
+        stream_origin() as origin_port,
+        udp_socket(timeout=TIMEOUT) as datagram,
+        forward_relay(DnsConnectRelay) as front,
+        running_service(binary, relay_config, relay_port),
+    ):
+        wait_for_stream(relay_port, ready_port)
+        servers = {"primary": primary, "direct": direct, "proxy": node}
+        for label, via in (
+            ("tcp-direct", "DIRECT"), ("tcp-group", "Line"), ("tcp-named", "Named"),
+            ("tcp-hosts", "Line"), ("tcp-remote", "Remote"),
+            ("udp-direct", "DIRECT"), ("udp-group", "Line"), ("udp-named", "Named"),
+        ):
+            udp = label.startswith("udp-")
+            proxy_port, = available_ports(1)
+            proxies = [
+                {"name": "Relay", "type": "socks5" if udp else "http", "server": DOMAIN,
+                 "port": relay_port, "dialer-proxy": via, "udp": True},
+                {"name": "Named", "type": "direct"},
+                {"name": "Remote", "type": "http", "server": LOOPBACK, "port": front.server_address[1]},
+            ]
+            hosts = f"hosts: {{'{DOMAIN}': '{LOOPBACK}'}}\n" if label == "tcp-hosts" else ""
+            settings = f"  proxy-server-nameserver: ['{url(node)}']\n"
+            if label != "tcp-direct":
+                settings += f"  direct-nameserver: ['{url(direct)}']\n"
+            before = {name: server.queries[QUERY] for name, server in servers.items()}
+            with dns_config(primary, False, hosts=hosts, settings=settings) as (config, _):
+                config += (
+                    f"mixed-port: {proxy_port}\nproxies: {json.dumps(proxies)}\n"
+                    "proxy-groups: [{name: Line, type: select, proxies: [DIRECT]}]\n"
+                    f"rules: ['DST-PORT,{ready_port},DIRECT', 'MATCH,Relay']\n"
+                )
+                with running_service(binary, config, proxy_port):
+                    wait_for_stream(proxy_port, ready_port)
+                    if udp:
+                        address = socks_address(LOOPBACK, datagram.getsockname()[1])
+                        with udp_socket(timeout=TIMEOUT) as client:
+                            round_trip(client, proxy_port, datagram, address, address)
+                        forwarded = True
+                    else:
+                        forwarded = stream_probe(proxy_port, LOOPBACK, origin_port, b"node")
+            observed = {name: server.queries[QUERY] - before[name] for name, server in servers.items()}
+            observed["forwarded"] = forwarded
+            if via == "Remote":
+                observed["connect"] = list(front.requests.get(timeout=TIMEOUT))
+            results[f"dns-direct-dialer-{label}"] = observed
     return results

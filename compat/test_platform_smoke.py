@@ -1,7 +1,11 @@
 """测试平台冒烟脚本的子进程、网络快照和判定逻辑，不修改宿主网络。"""
 
+import concurrent.futures
 import io
+from pathlib import Path
 import subprocess
+import threading
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,6 +22,19 @@ class LifecycleTests(unittest.TestCase):
     def test_cannot_overwrite_a_live_process(self):
         with self.assertRaises(smoke.Failure):
             self.host.start()
+
+    def test_crash_is_not_a_successful_stop(self):
+        self.host.process.poll.return_value = -11
+        self.host.process.returncode = -11
+        with self.assertRaisesRegex(smoke.Failure, "exited before stop"):
+            self.host.stop(force=True)
+        self.host.process.kill.assert_not_called()
+        self.assertTrue(self.host.log.closed)
+
+    def test_unexpected_exit_code_during_normal_stop(self):
+        self.host.process.wait.return_value = 101
+        with patch.object(smoke, "WINDOWS", False):
+            self.assertEqual(self.host.stop(), "exit 101")
 
     def test_failed_windows_signal_reaps_process_and_fails_the_check(self):
         process = self.host.process
@@ -49,12 +66,178 @@ class CheckTests(unittest.TestCase):
     def test_failed_transfer_during_load_is_reported(self):
         worker = Mock()
         worker.large_download.return_value = "wrong payload"
-        with self.assertRaises(smoke.Failure):
+        with self.assertRaisesRegex(smoke.Failure, "download 1/12: .*wrong payload"):
             smoke.Smoke.load_worker(worker)
+
+    def test_failed_download_breaks_barrier_with_original_error(self):
+        server = Mock(ready=threading.Barrier(2, timeout=1), resume=threading.Event())
+        worker = concurrent.futures.Future()
+        worker.set_exception(ConnectionResetError("early close"))
+        with self.assertRaisesRegex(ConnectionResetError, "early close"):
+            smoke.Smoke.sample_load(Mock(), server, [worker], "load")
+        self.assertTrue(server.resume.is_set())
+
+    def test_concurrent_timeout_releases_transfers(self):
+        server = Mock(ready=threading.Barrier(2, timeout=0), resume=threading.Event())
+        with self.assertRaisesRegex(smoke.Failure, "tun.load: timed out"):
+            smoke.Smoke.sample_load(Mock(), server, [concurrent.futures.Future()], "tun.load")
+        self.assertTrue(server.resume.is_set())
 
     def test_both_programs_failing_is_still_a_failure(self):
         results = {"tun.dns.interface": "not configured", "load": "timed out"}
         self.assertEqual(len(smoke.compare(results, results)), 2)
+
+    def test_only_freebsd_i686_can_skip_process_lookup(self):
+        results = {"process": "unknown"}
+        with TemporaryDirectory() as root, patch.object(smoke, "FREEBSD", True):
+            program = Path(root) / "oxidepath"
+            for bits, machine, unsupported in [(1, 3, True), (2, 62, False), (2, 183, False), (1, 40, False)]:
+                with self.subTest(bits=bits, machine=machine):
+                    program.write_bytes(b"\x7fELF" + bytes([bits, 1]) + bytes(12) + bytes([machine, 0]))
+                    self.assertEqual(smoke.freebsd_i686(program), unsupported)
+                    with patch("builtins.print"):
+                        failures = smoke.compare(results, results, process_unsupported=smoke.freebsd_i686(program))
+                    self.assertEqual(bool(failures), not unsupported)
+        self.assertTrue(smoke.compare(results, results))
+
+    def test_freebsd_never_probes_the_external_destination(self):
+        host = Mock(remote=False, linux=False)
+        host.read_log.side_effect = ["old\n", "old\nStart TUN listening error: configure tun interface: invalid argument"]
+        with patch.object(smoke, "FREEBSD", True), patch("builtins.print"):
+            check = smoke.Smoke(host, Mock(), True, False)
+            check.network = Mock(side_effect=[set(), {"smoketun: flags"}, set()])
+            check.set_tun = Mock(return_value=204)
+            check.tun()
+        host.fetch.assert_not_called()
+        self.assertEqual(check.results["tun.unsupported"], "invalid argument")
+        self.assertEqual(check.results["tun.leftovers.disabled"], "clean")
+        self.assertEqual(check.results["tun.leftovers.unsupported"], ["smoketun: flags"])
+        self.assertTrue(smoke.compare(check.results, check.results))
+
+    def test_freebsd_rejects_wrong_or_stale_error(self):
+        check = smoke.Smoke(Mock(), Mock(), True, False)
+        previous = "Start TUN listening error: invalid argument"
+        check.host.read_log.return_value = previous + "\nStart TUN listening error: permission denied"
+        with patch.object(smoke.time, "monotonic", side_effect=[0, 6]):
+            self.assertNotEqual(check.unsupported_tun(len(previous)), "invalid argument")
+
+    def test_macos_checks_the_system_nameserver(self):
+        with patch.object(smoke, "MACOS", True), patch.object(smoke, "WINDOWS", False):
+            check = smoke.Smoke(Mock(remote=False), Mock(), True, False)
+            check.before = {"State:/Network/Service/sing-tun-old/DNS"}
+            check.macos_dns_services = Mock(return_value=check.before | {"State:/Network/Service/oxidepath-a/DNS"})
+            self.assertEqual(check.config()["tun"]["dns-mode"], "hijack")
+            check.host.shell.return_value = "  nameserver[0] : 198.18.0.2\n"
+            self.assertEqual(check.interface_dns(), "configured")
+            check.host.shell.assert_called_once_with("scutil --dns", required=True)
+            for services in [check.before, {"State:/Network/Service/oxidepath-a/DNS",
+                                             "State:/Network/Service/oxidepath-b/DNS"}]:
+                check.macos_dns_services.return_value = services
+                with patch.object(smoke.time, "monotonic", side_effect=[0, 11]):
+                    self.assertNotEqual(check.interface_dns(), "configured")
+            check.host.shell.return_value = "  nameserver[0] : 198.18.0.20\n"
+            with patch.object(smoke.time, "monotonic", side_effect=[0, 11]):
+                self.assertNotEqual(check.interface_dns(), "configured")
+            self.assertEqual(check.macos_dns_services.call_count, 3)
+
+    def test_macos_checks_each_new_dynamic_dns_service_even_if_the_resolver_is_gone(self):
+        check = smoke.Smoke(Mock(remote=False, linux=False), Mock(), True, False)
+        check.host.shell.return_value = "nameserver[0] : 192.0.2.53\n"
+        with patch.object(smoke, "MACOS", True), patch.object(smoke, "WINDOWS", False), \
+                patch.object(smoke.subprocess, "run") as scutil:
+            scutil.return_value.stdout = b"  subKey [0] = State:/Network/Service/sing-tun-old/DNS\n"
+            check.before = check.network()
+            scutil.return_value.stdout += b"  subKey [1] = State:/Network/Service/wifi/DNS\n"
+            self.assertEqual(check.leftovers(wait=0), "clean")
+            keys = ["State:/Network/Service/oxidepath-a/DNS", "State:/Network/Service/sing-tun-b/DNS"]
+            for index, key in enumerate(keys, 2):
+                scutil.return_value.stdout += f"  subKey [{index}] = {key}\n".encode()
+            self.assertEqual(check.leftovers(wait=0), keys)
+            self.assertEqual(scutil.call_args.kwargs["input"], b"list State:/Network/Service/.*/DNS\n")
+            scutil.return_value.stdout = b"  no keys.\n"
+            self.assertEqual(check.leftovers(wait=0), "clean")
+            scutil.return_value.stdout = b"  error querying dynamic store\n"
+            with self.assertRaises(smoke.Failure):
+                check.leftovers(wait=0)
+
+    def test_desktop_refuses_to_reuse_the_test_dns_address(self):
+        for macos, line in [(True, "nameserver[0] : 198.18.0.2"), (False, "DNS Servers: 198.18.0.2")]:
+            check = smoke.Smoke(Mock(remote=False), Mock(), True, False)
+            check.network = Mock(return_value={line})
+            check.set_tun = Mock()
+            with patch.object(smoke, "MACOS", macos), patch.object(smoke, "WINDOWS", not macos), \
+                    self.assertRaisesRegex(smoke.Failure, "test DNS address"):
+                check.tun()
+            check.set_tun.assert_not_called()
+
+    def test_windows_checks_test_adapter_and_dns_disappear_independently(self):
+        check = smoke.Smoke(Mock(remote=False, linux=False), Mock(), True, False)
+        with patch.object(smoke, "MACOS", False), patch.object(smoke, "WINDOWS", True), \
+                patch.object(smoke, "TUN_DEVICE", "smoketun"):
+            check.host.shell.return_value = "DNS Servers: 198.18.0.2"
+            self.assertEqual(check.interface_dns(), "configured")
+            check.host.shell.assert_called_once_with("netsh interface ipv4 show dnsservers name=smoketun", required=True)
+            check.before = set()
+            for line in ["Configuration for interface \"smoketun\"", "DNS Servers: 198.18.0.2"]:
+                check.host.shell.return_value = line
+                self.assertEqual(check.leftovers(wait=0), [line])
+            check.host.shell.return_value = "Configuration for interface \"Ethernet\"\nDNS Servers: 192.0.2.53"
+            self.assertEqual(check.leftovers(wait=0), "clean")
+
+    def test_system_dns_must_return_fake_ip_for_a_fresh_name(self):
+        check = smoke.Smoke(Mock(), Mock(), True, False)
+        check.resolve = Mock(side_effect=["198.18.0.30", "198.18.0.30", "127.0.0.1"])
+        with patch.object(smoke, "output", side_effect=[(0, "198.18.0.30\n"), (0, "198.18.0.31\n"),
+                                                       (0, "127.0.0.1\n")]) as run:
+            self.assertEqual(check.system_dns(), "fake address")
+            self.assertIn("internal DNS returned 198.18.0.30", check.system_dns())
+            self.assertEqual(check.system_dns(), "127.0.0.1")
+        names = [call.args[0][-1] for call in run.call_args_list]
+        self.assertEqual(len(set(names)), len(names))
+        self.assertTrue(all(name.endswith(".fake.smoke.test.") for name in names))
+        self.assertEqual([call.args[0] for call in check.resolve.call_args_list], [name.rstrip(".") for name in names])
+
+    def test_macos_route_recovery_touches_only_the_test_device_and_gateway(self):
+        check = smoke.Smoke(Mock(), Mock(), True, False)
+        check.tun_fetch = Mock(return_value="via 198.51.100.15:80")
+        route = "198.51.100/24 198.18.0.1 UGSc utun225"
+        with patch.object(smoke, "MACOS", True), patch.object(smoke, "TUN_DEVICE", "utun225"):
+            scoped = route.replace("UGSc", "UGScI")
+            other = "198.51.100 10.0.0.1 UGSc en0"
+            for table in [route.replace("utun225", "en0"), route.replace("0.1 ", "0.2 "),
+                          route.replace("/24", "/28"), route + "\n" + route,
+                          route.replace("UGSc", "UG"), scoped, scoped + "\n" + other, route + "\n" + other]:
+                check.host.shell.return_value = table
+                with self.subTest(table=table), self.assertRaises(smoke.Failure):
+                    check.repair_route()
+                check.host.shell.assert_called_once_with("netstat -rn -f inet", required=True)
+                check.host.shell.reset_mock()
+            check.tun_fetch.assert_not_called()
+            check.host.shell.side_effect = [route, "deleted", "", route]
+            with patch.object(smoke.time, "sleep"):
+                self.assertEqual(check.repair_route(), smoke.EXPECTED["tun.route-restored"])
+            self.assertEqual(check.host.shell.call_args_list[1].args[0],
+                             "route -n delete -net 198.51.100.0/24 198.18.0.1")
+            check.tun_fetch.assert_called_once_with("198.51.100.15")
+
+    def test_macos_does_not_replace_an_existing_route_for_the_test_network(self):
+        check = smoke.Smoke(Mock(), Mock(), True, False, route_recovery=True)
+        check.network = Mock(return_value={"198.51.100 10.0.0.1 UGSc en0"})
+        check.set_tun = Mock()
+        with patch.object(smoke, "MACOS", True), self.assertRaises(smoke.Failure):
+            check.tun()
+        check.set_tun.assert_not_called()
+
+    def test_windows_does_not_probe_if_route_was_not_repaired(self):
+        check = smoke.Smoke(Mock(), Mock(), True, False)
+        with patch.object(smoke, "WINDOWS", True), patch.object(smoke, "MACOS", False), \
+                patch.object(smoke, "output", return_value=(0, "missing route")) as command:
+            self.assertEqual(check.repair_route(), "missing route")
+            check.host.fetch.assert_not_called()
+            script = command.call_args.args[0][-1]
+            for condition in ("-InterfaceAlias", "ActiveStore", "198.51.100.0/24", "198.18.0.2",
+                              "$routes.Count -ne 1", "Remove-NetRoute -InputObject"):
+                self.assertIn(condition, script)
 
     def test_crash_residue_is_only_tolerated_before_recovery(self):
         residue = ["9000: from all lookup 2022"]

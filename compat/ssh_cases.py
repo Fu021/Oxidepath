@@ -92,7 +92,7 @@ def tap(upstream):
 
 
 @contextmanager
-def ssh_server(directory, port):
+def ssh_server(directory, port, *, permit_open="any"):
     host_ed25519 = keygen(directory, "host_ed25519", "ed25519")
     host_rsa = keygen(directory, "host_rsa", "rsa", "-b", "2048")
     users = {
@@ -116,6 +116,7 @@ def ssh_server(directory, port):
         f"Port {port}\nListenAddress {LOOPBACK}\nHostKey {host_ed25519}\nHostKey {host_rsa}\n"
         f"PidFile {directory / 'sshd.pid'}\nAuthorizedKeysFile {authorized}\nStrictModes no\nUsePAM no\n"
         "PasswordAuthentication no\nKbdInteractiveAuthentication no\nAllowTcpForwarding yes\n"
+        f"PermitOpen {permit_open}\n"
     )
     process = subprocess.Popen(
         [SSHD, "-D", "-e", "-f", str(config)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

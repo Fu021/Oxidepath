@@ -299,14 +299,16 @@ class Local:
 
     def stop(self, force=False):
         try:
+            if not self.running():
+                raise Failure(f"process exited before stop (exit {self.process.returncode})")
             if force:
                 self.process.kill()
             elif WINDOWS:
                 self.process.send_signal(signal.CTRL_BREAK_EVENT)
             else:
                 self.process.terminate()
-            self.process.wait(20)
-            return True
+            status = self.process.wait(20)
+            return True if force or status == 0 else f"exit {status}"
         except (OSError, subprocess.TimeoutExpired):
             self.process.kill()
             self.process.wait()
@@ -349,21 +351,27 @@ class Local:
 
 
 class Android(Local):
-    """通过 adb 在设备上运行的程序。设备与本机的回环端口互相转发。"""
+    """adb 转发回环 TCP 端口。UDP 和 TUN 请求由安装包旁的 android-probe 在设备上发出。"""
 
     remote = True
 
     def __init__(self):
         self.linux = True
+        self.pid = None
+        self.observations = []
 
     def prepare(self, program, ports):
+        probe = Path(program).with_name("android-probe")
+        if not probe.is_file():
+            raise Failure(f"{probe} is missing, build compat/android_probe.c as in compat/android_smoke.sh")
         self.mappings = []
         self.home = self.adb("shell", "mktemp -d /data/local/tmp/oxsmoke.XXXXXX")[1].strip()
         if not re.fullmatch(r"/data/local/tmp/oxsmoke\.[a-zA-Z0-9]+", self.home):
             raise Failure(f"invalid adb temporary directory: {self.home!r}")
         try:
             self.adb("push", str(program), f"{self.home}/program")
-            self.adb("shell", f"chmod 755 {self.home}/program")
+            self.adb("push", str(probe), self.path("oxprobe"))
+            self.adb("shell", f"chmod 755 {self.home}/program {self.home}/oxprobe")
             self.program = [f"{self.home}/program"]
             inbound, outbound = ports
             for direction, selected in (("forward", inbound), ("reverse", outbound)):
@@ -395,51 +403,158 @@ class Android(Local):
         return self.adb("shell", shlex.join([*self.program, *arguments]), check=False)
 
     def shell(self, command, *, required=False):
-        return self.adb("shell", command, check=required)[1]
+        text = self.adb("shell", command, check=required)[1]
+        if required and not text.strip():
+            raise Failure(f"adb shell {command}: empty output")
+        return text
+
+    def network(self):
+        lines = set()
+        for command in (
+            "ip -o address", "ip rule", "ip -6 rule", "ip route show table all", "ip -6 route show table all",
+        ):
+            text = self.shell(command, required=True)
+            lines.update(line.strip() for line in text.splitlines())
+        return lines
 
     def start(self, *arguments):
+        if self.running():
+            raise Failure("previous Android process is still running")
         command = shlex.join([*self.program, *arguments])
-        text = self.shell(f"nohup {command} >> {self.home}/log.txt 2>&1 < /dev/null & echo pid=$!")
-        self.pid = int(re.search(r"pid=(\d+)", text)[1])
+        text = self.shell(f"nohup {command} >> {self.home}/log.txt 2>&1 < /dev/null & echo pid=$!", required=True)
+        match = re.fullmatch(r"pid=(\d+)", text.strip())
+        if not match or int(match[1]) <= 1:
+            raise Failure(f"invalid Android pid: {text!r}")
+        self.pid = int(match[1])
 
-    def running(self):
-        return "yes" in self.shell(f"kill -0 {self.pid} 2>/dev/null && echo yes")
+    def running(self, send=None):
+        if self.pid is None:
+            return False
+        # adb 断开也会导致命令失败。只有设备明确回复 stopped 才表示进程已经退出。
+        # 发信号前在同一条命令里核对可执行文件，避免误杀复用了 PID 的无关进程。
+        proc = f"/proc/{self.pid}"
+        action = f"kill -{send} {self.pid} && " if send else ""
+        command = (
+            f'if [ "$(readlink {proc}/exe 2>/dev/null)" = "{self.home}/program" ]; then {action}echo running; '
+            f"elif [ ! -d {proc} ] || grep -q '^State:.*Z' {proc}/status; then echo stopped; "
+            f"else echo 'unexpected executable for pid {self.pid}'; exit 1; fi"
+        )
+        state = self.shell(command, required=True).strip()
+        if state == "stopped":
+            self.pid = None
+            return False
+        if state != "running":
+            raise Failure(f"unknown Android process state: {state!r}")
+        return True
 
     def stop(self, force=False):
-        self.shell(f"kill -{'KILL' if force else 'TERM'} {self.pid}")
+        if not self.running("KILL" if force else "TERM"):
+            raise Failure("Android process exited before stop")
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             if not self.running():
                 return True
             time.sleep(0.25)
-        self.shell(f"kill -KILL {self.pid}")
-        return False
+        self.running("KILL")
+        raise Failure("Android process did not stop within 20 seconds")
 
     def read_log(self):
-        return self.shell(f"cat {self.home}/log.txt")
+        return "\n".join([self.shell(f"cat {self.home}/log.txt"), *self.observations])
 
     def rss(self):
-        return int(re.search(r"VmRSS:\s+(\d+)", self.shell(f"cat /proc/{self.pid}/status"))[1])
+        text = self.shell(f"cat /proc/{self.pid}/status", required=True)
+        match = re.search(r"VmRSS:\s+(\d+)", text)
+        if not match:
+            raise Failure(f"no RSS for Android process {self.pid}")
+        return int(match[1])
+
+    def probe(self, mode, server, request, timeout=5, target=None):
+        # -T 禁用伪终端，保留 DNS 报文中的零字节和 HTTP 的 CRLF。
+        command = [self.path("oxprobe"), mode, server[0], str(server[1]), str(timeout), str(len(request))]
+        if target is not None:
+            command.append(str(target))
+        result = subprocess.run(
+            ["adb", "shell", "-T", shlex.join(command)], input=request,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout + 10,
+        )
+        if result.returncode or not result.stdout:
+            detail = result.stderr.decode(errors="replace").strip()
+            raise ConnectionError(f"Android {mode} probe {server} exited with {result.returncode}: {detail}")
+        return result.stdout
 
     def fetch(self, host, port, timeout=5):
-        text = self.shell(f"printf 'GET / HTTP/1.0\\r\\nHost: smoke\\r\\n\\r\\n' | nc -w {timeout} {host} {port}")
-        if "HTTP/" not in text:
-            raise ConnectionError(text.strip() or "no answer")
-        return text
+        answer = self.probe("http", (host, port), b"GET / HTTP/1.0\r\nHost: smoke\r\n\r\n", timeout)
+        if not answer.startswith(b"HTTP/"):
+            raise ConnectionError("no HTTP response from Android")
+        return answer.decode()
+
+    def resolve(self, server, name, *, tcp=False, relay=None):
+        query = dns_query(name)
+        header = b""
+        if relay is not None:
+            header = b"\x00\x00\x00\x01" + socket.inet_aton(server[0]) + struct.pack("!H", server[1])
+            server = ("127.0.0.1", relay)
+        request = struct.pack("!H", len(query)) + query if tcp else header + query
+        answer = self.probe("dns-tcp" if tcp else "udp", server, request)
+        if not answer.startswith(header + query[:2]) or len(answer) < len(header) + 12:
+            raise Failure("Android probe returned an unexpected DNS reply")
+        return first_address(answer[len(header):])
+
+    def socks_udp(self, smoke):
+        # adb 不转发 UDP。以设备上的 DNS 监听器为目标，核对 UDP ASSOCIATE 返回的地址和应答。
+        stream, (_, port) = smoke.socks("0.0.0.0", 0, command=3)
+        with stream:
+            address = self.resolve(("127.0.0.1", smoke.dns), "real.smoke.test", relay=port)
+        return "ok" if address == "127.0.0.1" else address
+
+    def observe_process(self, smoke):
+        # 此时没有其他请求访问 origin。在 /hold 期间记录固定版和候选程序实际看到的进程。
+        Origin.release.clear()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            port = smoke.fixtures.origin
+            worker = pool.submit(self.probe, "socks", ("127.0.0.1", smoke.mixed), smoke.origin_request("/hold"), 35, port)
+            try:
+                deadline = time.monotonic() + 15
+                while True:
+                    connections = smoke.api("GET", "/connections")[1]["connections"] or []
+                    entries = [c["metadata"] for c in connections if str(c["metadata"]["destinationPort"]) == str(port)]
+                    if len(entries) == 1:
+                        data = {key: entries[0].get(key) for key in ("process", "processPath", "uid", "sourcePort")}
+                        break
+                    if worker.done():
+                        worker.result()
+                        raise Failure("Android /hold connection closed early")
+                    if time.monotonic() >= deadline:
+                        raise Failure("Android /hold connection not listed")
+                    time.sleep(0.2)
+            finally:
+                Origin.release.set()
+            answer = worker.result()
+            if answer[2:].partition(b"\r\n\r\n")[2] != PROBE:
+                raise Failure("wrong Android /hold response")
+            if str(struct.unpack("!H", answer[:2])[0]) != str(data["sourcePort"]):
+                raise Failure("Android /hold connection source port mismatch")
+        line = "[Android probe] " + json.dumps(data, ensure_ascii=False)
+        self.observations.append(line)
+        print(line, flush=True)
+        return data
 
     def close(self):
         for direction, address in self.mappings:
             self.adb(direction, "--remove", address, check=False)
+        if self.running():
+            self.stop(force=True)
         self.shell(f"rm -rf {self.home}")
 
 
 class Smoke:
-    def __init__(self, host, fixtures, tun, openwrt, windows_strict=False):
+    def __init__(self, host, fixtures, tun, openwrt, windows_strict=False, route_recovery=False):
         self.host = host
         self.fixtures = fixtures
         self.with_tun = tun
         self.openwrt = openwrt
         self.windows_strict = windows_strict
+        self.route_recovery = route_recovery
         self.results = {}
         self.memory = {}
         self.mixed, self.controller, self.dns = free_ports(3)
@@ -497,6 +612,9 @@ class Smoke:
             config["tun"]["strict-route"] = self.windows_strict
         elif not self.host.remote:
             config["external-controller-unix"] = "controller.sock"
+            # macOS 默认不接管系统 DNS。显式开启后再检查系统实际公布的解析器。
+            if MACOS and self.with_tun:
+                config["tun"]["dns-mode"] = "hijack"
         return config
 
     def check(self, name, function):
@@ -712,6 +830,8 @@ class Smoke:
 
     def network(self):
         """系统的网卡、路由和 DNS 设置，每行一项。"""
+        if self.host.remote:
+            return self.host.network()
         if WINDOWS:
             commands = ["route print", "netsh interface ipv4 show dnsservers", "netsh interface show interface"]
         elif MACOS:
@@ -734,21 +854,62 @@ class Smoke:
             firewall = self.openwrt and command.startswith(("iptables-save", "nft list"))
             output = self.host.shell(command, required=MACOS or WINDOWS or FREEBSD or firewall)
             lines.update(line.strip() for line in output.splitlines())
+        if MACOS:
+            lines.update(self.macos_dns_services())
         return lines
 
-    def windows_dns(self):
-        command = f"netsh interface ipv4 show dnsservers name={TUN_DEVICE}"
+    @staticmethod
+    def macos_dns_services():
+        # scutil --dns 可能把多个服务合并为一个解析器。按动态服务的键逐个核对退出时的清理。
+        result = subprocess.run(
+            ["scutil"], input=b"list State:/Network/Service/.*/DNS\n", stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, check=True, timeout=10,
+        )
+        listing = result.stdout.decode(errors="replace").strip()
+        if listing == "no keys.":
+            return set()
+        keys = re.findall(r"State:/Network/Service/[^/\s]+/DNS\b", listing)
+        if not keys:
+            raise Failure(f"cannot list DNS services: {listing}")
+        return {key for key in keys if re.search(r"/(?:oxidepath|sing-tun)-", key)}
+
+    def interface_dns(self):
+        command = "scutil --dns" if MACOS else f"netsh interface ipv4 show dnsservers name={TUN_DEVICE}"
+        pattern = r"nameserver\[\d+\]\s*:\s*198\.18\.0\.2\b" if MACOS else r"\b198\.18\.0\.2\b"
         deadline = time.monotonic() + 10
         while True:
             servers = self.host.shell(command, required=True)
-            if re.search(r"\b198\.18\.0\.2\b", servers):
-                return "configured"
+            if re.search(pattern, servers):
+                if not MACOS:
+                    return "configured"
+                services = self.macos_dns_services() - self.before
+                if len(services) == 1:
+                    return "configured"
+                servers = f"expected one new DNS service, found {sorted(services)}"
             if time.monotonic() >= deadline:
                 return servers.strip()
             time.sleep(0.5)
 
+    def system_dns(self):
+        # 查询不同的绝对域名，避免命中前一个程序的系统缓存或应用搜索后缀。
+        name = f"resolver-{time.monotonic_ns()}.fake.smoke.test."
+        script = (
+            "import socket, sys; "
+            "print(socket.getaddrinfo(sys.argv[1], 80, socket.AF_INET, socket.SOCK_STREAM)[0][4][0])"
+        )
+        code, address = output([sys.executable, "-c", script, name], timeout=20)
+        if code:
+            raise Failure(address.strip())
+        address = address.strip()
+        internal = self.resolve(name.rstrip("."))
+        if address != internal:
+            return f"system DNS returned {address}, internal DNS returned {internal}"
+        return self.fake(address)
+
     def leftovers(self, wait=10):
         markers = (TUN_DEVICE.lower(), f"{TEST_NETWORK}.", FAKE_NETWORK, "lookup 2022", "mihomo", "oxidepath")
+        if MACOS and not self.host.remote:
+            markers += ("state:/network/service/sing-tun-",)
         deadline = time.monotonic() + wait
         while True:
             lines = sorted(
@@ -764,6 +925,71 @@ class Smoke:
 
     def set_tun(self, enable):
         return self.api("PATCH", "/configs", {"tun": {"enable": enable}})[0]
+
+    @staticmethod
+    def macos_routes(lines):
+        destinations = {TEST_NETWORK, TEST_NETWORK + "/24", TEST_NETWORK + ".0/24"}
+        return [fields for line in lines if (fields := line.split()) and fields[0] in destinations]
+
+    def macos_test_route(self):
+        table = self.host.shell("netstat -rn -f inet", required=True)
+        routes = self.macos_routes(table.splitlines())
+        if not routes:
+            return None
+        # 不带 -ifscope 的删除按未指定接口的前缀匹配，传入网关不能限制删除对象。
+        # 先排除同前缀的其他路由，再确认这是本次测试安装的未限定接口的静态路由。
+        if len(routes) != 1 or len(routes[0]) < 4:
+            raise Failure(f"ambiguous test route: {routes}")
+        _, gateway, flags, device = routes[0][:4]
+        if (device != TUN_DEVICE or gateway != "198.18.0.1"
+                or not set("UGS").issubset(flags) or "I" in flags):
+            raise Failure(f"unexpected test route: {routes[0]}")
+        return gateway
+
+    def repair_route(self):
+        """只移除本次测试网卡通往文档网段的路由。等系统重新出现这条路由后才发请求。"""
+        network = f"{TEST_NETWORK}.0/24"
+        if MACOS:
+            gateway = self.macos_test_route()
+            if gateway is None:
+                raise Failure(f"expected a route via {TUN_DEVICE}")
+            self.host.shell(f"route -n delete -net {network} {gateway}", required=True)
+            deadline = time.monotonic() + 12
+            while self.macos_test_route() != gateway:
+                if time.monotonic() >= deadline:
+                    return "missing route"
+                time.sleep(0.5)
+        elif WINDOWS:
+            # 仅从 ActiveStore 读取并按对象移除，避免影响持久路由或同网段的其他网卡。
+            command = (
+                "$ErrorActionPreference='Stop'; "
+                "function Get-TestTunRoute { "
+                f"Get-NetRoute -PolicyStore ActiveStore -InterfaceAlias '{TUN_DEVICE}' -AddressFamily IPv4 | "
+                f"Where-Object {{ $_.DestinationPrefix -eq '{network}' -and $_.NextHop -eq '198.18.0.2' }} }}; "
+                "$routes=@(Get-TestTunRoute); "
+                "if ($routes.Count -ne 1) { throw 'no unique test route' }; "
+                "Remove-NetRoute -InputObject $routes[0] -Confirm:$false; "
+                "for ($i=0; $i -lt 24; $i++) { "
+                "if (@(Get-TestTunRoute).Count -eq 1) { 'restored'; exit 0 }; "
+                "Start-Sleep -Milliseconds 500 }; 'missing route'"
+            )
+            code, message = output(["powershell", "-NoProfile", "-Command", command], timeout=45)
+            if code or message.strip() != "restored":
+                return message.strip() or "failed to check the test route"
+        else:
+            raise Failure("route recovery requires macOS or Windows")
+        return self.tun_fetch(f"{TEST_NETWORK}.15")
+
+    def unsupported_tun(self, offset):
+        """FreeBSD 应明确拒绝创建 TUN，不能把任意网络超时当成成功。"""
+        deadline = time.monotonic() + 5
+        while True:
+            message = self.host.read_log()[offset:]
+            if re.search(r"Start TUN listening error: (?:configure tun interface: )?invalid argument\b", message):
+                return "invalid argument"
+            if time.monotonic() >= deadline:
+                return "missing expected TUN error"
+            time.sleep(0.1)
 
     def tun_fetch(self, host, port=80, wait=15):
         deadline = time.monotonic() + wait
@@ -837,6 +1063,29 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
             raise Failure("the LAN UDP packet did not traverse the TUN forward rule")
         return "ok"
 
+    def sample_load(self, server, workers, key):
+        # 有下载提前失败时，等待全部连接就绪只会超时，还会掩盖最初的异常。
+        errors = []
+        ready = server.ready
+
+        def on_done(worker):
+            error = worker.exception()
+            if error is not None:
+                errors.append(error)
+                ready.abort()
+
+        for worker in workers:
+            worker.add_done_callback(on_done)
+        try:
+            ready.wait()
+            self.memory[key] = self.host.rss()
+        except threading.BrokenBarrierError:
+            if errors:
+                raise errors[0] from None
+            raise Failure(f"{key}: timed out waiting for {len(workers)} downloads") from None
+        finally:
+            server.resume.set()
+
     def tun_load(self):
         """通过真实的 TUN 路由同时下载，采样时所有请求都仍在回环节点上等待。"""
         time.sleep(2)
@@ -847,11 +1096,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         node.resume = threading.Event()
         with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
             downloads = [pool.submit(self.host.fetch, TUN_LOAD_HOST, 80, 45) for _ in range(count)]
-            try:
-                node.ready.wait()
-                self.memory["tun.load"] = self.host.rss()
-            finally:
-                node.resume.set()
+            self.sample_load(node, downloads, "tun.load")
             expected = TUN_CHUNK.decode() + f"via {TUN_LOAD_HOST}:80\n"
             for download in downloads:
                 if download.result().partition("\r\n\r\n")[2] != expected:
@@ -862,24 +1107,47 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
 
     def tun(self):
         self.before = self.network()
-        if WINDOWS and any(TUN_DEVICE.lower() in line.lower() for line in self.before):
-            raise Failure(f"adapter {TUN_DEVICE} already exists, refusing to reuse it")
+        if (WINDOWS or MACOS) and not self.host.remote:
+            if any(re.search(rf"\b{TUN_DEVICE}\b", line, re.IGNORECASE) for line in self.before):
+                raise Failure(f"adapter {TUN_DEVICE} already exists, refusing to reuse it")
+            # Windows 仅改测试网卡的 DNS。网卡名和 DNS 地址都应在退出后一并消失。
+            if any(re.search(r"\b198\.18\.0\.2\b", line) for line in self.before):
+                raise Failure("test DNS address 198.18.0.2 already in use")
+        if MACOS and self.route_recovery and self.macos_routes(self.before):
+            raise Failure(f"a route for {TEST_NETWORK}.0/24 already exists")
+        unsupported = FREEBSD and not self.host.remote
+        if unsupported:
+            offset = len(self.host.read_log())
         self.check("tun.enable", lambda: self.set_tun(True))
+        if unsupported:
+            self.check("tun.unsupported", lambda: self.unsupported_tun(offset))
+            self.check("tun.leftovers.unsupported", lambda: self.leftovers(wait=0))
+            self.check("tun.disable", lambda: self.set_tun(False))
+            self.check("tun.leftovers.disabled", self.leftovers)
+            return
         self.check("tun.tcp", lambda: self.tun_fetch(f"{TEST_NETWORK}.10"))
         working = self.results["tun.tcp"].startswith("via ")
         if working:
-            if WINDOWS:
-                self.check("tun.dns.interface", self.windows_dns)
+            if (WINDOWS or MACOS) and not self.host.remote:
+                self.check("tun.dns.interface", self.interface_dns)
+                if self.results["tun.dns.interface"] == "configured":
+                    self.check("tun.dns.system", self.system_dns)
             if not self.host.remote:
                 server = (f"{TEST_NETWORK}.53", 53)
                 self.check("tun.dns", lambda: self.fake(self.resolve_udp(server, FAKE_NAME)))
                 self.check("tun.dns.tcp", lambda: self.fake(self.resolve(FAKE_NAME, server)))
+            else:
+                server = (f"{TEST_NETWORK}.53", 53)
+                self.check("tun.dns", lambda: self.fake(self.host.resolve(server, FAKE_NAME)))
+                self.check("tun.dns.tcp", lambda: self.fake(self.host.resolve(server, FAKE_NAME, tcp=True)))
             self.check("tun.fake-ip", lambda: self.tun_fetch(self.resolve(FAKE_NAME)))
             if self.openwrt:
                 self.check("tun.firewall", self.firewall)
                 self.check("tun.forwarded", self.forwarded)
                 self.check("tun.forwarded.udp", self.forwarded_udp)
             self.check("tun.load", self.tun_load)
+            if self.route_recovery:
+                self.check("tun.route-restored", self.repair_route)
         self.check("tun.disable", lambda: self.set_tun(False))
         self.check("tun.leftovers.disabled", self.leftovers)
         if not working:
@@ -917,11 +1185,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         origin.resume = threading.Event()
         with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
             workers = [pool.submit(self.load_worker) for _ in range(count)]
-            try:
-                origin.ready.wait()
-                self.memory["load"] = self.host.rss()
-            finally:
-                origin.resume.set()
+            self.sample_load(origin, workers, "load")
             for worker in workers:
                 worker.result()
         time.sleep(3)
@@ -930,8 +1194,11 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
 
     def load_worker(self):
         for index in range(12):
-            if self.large_download(sampling=index == 11) != "ok":
-                raise Failure("wrong payload during concurrent downloads")
+            try:
+                if self.large_download(sampling=index == 11) != "ok":
+                    raise Failure("wrong payload during concurrent downloads")
+            except Exception as error:
+                raise Failure(f"download {index+1}/12: {type(error).__name__}: {error}") from error
 
     def run(self, program):
         fixtures = self.fixtures
@@ -986,6 +1253,10 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
             self.check("socks5.udp", self.socks_udp)
             self.check("dns.udp", lambda: self.resolve_udp(("127.0.0.1", self.dns), "real.smoke.test"))
             self.check("process", self.connection_process)
+        else:
+            self.check("socks5.udp", lambda: self.host.socks_udp(self))
+            self.check("dns.udp", lambda: self.host.resolve(("127.0.0.1", self.dns), "real.smoke.test"))
+            self.host.observe_process(self)
         self.check("reload", self.reload)
 
 
@@ -1026,11 +1297,15 @@ EXPECTED = {
     "stop": True,
     "restart": "ok",
     "tun.enable": 204,
+    "tun.unsupported": "invalid argument",
+    "tun.leftovers.unsupported": "clean",
     "tun.tcp": f"via {TEST_NETWORK}.10:80",
     "tun.dns": "fake address",
     "tun.dns.interface": "configured",
+    "tun.dns.system": "fake address",
     "tun.dns.tcp": "fake address",
     "tun.load": "ok",
+    "tun.route-restored": f"via {TEST_NETWORK}.15:80",
     "tun.fake-ip": f"via {FAKE_NAME}:80",
     "tun.firewall": "accepted",
     "tun.forwarded": f"via {TEST_NETWORK}.20:80",
@@ -1049,21 +1324,28 @@ EXPECTED = {
 }
 
 
-def compare(candidate, reference):
+def freebsd_i686(program):
+    # 32 位包在 amd64 虚拟机中运行，宿主或 Python 的位数都不能代表被测程序。
+    if not FREEBSD:
+        return False
+    with program.open("rb") as binary:
+        header = binary.read(20)
+    return header[:6] == b"\x7fELF\x01\x01" and header[18:20] == b"\x03\x00"
+
+
+def compare(candidate, reference, *, process_unsupported=False):
     """检查实际功能，避免两个程序都无法转发时误报通过。"""
     failures = []
     for name, value in candidate.items():
-        # FreeBSD 上两个程序都不能建立 TUN，但仍须能关闭它并清理干净。
-        expected = "unreachable" if FREEBSD and name == "tun.tcp" else EXPECTED[name]
+        expected = EXPECTED[name]
         if type(value) is type(expected) and value == expected:
             continue
         # 强杀后系统可能仍在移除网卡，Linux 的策略规则还要等下次启用 TUN 才会清理。
         if name == "tun.leftovers.after-kill" and isinstance(value, list):
             print("note: network settings remained immediately after the forced stop")
             continue
-        # 部分平台（如 32 位 FreeBSD）不支持进程查找。
-        if name == "process" and value == "unknown" and reference is not None and reference.get(name) == value:
-            print("note: neither program can look up the process")
+        if name == "process" and process_unsupported and value == "unknown":
+            print("note: process lookup is unavailable on 32-bit FreeBSD")
             continue
         failures.append(f"{name}: expected {expected!r}, got {value!r}")
         if reference is not None:
@@ -1083,11 +1365,14 @@ def main():
     parser.add_argument("--adb", action="store_true", help="在 adb 连接的 Android 设备上运行")
     parser.add_argument("--tun", action="store_true", help="同时检查 TUN，需要管理员权限")
     parser.add_argument("--windows-strict", action="store_true", help="仅限 Windows 隔离测试机，启用严格路由，暂时限制系统 IPv6 和 DNS")
+    parser.add_argument("--route-recovery", action="store_true", help="仅限 Windows 和 macOS 隔离测试机，删除并验证测试网卡的一条路由")
     parser.add_argument("--openwrt", action="store_true", help="同时检查 auto-redirect 与 OpenWrt 防火墙")
     parser.add_argument("--json", type=Path, help="保存两个程序的结果和内存占用")
     arguments = parser.parse_args()
     if arguments.windows_strict and (not WINDOWS or not arguments.tun or arguments.adb):
         parser.error("--windows-strict requires local Windows and --tun")
+    if arguments.route_recovery and (not (WINDOWS or MACOS) or not arguments.tun or arguments.adb):
+        parser.error("--route-recovery requires local Windows or macOS and --tun")
 
     report = {}
     failures = []
@@ -1099,7 +1384,8 @@ def main():
         for name, program in programs.items():
             print(f"{name}:", flush=True)
             host = Android() if arguments.adb else Local(shlex.split(arguments.launcher))
-            smoke = Smoke(host, fixtures, arguments.tun or arguments.openwrt, arguments.openwrt, arguments.windows_strict)
+            smoke = Smoke(host, fixtures, arguments.tun or arguments.openwrt, arguments.openwrt,
+                          arguments.windows_strict, arguments.route_recovery)
             try:
                 smoke.run(program)
             except (Failure, OSError, subprocess.SubprocessError) as error:
@@ -1111,7 +1397,8 @@ def main():
     candidate, reference = report["oxidepath"], report.get("mihomo")
     if arguments.version and candidate["version"] != f"oxidepath {arguments.version}":
         failures.append(f"version: expected {arguments.version}, got {candidate['version']!r}")
-    failures += compare(candidate["results"], reference and reference["results"])
+    failures += compare(candidate["results"], reference and reference["results"],
+                        process_unsupported=freebsd_i686(arguments.program))
     for stage, value in candidate["rss_kib"].items():
         limit = reference and reference["rss_kib"].get(stage)
         if limit and value > limit * 1.1:

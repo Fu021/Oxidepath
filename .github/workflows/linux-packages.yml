@@ -89,6 +89,8 @@ jobs:
         run: |
           test "$(uname -m)" = "$ARCH"
           bash packaging/linux/package.sh target/release/oxidepath "$RUNNER_TEMP/oxidepath-packages"
+          python3 -B packaging/platforms/unpack.py "$RUNNER_TEMP/oxidepath-packages" \
+            --package "$OXIDEPATH_PACKAGE" --revision "$(git rev-parse HEAD)"
       - name: Prune crate outputs before caching
         id: prune-target-cache
         if: steps.package.outcome == 'success' && steps.target-cache.outputs.cache-hit != 'true'

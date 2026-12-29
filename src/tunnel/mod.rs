@@ -624,7 +624,7 @@ pub(crate) async fn dial_policy(
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
-    go_stage(dial_policy_stream(policy, target, config, resolver)).await
+    go_stage(dial_policy_stream(policy, target, config, resolver, false)).await
 }
 
 async fn dial_policy_stream(
@@ -632,6 +632,7 @@ async fn dial_policy_stream(
     target: &Target,
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
+    proxy_server: bool,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
     if let Policy::Proxy(proxy) = policy
         && let Entry::Mux(proxy) = proxy.as_ref()
@@ -644,7 +645,7 @@ async fn dial_policy_stream(
     {
         return Box::pin(dial_chain(proxy, target, config, resolver)).await;
     }
-    dial_policy_endpoint(policy, target, config, resolver).await
+    dial_policy_endpoint(policy, target, config, resolver, proxy_server).await
 }
 
 async fn dial_chain(
@@ -685,7 +686,7 @@ async fn dial_chain(
         target.host = ip.to_string();
     }
     let (stream, remote) =
-        dial_policy_endpoint(&selection.policy, &target, config, resolver).await?;
+        dial_policy_endpoint(&selection.policy, &target, config, resolver, true).await?;
     let mut stream = inner::track_tcp(config, selection, &target, remote, Box::new(stream));
     let mut pending = pending.into_iter().rev().peekable();
     while let Some((selection, target)) = pending.next() {
@@ -745,7 +746,8 @@ pub(crate) fn dial_via_proxy<'a>(
             {
                 target.host = ip.to_string();
             }
-            let (stream, remote) = dial_policy(&selected.policy, &target, config, resolver).await?;
+            let dial = dial_policy_stream(&selected.policy, &target, config, resolver, true);
+            let (stream, remote) = go_stage(dial).await?;
             let stream = inner::track_tcp(config, selected, &target, remote, Box::new(stream));
             Ok((stream, remote))
         })
@@ -795,6 +797,7 @@ async fn dial_policy_endpoint(
     target: &Target,
     config: &Arc<Config>,
     resolver: Option<&Arc<Resolver>>,
+    proxy_server: bool,
 ) -> io::Result<(TcpTunnel, IpAddr)> {
     let shared_resolver = resolver;
     let resolver = resolver.map(Arc::as_ref);
@@ -807,9 +810,11 @@ async fn dial_policy_endpoint(
     if matches!(policy, Policy::Proxy(_)) && policy.is_reject() {
         return Ok((rejected(false), IpAddr::from([0, 0, 0, 0])));
     }
+    // 前置组实际选到直连时，目标仍是代理服务器。提前解析会让远端代理收到 IP，
+    // 而走普通直连 DNS 可能又要经过正在拨号的节点。
     if let Some(node) = policy.direct_node() {
         let (stream, address) =
-            dial_tcp(target, config, resolver, false, Some(&node.dialing)).await?;
+            dial_tcp(target, config, resolver, proxy_server, Some(&node.dialing)).await?;
         return Ok((Either::Left(Either::Left(stream)), address));
     }
     let endpoint = match policy {
@@ -988,7 +993,8 @@ async fn dial_policy_endpoint(
                 _ => error,
             })?
     } else {
-        dial_tcp(endpoint, config, resolver, false, None).await?
+        let proxy_server = proxy_server && matches!(policy, Policy::Direct);
+        dial_tcp(endpoint, config, resolver, proxy_server, None).await?
     };
     let stream = match policy {
         Policy::Proxy(proxy) => match proxy.as_ref() {
@@ -1094,18 +1100,20 @@ pub(crate) async fn dial_endpoint_with(
     resolver: Option<&Resolver>,
     dialing: Option<&Dialing>,
 ) -> io::Result<(TcpStream, IpAddr)> {
-    dial_tcp(endpoint, config, resolver, true, dialing).await
+    let (stream, address) = dial_tcp(endpoint, config, resolver, true, dialing).await?;
+    crate::outbound::mux::brutal::connected(&stream);
+    Ok((stream, address))
 }
 
 async fn dial_tcp(
     endpoint: &Target,
     config: &Config,
     resolver: Option<&Resolver>,
-    proxy: bool,
+    proxy_server: bool,
     dialing: Option<&Dialing>,
 ) -> io::Result<(TcpStream, IpAddr)> {
     let lookup = async {
-        if proxy {
+        if proxy_server {
             config
                 .lookup_proxy(&endpoint.host, endpoint.port, resolver)
                 .await
@@ -1133,9 +1141,6 @@ async fn dial_tcp(
         let local = stream.local_addr().ok();
         dial.socket.set(local.map(|local| (local, address)));
     });
-    if proxy {
-        crate::outbound::mux::brutal::connected(&stream);
-    }
     Ok((stream, address.ip().to_canonical()))
 }
 
@@ -1247,9 +1252,15 @@ pub(crate) async fn route_target(
         }
     };
     let host = host.to_owned();
+    // A real address may be shared by unrelated names. Use the recovered name for
+    // routing and metadata, but keep the literal in SSH's direct-tcpip request:
+    // sshd matches PermitOpen against that exact destination. Explicit hosts still win.
+    let preserve_ssh_ip = network == Network::Tcp
+        && matches!(mapping, Some(MappedHost::Real(_)))
+        && matches!(&decision.selection.policy, Policy::Proxy(node) if matches!(node.as_ref(), Entry::Ssh(_)));
     if let Some(address) = dial_ip {
         target.host = address.to_string();
-    } else if !host.is_empty() {
+    } else if !preserve_ssh_ip && !host.is_empty() {
         target.host.clone_from(&host);
     }
     Ok(Some(Route {

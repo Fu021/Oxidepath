@@ -21,7 +21,7 @@ python3 compat/behavior.py compare behavior.json
 
 `record` 的每个工作进程有独立的网络和进程命名空间，默认同时运行 CPU 核数两倍的用例组。`--shard 2/4` 只运行四份中的第二份，按 `durations.json` 中的耗时分配。加上 `--reference` 时另记录两轮固定版。与基线不符的组等其他进程结束后单独重跑一次，两轮中有一轮实际返回了基线值的项视为一致，缺项与返回 `null` 分开判断。`compare` 会对这些组给出警告。分片记录在 `first_differences` 中保留首次不同的值，在 `retry_differences` 中保留重跑时与首次已匹配项不同的值。`compare` 只读取记录。每个分片必须有候选记录，记录固定版时两个轮次都要齐全。漏跑、重复、多出计划之外的组、执行失败或与对应的预期值不同都会报错。JSON 对象的键序可以不同，列表顺序必须相同，布尔值与数字分开比较。改正基线后可用原来的记录重新比较。`--durations compat/durations.json` 可更新耗时。
 
-`expected.json` 保存固定版的 12,259 项主对照结果。其中 12,248 项要求候选与固定版一致，另有 11 项按 `observations.py` 的 `DEVIATIONS` 检查。Trojan 分享链接占 4 项，旧式 Shadowsocks 分享链接占 2 项，SOCKS5 拨号重试、统一延迟、DNS 规则集加载、清空 DNS 缓存和 Hysteria2 Realm 客户端各占 1 项。独立脚本在各自的 `KEPT` 中记录差异，单独计数。文中 `#` 加数字指 mihomo 仓库的 issue 或拉取请求。
+`expected.json` 保存固定版的 12,271 项主对照结果。其中 12,254 项要求候选与固定版一致，另有 17 项按 `observations.py` 的 `DEVIATIONS` 检查。前置直连时的代理节点解析占 6 项，Trojan 分享链接占 4 项，旧式 Shadowsocks 分享链接占 2 项，SOCKS5 拨号重试、统一延迟、DNS 规则集加载、清空 DNS 缓存和 Hysteria2 Realm 客户端各占 1 项。独立脚本在各自的 `KEPT` 中记录差异，单独计数。文中 `#` 加数字指 mihomo 仓库的 issue 或拉取请求。
 
 [CI](../.github/workflows/ci.yml) 按分片记录两种架构上的行为，再由 [Compat](../.github/workflows/compat.yml) 比较。固定版、用例或夹具有改动时，CI 同时记录两轮固定版，核对通过后不再重复，直到这些文件再次变化。
 
@@ -67,6 +67,10 @@ python3 compat/quic_shutdown_cases.py --candidate target/release/oxidepath \
 `python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`iptables`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 158 项场景、123 项自动路由及重定向场景（含静态网段与动态规则集组合、规则集刷新、单地址前缀和网段末地址的网关选择、没有 nftables 时的 iptables 规则、`dns-mode` 和系统缺少公网 IPv6 地址的情形）、35 项命名 `type: tun` 监听器场景、33 项 `PATCH /configs` 动态启停场景和 320 项 DNS 劫持报文场景，共 669 项。首次 IPv4 和 IPv6 PTR 查询各等待最多 7 秒，以免延迟的上游记录归入下一项。固定版在 GitHub 的 ARM 主机上偶尔有一次反查未送达上游并返回 SERVFAIL，因此报文场景的固定版最多观测 5 轮，须有两轮与固化结果一致。候选首轮有差异时再运行一轮，只用第二轮结果复核首轮有差异的项。自动路由场景之后另对候选程序运行接管恢复检查，在普通、`auto-redirect` 加 `strict-route`、规则集标记三种配置下，依次清空策略规则、把 TUN 网卡 down 再 up、执行 `nft flush ruleset`，确认几秒内复原且没有流量绕过 TUN。固定版没有这项行为，因此不参与对照。可用 `--stack` 选定一个配置，自动路由、重定向、命名监听器、动态启停和 DNS 劫持报文场景随 `gvisor` 运行，默认设备名和 TUN 启动日志的 6 项场景也随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
 
 Linux TUN 的系统 DNS 接管另由 `tun_system_dns_cases.py` 在隔离环境中检查。脚本用临时 `resolvectl` 记录参数，分别测试顶层 TUN、禁用接管和命名 TUN，以及解析器启用、重载、关闭、重新启用。固定版在没有内置解析器时也会把系统 DNS 指向 TUN，导致系统查询收到 `SERVFAIL`。Oxidepath 此时保留原有的系统 DNS 设置，命名 TUN 退出时也会显式执行 `revert`。直接交给 TUN 的 DNS 请求仍保留固定版的报文行为。
+
+`python3 -B compat/dns_scope_cases.py --candidate target/debug/oxidepath --reference-archive 官方压缩包路径` 使用独立 Linux 网络中的虚拟网卡 `wan0` 在 `fe80::53` 提供 UDP、TCP 解析，覆盖 [上游 #1921](https://github.com/MetaCubeX/mihomo/issues/1921) 涉及的链路本地地址。30 项检查包括 URL 中的 `%25` 转义、网卡名和编号、UDP 截断改用 TCP、`#RULES`、`#DIRECT`、命名直连和选择组保留网卡，以及直接或经选择组拒绝时不发查询。固定版将不存在的网卡名 `2x` 当作编号 2，oxidepath 只把纯数字当作编号，找不到完整网卡名时返回 SERVFAIL。这是 Linux 隔离环境的观测，未在 Android 真机复验。
+
+在安装了 `systemd-resolved`、`dbus-daemon`、`resolvectl` 和 `busctl` 的 Linux 上，可另运行 `python3 -B compat/tun_resolved_smoke.py --candidate target/debug/oxidepath --reference-archive 官方压缩包路径`。脚本隔离用户、进程、挂载和网络命名空间，启动私有服务和两台测试 DNS，分别检查 `system`、`system://`、`dhcp://system`，每种写法 15 项。仅 TUN 接管根域时，固定版把普通查询交回本机存根，每组有 4 项超时。候选程序要求全部得到预期回答，并检查企业域名、动态添加的路由域和另一网卡的 `~.` 只到达指定上游。显式的 `~.` 即使搭配 `DefaultRoute=no` 也必须生效。CI 在 Linux 两种架构各自的第 4 个分片里对候选运行该专项，不计入主对照数量。
 
 Linux 手动路由有一处已知差异。顶层 `ipv6: true` 且同时关闭 `tun.auto-route` 和 `tun.auto-detect-interface` 时，固定版仍为显式绑定 TUN 的 IPv6 出站安装网段路由和按出口网卡匹配的策略规则。oxidepath 保持手动模式，不安装这条策略规则，需要此行为时请自行配置。
 
@@ -217,6 +221,8 @@ DNS 回退用例以不同地址响应区分主上游和回退上游，记录实�
 
 直连 DNS 用例比较 `direct-nameserver` 对 TCP 和 UDP 拨号的影响、`direct-nameserver-follow-policy`、IP-CIDR 先匹配再解析、hosts 优先及直连上游返回 NXDOMAIN 时的行为。规则解析用例另比较 IP 类规则按需解析域名目标时的 `debug` 日志：解析成功的 `[DNS] 域名 --> IP` 与查不到地址时的 `couldn't find ip`，hosts 中的名称在匹配前已有地址，不再解析。用例还检查主查询、代理节点和直连目标使用各自的上游，控制器可以清理直连缓存，并核对 `system` 与 `system://` 的配置接受情况。
 
+`compat/dns_direct_cases.py` 另有 8 项前置拨号检查。`dialer-proxy` 指向 `DIRECT`、选中 `DIRECT` 的代理组或命名直连节点时，固定版把代理服务器的域名交给 `direct-nameserver`，未配置时交给普通解析器。普通解析器如果还要经过同一代理，连接可能无法建立（[上游问题 #2578](https://github.com/MetaCubeX/mihomo/issues/2578)）。Oxidepath 在这三种路径的 TCP 和 SOCKS5 UDP 控制连接上都按代理服务器解析，使用配置的 `proxy-server-nameserver`。用例分别统计三个回环 DNS 上游的请求次数，并检查实际转发。其余两项要求与固定版一致。命中静态 `hosts` 时不查询上游，前置为远端 HTTP 代理时把域名原样交给它。
+
 fake-IP 规则用例检查混合大小写查询在精确、后缀、关键字、通配符、显式区分大小写的正则和 classical 规则集中的匹配结果，以及域名条件的优先级、IPv4 与 IPv6、真实地址是否触发上游查询、默认动作、hosts 优先级和规则集刷新。`RULE-SET` 覆盖域名及 classical 规则集，配置校验覆盖无效动作、无效正则、未知规则集及不适用的 IP 条件。
 
 DNS 上游路由用例记录 HTTP CONNECT 的目标、引导 DNS 查询和代理节点 DNS 查询。覆盖显式代理及含空格的代理组、域名及 IP 规则、主上游、策略和回退、直连覆写与拒绝，以及回环地址跳过网卡绑定。AnyTLS 和 SOCKS5 用例通过固定版上游验证 UDP DNS，另检查 SOCKS5 截断后改走 TCP，以及 AnyTLS 鉴权失败时源站收到的查询数为零。
@@ -265,6 +271,8 @@ Shadowsocks 用例以固定版 mihomo 的 Shadowsocks 入站作为真实上游�
 
 运行 `python3 compat/run.py --smux-only --candidate target/debug/oxidepath` 复验 176 项通用复用行为。用例覆盖 14 种监听器的 `mux-option` 校验、出站开关和连接数的类型转换、字段名大小写优先级，以及 TCP Brutal 参数的配置校验。两端互通时通过回环中继统计外层连接数，并检查控制器的 UDP 与 UoT 字段。VLESS 入站承载 UDP 的回归用例使用默认线程栈，VMess 和带填充的 smux v1 测试在首条 TCP 数据发出后立即等回显，检查缓冲区能否及时刷新。
 
+另运行 `python3 -B compat/smux_recovery_cases.py --candidate target/debug/oxidepath --reference-archive 官方压缩包路径` 复验 [上游 #3568](https://github.com/MetaCubeX/mihomo/issues/3568)。回环中继先延迟一个目标的响应，其他流仍能传输时应继续共用连接。随后暂停整条连接，两端都不发关闭信号。固定版在 `max-connections: 1` 下继续复用无响应的连接，候选应改用新连接。恢复转发后，原来的流仍应能读写，源站不能重复收到任何请求。
+
 TCP Brutal 用例通过独立的 smux v1 回环对端检查带宽交换子流、速率单位和协商后的请求。服务端未启用时，通过带填充的 Shadowsocks 连接分别验证三种复用协议。两端在 HTTP CONNECT 失败前都发起了 20 次协商请求。本机未加载 `tcp-brutal` 模块，服务端启用路径只核对了内核拒绝时的响应。客户端成功路径由回环对端模拟同意协商。
 
 运行 `python3 compat/run.py --hysteria2-inbound-only --candidate target/debug/oxidepath` 复验 39 项 Hysteria2 入站相关行为，其中包含双向 UTF-8 密码认证、UoT v1 和 v2、IPv4 与 IPv6、空数据报和 8192 字节载荷。测试经固定版客户端将 UoT 帧写入 TCP 流，与原生 QUIC 数据报分别验证。
@@ -272,6 +280,8 @@ TCP Brutal 用例通过独立的 smux v1 回环对端检查带宽交换子流、
 运行 `python3 compat/run.py --sudoku-only --candidate target/debug/oxidepath` 可复验 504 项 Sudoku 行为。94 项 sing-mux 观测覆盖双向 TCP 并发、半关闭、IPv4 与 IPv6 UDP、空数据报及控制器字段。使用 `smux` v1 的两端半关闭用例都未收到回显，固定版和 Rust 表现相同。145 项 HTTP 流式与轮询观测包含两端与固定版的互通、控制请求、折行与无冒号请求头处理和本地 HTTPS 中继。故障测试先让下行返回一次 503，再丢弃首批上传的成功响应，检查重试使用相同序号和内容，并确认后续回显没有重复。78 项 WebSocket 观测覆盖双向互通、升级校验、重复握手、回退转发和使用临时 CA 签发证书的本地 TLS 中继。106 项复用相关观测同时覆盖出站和入站，包括服务端先发问候的场景。回环中继记录底层连接数，控制器主动断开共享连接后，先确认出现新的连接，再发起下一次请求。
 
 运行 `python3 compat/run.py --ssh-only --candidate target/debug/oxidepath` 可复验 38 项 SSH 行为，使用本机 OpenSSH 的 `ssh-keygen` 和 `/usr/sbin/sshd`。回环对端只用临时生成的密钥，按客户端标识行计数已建立的 SSH 传输。
+
+另用 `python3 -B compat/ssh_redir_cases.py --candidate target/debug/oxidepath --reference-archive 官方压缩包路径` 检查 [上游 #3600](https://github.com/MetaCubeX/mihomo/issues/3600)。脚本在隔离网络的回环网卡上配置 IPv4、IPv6 文档地址，临时 OpenSSH 只允许向指定数字地址和端口转发。固定版在 `redir-host` 查询后把原先可用的两个数字目标都换成了域名，服务器拒绝连接。oxidepath 继续按还原的域名选组、匹配规则，实际 SSH 转发保留真实 IP。客户端直接指定域名或访问 fake-IP 时，仍需遵守服务端对域名的限制。
 
 运行 `python3 compat/run.py --mieru-only --candidate target/debug/oxidepath` 可复验 125 项 Mieru 行为，包括 29 项拨号链和 10 项 TCP 空闲超时观测。空闲测试通过 `unshare -ru` 在独立 UTS 命名空间中将服务端主机名固定为 `oxidepath-compat`，使固定版的单段读取期限（112 秒）晚于空闲检查。每轮约 68 秒，使用独立连接核对超时前后、默认配置、单字节读取、双向收发、服务端单向下发与重连。关闭复用时，直连和经 SOCKS5 两组各新建六条 UDP 关联，检查首包回显和对端隔离。每一跳都用固定版转发，并通过该跳控制器确认传输协议和目标端口。
 
@@ -420,6 +430,8 @@ ASN 差分覆盖 IPv4/IPv6 目标和 IPv4 来源、按需解析与 `no-resolve`�
 TPROXY UDP 的回包须从原目标地址发出，每个目标地址各需一个绑定该地址的套接字。固定版不限制数量，要等整个会话结束才关闭，目标很多时会占用大量文件描述符（同类问题见 #3343）。Oxidepath 为每个客户端地址最多保留 128 个，超出时关闭最久未用的一个。P2P 客户端的同一端口通常与一百个左右的对端通信，不会频繁轮换；扫描或 DHT 爬取的占用也有上限。套接字空闲 60 秒后关闭，与会话期限一致，接收缓冲区只在有数据时分配。客户端端口暂时不可达引起的 ICMP 错误不会中断接收。套接字被关闭后，客户端继续发往该目标的数据报回到监听套接字，会话不中断。这些行为由单元测试验证。
 
 SOCKS5 UDP 入站之间共用客户端会话，UDP 端口转发按转发分别建立。每个监听套接字最多建立 1,024 个并存的会话，每个会话的接收队列容量为 128 个数据报。`compat/udp_dual_stack_cases.py` 验证了同一客户端经 DIRECT 依次发往 IPv4、IPv6 和原 IPv4 目标时沿用同一源端口。下文的会话期限和会话共用用例还覆盖了 60 秒空闲过期及跨端口转发。负载达到资源上限时的行为仍待差分测试。
+
+同一脚本另有 4 项命名直连节点的 `ip-version` 检查。同一个 SOCKS5 UDP 客户端依次访问三个双栈域名，再回访第一个域名。固定版对每个域名都沿用首包选中节点的地址族设置。`ipv4` 和 `ipv6` 分别使用 IPv4 和 IPv6，`ipv4-prefer` 与 `ipv6-prefer` 还要在目标仅有另一地址族时回退。用例在同一端口监听两个回环地址，记录实际收到数据报的地址族，并核对回包源地址和内容。
 
 控制器返回 Oxidepath 的版本和标识。代理组通过 `/group` 或 `/proxies` 列出，经 `PUT /proxies/{name}` 切换。连接链先列出最终出站，再由内向外列出代理组。选择持久化与 fake-IP 持久化使用 Oxidepath 自己的 JSON 文件。固定版每分配一个 fake-IP 就提交一次数据库，Oxidepath 在后台合并写入，被强制结束时可能丢失最近的映射。`POST /cache/fakeip/flush` 清空 fake-IP 映射并重置分配指针，`POST /cache/dns/flush` 清空主 DNS、代理服务器解析及引导解析缓存。配置补丁接口会拒绝尚未支持的字段。
 

@@ -66,6 +66,7 @@ jobs:
           jq -er '"linux-x86_64", "linux-aarch64", .[].package' packaging/platforms/targets.json > "$RUNNER_TEMP/targets"
           mapfile -t packages < "$RUNNER_TEMP/targets"
           directory="$RUNNER_TEMP/packages"
+          mkdir "$directory"
           files=()
           for package in "${packages[@]}"; do
             extension=tar.gz
@@ -74,8 +75,18 @@ jobs:
             files+=("$archive" "$archive.sha256")
           done
           release="$RUNNER_TEMP/release.json"
-          if ! gh release view "$GITHUB_REF_NAME" --json isDraft,assets > "$release" 2>/dev/null; then
-            mkdir "$directory"
+          endpoint="repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME"
+          if gh api "$endpoint" > "$release" 2>/dev/null; then
+            # 同一提交的重新构建可能有不同的归档时间戳。核对已发布的包本身及其来源。
+            jq -e '.draft == false' "$release" > /dev/null
+            gh release download "$GITHUB_REF_NAME" --dir "$directory" --pattern "oxidepath-${GITHUB_REF_NAME#v}-*"
+          else
+            # 只有尚未发布的标签才创建 Release。网络或权限故障留给重试处理。
+            jq -e '(.status | tostring) == "404"' "$release" > /dev/null || {
+              echo "::error::could not check existing release"
+              exit 1
+            }
+            : > "$release"
             for package in "${packages[@]}"; do
               case "$package" in
                 linux-x86_64|linux-aarch64) artifact=oxidepath-$package ;;
@@ -83,22 +94,26 @@ jobs:
               esac
               gh run download "$GITHUB_RUN_ID" --name "$artifact" --dir "$directory"
             done
-            for file in "${files[@]}"; do
-              test -s "$file" || { echo "::error::missing ${file##*/}"; exit 1; }
-            done
-            (cd "$directory" && sha256sum --check ./*.sha256)
+          fi
+          for i in "${!packages[@]}"; do
+            python3 -B packaging/platforms/unpack.py "${files[2*i]}" --package "${packages[i]}" \
+              --version "${GITHUB_REF_NAME#v}" --revision "$(git rev-parse HEAD)"
+          done
+          if [[ ! -s "$release" ]]; then
             prerelease=()
             if [[ "$GITHUB_REF_NAME" == *-* ]]; then
               prerelease=(--prerelease)
             fi
             gh release create "$GITHUB_REF_NAME" --verify-tag --title "Oxidepath $GITHUB_REF_NAME" \
               --notes-file "docs/releases/$GITHUB_REF_NAME.md" "${prerelease[@]}" "${files[@]}"
-            gh release view "$GITHUB_REF_NAME" --json isDraft,assets > "$release"
+            gh api "$endpoint" > "$release"
           fi
-          jq -e '.isDraft == false' "$release" > /dev/null || { echo "::error::release is still a draft"; exit 1; }
+          jq -e '.draft == false and .tag_name == env.GITHUB_REF_NAME' "$release" > /dev/null
           for file in "${files[@]}"; do
-            jq -e --arg name "${file##*/}" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' "$release" > /dev/null \
-              || { echo "::error::release is missing ${file##*/}"; exit 1; }
+            digest=$(sha256sum -- "$file")
+            jq -e --arg name "${file##*/}" --arg digest "sha256:${digest%% *}" \
+              'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0 and .digest == $digest)' "$release" > /dev/null \
+              || { echo "::error::missing or mismatched release asset ${file##*/}"; exit 1; }
           done
 
   crates-io:

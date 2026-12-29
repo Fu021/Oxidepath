@@ -13,6 +13,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
+    time::{Duration, Instant},
 };
 
 use axum::http::{Method, Request};
@@ -25,11 +26,13 @@ use tokio::{
     sync::Mutex,
     task::JoinHandle,
 };
+use tokio_util::io::InspectReader;
 
 use super::{Entry, Policy, Selection, encode_socks_address, group::invalid, v2ray_h2};
 use crate::{
     config::Config,
     dns::Resolver,
+    egress,
     tunnel::{
         BoxedProxyStream, Target, dial_policy, go_http2, inner,
         opening::{Opening, Quiet},
@@ -71,6 +74,34 @@ enum Transport {
 struct H2Client {
     sender: h2::client::SendRequest<Bytes>,
     reader: JoinHandle<()>,
+    network: usize,
+    replies: Arc<Replies>,
+}
+
+// HTTP/2 CONNECT 在收到应答前就可以写入应用数据。只观察共用的外层连接，
+// 不等额外一个往返，也不在超时后重发已交给它的数据。
+#[derive(Default)]
+struct Replies {
+    received: AtomicBool,
+    pending: std::sync::Mutex<Option<Instant>>,
+}
+
+impl Replies {
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    fn sent(&self, now: Instant) {
+        let mut pending = self.pending.lock().unwrap();
+        // 后续开流不能推迟第一个未获应答的请求的期限。
+        if self.received.swap(false, Ordering::Relaxed) || pending.is_none() {
+            *pending = Some(now);
+        }
+    }
+
+    fn stalled(&self, now: Instant) -> bool {
+        let pending = self.pending.lock().unwrap();
+        !self.received.load(Ordering::Relaxed)
+            && pending.is_some_and(|start| now.saturating_duration_since(start) >= Self::LIMIT)
+    }
 }
 
 impl Transport {
@@ -92,7 +123,12 @@ impl Transport {
 
     fn is_closed(&self) -> bool {
         match self {
-            Self::H2(client) => client.reader.is_finished(),
+            // 仅停止复用，原有流的 Lease 仍持有连接，直到这些流自己结束。
+            Self::H2(client) => {
+                client.reader.is_finished()
+                    || client.network != egress::network_generation()
+                    || client.replies.stalled(Instant::now())
+            }
             Self::Smux(_) => false,
             Self::Yamux(session) => session.is_closed(),
         }
@@ -100,18 +136,44 @@ impl Transport {
 }
 
 impl H2Client {
+    async fn connect(stream: BoxedProxyStream, network: usize) -> io::Result<Self> {
+        let replies = Arc::new(Replies::default());
+        let seen = Arc::clone(&replies);
+        let stream = InspectReader::new(stream, move |data: &[u8]| {
+            if !data.is_empty() {
+                seen.received.store(true, Ordering::Relaxed);
+            }
+        });
+        let (sender, connection) = go_http2::connect_with_frame(stream, go_http2::MUX_FRAME)
+            .await
+            .map_err(io::Error::other)?;
+        let upkeep = go_http2::Upkeep {
+            ping: Some(Duration::from_secs(30)),
+            ..Default::default()
+        };
+        let reader = tokio::spawn(go_http2::drive(connection, upkeep));
+        Ok(Self {
+            sender,
+            reader,
+            network,
+            replies,
+        })
+    }
+
     async fn open(&self) -> io::Result<BoxedProxyStream> {
         let request = Request::builder()
             .method(Method::CONNECT)
             .uri("localhost")
             .body(())
             .map_err(io::Error::other)?;
-        let (response, send) = self
+        let mut sender = self
             .sender
             .clone()
             .ready()
             .await
-            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
+        self.replies.sent(Instant::now());
+        let (response, send) = sender
             .send_request(request, false)
             .map_err(io::Error::other)?;
         Ok(Box::new(v2ray_h2::Stream::connect(response, send)))
@@ -299,6 +361,7 @@ impl Mux {
             port: PORT,
         };
         let policy = Policy::Proxy(Arc::clone(&self.inner));
+        let network = egress::network_generation();
         let dial = dial_policy(&policy, &target, config, resolver);
         let ((stream, remote), socket) = if self.options.brutal.is_some() {
             Box::pin(brutal::capture(dial)).await?
@@ -323,18 +386,7 @@ impl Mux {
             Box::new(Quiet::new(opening))
         };
         let transport = match self.protocol {
-            Protocol::H2 => {
-                let (sender, connection) =
-                    go_http2::connect_with_frame(stream, go_http2::MUX_FRAME)
-                        .await
-                        .map_err(io::Error::other)?;
-                let upkeep = go_http2::Upkeep {
-                    ping: Some(std::time::Duration::from_secs(30)),
-                    ..Default::default()
-                };
-                let reader = tokio::spawn(go_http2::drive(connection, upkeep));
-                Transport::H2(H2Client { sender, reader })
-            }
+            Protocol::H2 => Transport::H2(H2Client::connect(stream, network).await?),
             Protocol::Smux => {
                 let config = tokio_smux::SmuxConfig {
                     keep_alive_disable: true,
@@ -471,4 +523,61 @@ fn datagram(data: &[u8]) -> io::Result<Option<(SocketAddr, usize, usize)>> {
     let length = u16::from_be_bytes([header[port_at + 2], header[port_at + 3]]);
     let end = body + usize::from(length);
     Ok((data.len() >= end).then_some((SocketAddr::new(ip.to_canonical(), port), body, end)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unanswered_opens_share_one_deadline_until_the_peer_replies() {
+        let replies = Replies::default();
+        let start = Instant::now();
+        let deadline = start + Replies::LIMIT;
+        assert!(!replies.stalled(deadline));
+        replies.sent(start);
+        replies.sent(deadline - Duration::from_millis(1));
+        assert!(!replies.stalled(deadline - Duration::from_millis(1)));
+        assert!(replies.stalled(deadline));
+        replies.received.store(true, Ordering::Relaxed);
+        assert!(!replies.stalled(deadline + Replies::LIMIT));
+        replies.sent(deadline);
+        assert!(!replies.stalled(deadline));
+        assert!(replies.stalled(deadline + Replies::LIMIT));
+    }
+
+    #[tokio::test]
+    async fn cancelled_h2_stream_does_not_hide_a_stalled_connection() {
+        let (io, _silent_peer) = tokio::io::duplex(65536);
+        let client = H2Client::connect(Box::new(io), egress::network_generation())
+            .await
+            .unwrap();
+        drop(client.open());
+        assert!(!client.replies.stalled(Instant::now() + Replies::LIMIT));
+        let stream = client.open().await.unwrap();
+        drop(stream);
+        assert!(client.replies.stalled(Instant::now() + Replies::LIMIT));
+    }
+
+    #[tokio::test]
+    async fn network_change_retires_h2_without_aborting_existing_streams() {
+        let (io, _peer) = tokio::io::duplex(65536);
+        let previous = egress::network_generation().wrapping_sub(1);
+        let client = H2Client::connect(Box::new(io), previous).await.unwrap();
+        let session = Arc::new(Session {
+            transport: Transport::H2(client),
+            active: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+            remote: Ipv4Addr::LOCALHOST.into(),
+        });
+        let lease = Lease::new(&session);
+        let mut stream = session.transport.open().await.unwrap();
+        assert!(session.transport.is_closed());
+        drop(session);
+        stream.write_all(b"continues").await.unwrap();
+        let Transport::H2(client) = &lease.0.transport else {
+            unreachable!();
+        };
+        assert!(!client.reader.is_finished());
+    }
 }

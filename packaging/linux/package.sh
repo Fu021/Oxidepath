@@ -34,7 +34,8 @@ git -C "$repo" rev-parse HEAD > "$bundle/REVISION"
 
 (
     cd -- "$staging"
-    tar -czf "$archive" "$name"
+    # 不把构建机账号的 UID/GID 传给安装时以 root 解包的用户。
+    tar --owner=0 --group=0 --numeric-owner -czf "$archive" "$name"
     sha256sum -- "$archive" > "$archive.sha256"
 )
 mkdir -p -- "$output"

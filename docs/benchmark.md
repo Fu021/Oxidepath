@@ -80,7 +80,11 @@ python3 benchmarks/bench_memory_tun.py --meow <meow 路径> \
     main=<基线路径> candidate=<候选路径> > memory-tun.json
 ```
 
-[`bench_memory.py`](../benchmarks/bench_memory.py) 记录五种配置的空闲内存。最简配置与完整配置另测 1,000 条连接、下载后、断开后和连续重载后的内存，并按协议计算 500 条空闲连接的单条开销。[`bench_memory_tun.py`](../benchmarks/bench_memory_tun.py) 在独立网络命名空间中测 TUN。
+[`bench_memory.py`](../benchmarks/bench_memory.py) 记录五种配置的空闲内存。最简配置与完整配置另测 1,000 条连接、下载后、断开后和连续重载后的内存，并按协议计算 500 条空闲连接的单条开销。
+
+[`bench_memory_tun.py`](../benchmarks/bench_memory_tun.py) 在独立网络命名空间中分别测 `system` 和 `gvisor`。保持 300 条连接，每批 50 条，每条依次下载 20,000 和 1,000,000 字节。每批开始前后和传输中每隔约 50 毫秒采样一次，记录观测到的 RSS 峰值。每轮下载结束 1 秒后、断开连接 28 秒后再各测一次。任一下载中断都会使本次测量失败。[多平台接入后的 ARM64 原始记录](../benchmarks/results/2026-12-29-linux-aarch64-platforms/README.md) 区分了加入峰值采样前后的数据。
+
+为 TUN 基准加上 `--reuse` 会在断开前继续复用原来的 300 条连接。每次静置 1、5、15 秒中的一个时长，采样仍连接时的 RSS，再让每条连接下载 1,000,000 字节并核对内容。报告同时记录各次复用的采样峰值、总耗时与有效载荷速率，包含客户端分批调度、内容检查和 RSS 采样的开销。
 
 `--suite full` 只复测完整配置。四个程序各启动四次，每轮把排在首位的程序移到末尾。每次都建立 1,000 条连接，每条下载 2,000,000 字节，全部关闭 28 秒后测一次，再连续重载十次。阶段切换时额外读取 `/proc/<pid>/smaps`，记录主程序可执行段的常驻量和对齐情况。传输期间仍只读内存汇总，避免扫描所有映射影响峰值采样。
 

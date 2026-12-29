@@ -8,17 +8,19 @@
 
 | 系统及处理器 | 包名 | 选择时注意 |
 | --- | --- | --- |
-| Windows | `windows-x86_64`、`windows-aarch64`、`windows-i686` | 依次为 64 位 Intel / AMD、ARM64、32 位 x86 |
+| Windows | `windows-x86_64`、`windows-aarch64`、`windows-i686` | 依次为 64 位 Intel / AMD、ARM64、32 位 x86。Intel / AMD 包的 [Rust 工具链](https://doc.rust-lang.org/stable/rustc/platform-support.html) 要求 Windows 10 或 Windows Server 2016 及以上 |
 | macOS | `macos-aarch64`、`macos-x86_64` | Apple 芯片选前者，Intel 选后者 |
 | Linux / OpenWrt，x86 或 ARM64 | `linux-x86_64-musl`、`linux-aarch64-musl`、`linux-i686` | 依次为 x86-64、ARM64、32 位 x86 |
 | Linux / OpenWrt，32 位 ARM | `linux-armv5`、`linux-armv6`、`linux-armv7` | ARMv5TE 用软浮点，ARMv6、ARMv7 用硬浮点，分别需要 VFPv2、VFPv3-D16 |
 | Linux / OpenWrt，32 位 MIPS | `linux-mips`、`linux-mipsle` | MIPS32r2 软浮点，前者大端，后者小端 |
 | Linux / OpenWrt，64 位 MIPS | `linux-mips64`、`linux-mips64le` | MIPS64r2、N64 ABI，前者大端，后者小端 |
-| Linux，其他 64 位架构 | `linux-loong64`、`linux-ppc64le`、`linux-riscv64`、`linux-s390x` | 龙芯目标为 LoongArch64 新 ABI，需 LSX，旧 ABI1 未覆盖 |
+| Linux，其他 64 位架构 | `linux-loong64`、`linux-ppc64le`、`linux-riscv64`、`linux-s390x` | [龙芯目标](https://doc.rust-lang.org/stable/rustc/platform-support/loongarch-linux.html) 为 LoongArch64 新 ABI，需 LSX，旧 ABI1 未覆盖 |
 | FreeBSD | `freebsd-x86_64`、`freebsd-aarch64`、`freebsd-i686` | 无 TUN，32 位包也不支持进程查找 |
 | Android | `android-aarch64`、`android-armv7`、`android-x86_64`、`android-i686` | 命令行程序，无 APK。编译使用 [API 24](https://raw.githubusercontent.com/aosp-mirror/platform_bionic/master/libc/libc.map.txt) 提供的网卡枚举接口。四个目标均安排模拟器验证，仍需 Android 真机测试 |
 
-Linux 可用 `uname -m` 查看架构，软路由还要核对固件的位数、字节序和浮点指令支持。上表的 Linux 目标按 musl 静态链接构建。普通 glibc 发行版另有 [Linux Packages](https://github.com/Fu021/Oxidepath/actions/workflows/linux-packages.yml) 的 `linux-x86_64` 和 `linux-aarch64` 两个包。x86-64 不另分 v2、v3，32 位 x86 需要 SSE2。项目使用的 `ring` 0.17.14 在编译时要求 SSE 和 SSE2，未覆盖固定版另提供的 386 软浮点目标。
+Linux 可用 `uname -m` 查看架构，软路由还要核对固件的位数、字节序和浮点指令支持。上表的 Linux 目标按 musl 静态链接构建。普通 glibc 发行版另有 [Linux Packages](https://github.com/Fu021/Oxidepath/actions/workflows/linux-packages.yml) 的 `linux-x86_64` 和 `linux-aarch64` 两个包。
+
+x86-64 不另分 v2、v3。32 位 x86 需要 SSE2，[Android x86](https://developer.android.com/ndk/guides/abis#x86) 还需要 SSSE3。项目使用的 `ring` 和 AWS-LC 在 32 位 x86 上都要求 SSE2，无法覆盖固定版另提供的 Linux 386 软浮点包。旧系统的适用范围取决于目标工具链与系统接口，不能仅凭处理器架构判断。
 
 ## 校验和试运行
 
@@ -86,12 +88,12 @@ Windows 和 macOS 在对应系统上原生构建，跳过 Zig 安装。Windows �
 
 ## 验证构建
 
-在上面的 Linux x86-64 主机上继续执行。每个输入目录只放一对安装包和校验文件。脚本校验包、提取程序，再下载并核对同架构的固定版 mihomo，使用回环服务检查配置、HTTP、SOCKS5、DNS、控制器、重载和重启。
+在上面的 Linux x86-64 主机上继续执行。每个输入目录只放一对安装包和校验文件。`unpack.py` 检查校验文件中的包名、摘要、归档目录、程序架构、许可证和 `REVISION`，省略输出目录时只校验。还可以用 `--revision` 指定构建提交的完整 SHA，用 `--version` 指定不带 `v` 的版本号。随后下载并核对同架构的固定版 mihomo，使用回环服务检查配置、HTTP、SOCKS5、DNS、控制器、重载和重启。
 
 ```bash
 smoke="tmp/smoke/$package"
 mkdir -p "$smoke"
-python3 packaging/platforms/unpack.py "tmp/packages/$package" "$smoke"
+python3 packaging/platforms/unpack.py "tmp/packages/$package" "$smoke" --package "$package"
 python3 compat/platform_reference.py "$package" "$smoke"
 python3 compat/platform_smoke.py "$smoke/oxidepath" --reference "$smoke/mihomo" \
   --version "$(cat "$smoke/VERSION")" --json "$smoke/result.json"
@@ -99,10 +101,26 @@ python3 compat/platform_smoke.py "$smoke/oxidepath" --reference "$smoke/mihomo" 
 
 本机单元测试用 `cargo +1.95.0 test --locked`。冒烟测试默认不开 TUN。加 `--tun` 会修改路由、DNS 等系统设置并测试强制退出后的恢复，请沿用工作流中的隔离环境。Windows 工作流还使用 `--windows-strict` 检查严格路由和网卡的 DNS 设置，测试期间会限制其他程序的 IPv6 和 DNS。其他架构的 Linux 包可按清单使用 `--launcher` 指定 QEMU，Android 用 `--adb` 连接测试设备。
 
+macOS 测试显式设置 `dns-mode: hijack`，通过 `scutil --dns` 验证系统解析器，关闭后核对恢复情况。Windows 和 macOS 还分别用 `getaddrinfo` 查询新的测试域名，检查系统解析器是否实际返回 fake-IP。FreeBSD 测试要求程序明确拒绝创建 TUN，并确认没有增加网卡和路由。只有 FreeBSD i686 包允许无法识别发起连接的进程。
+
+Windows 和 macOS 的隔离运行器还会开启 `--route-recovery`。脚本确认测试网卡、目标网段和网关后，删除本次 TUN 在 `198.51.100.0/24` 上的路由。路由自动恢复后，必须能再次通过代理转发。只有完成上述核对才会删除路由，不要在日用主机上执行。
+
+Android 上的 UDP 请求和进程查询需要设备端探针。以 Linux x86-64 主机和 ARM64 测试设备为例，先将 `android-aarch64` 包和对应固定版解到同一个目录，再运行下列命令。连接多个设备时须先用 `ANDROID_SERIAL` 指定目标。要测 TUN，需在有相应权限的隔离设备上额外传入 `--tun`。探针只用于验证，安装包不包含它。
+
+```bash
+smoke=tmp/smoke/android-aarch64
+"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" \
+  -std=c11 -Wall -Wextra -Werror -O2 compat/android_probe.c -o "$smoke/android-probe"
+python3 compat/platform_smoke.py "$smoke/oxidepath" --reference "$smoke/mihomo" --adb \
+  --version "$(cat "$smoke/VERSION")" --json "$smoke/result.json"
+```
+
 有仓库工作流运行权限时，可以用 GitHub CLI 选择多个包，包名用空格分隔。省略 `packages` 会选中全部 26 个目标。Platform Tests 会先打包，再按目标使用原生系统、QEMU、FreeBSD 虚拟机或 Android 模拟器。选中 `linux-x86_64-musl` 时还会在 OpenWrt 的 fw3 和 fw4 根文件系统中测试局域网转发。
 
 ```sh
 gh workflow run platform-tests.yml --ref main -f packages='windows-x86_64 macos-aarch64 linux-x86_64-musl'
 ```
 
-只改动冒烟脚本时，可用 `-f source-run=<运行编号>` 复测已经上传的包，跳过编译和单元测试。来源限本仓库在 `main` 手动启动的 Platform Tests 或 Platform Packages。工作流摘要记录产物来源，复测验证的是原构建的程序。正式发布始终从标签重新构建。
+只改动冒烟脚本时，可用 `-f source-run=<运行编号>` 复测已经上传的包，跳过编译和单元测试。来源限本仓库在 `main` 手动启动的 Platform Tests 或 Platform Packages。复测会用原构建的提交核对包内的 `REVISION`。此时 `packages=all` 仅覆盖该次运行中可下载的包，摘要会列出缺少的目标。显式指定的包缺失时，复测会失败。
+
+正式发布从标签重新构建。上传前逐包核对版本、提交与文件，上传后还要核对 GitHub 返回的每个包及校验文件的 SHA-256。重试已有的 Release 时重新下载并检查已发布的文件，检查通过后才继续发布到 crates.io。

@@ -63,7 +63,33 @@ def accept(listener):
         Thread(target=serve, args=(connection,), daemon=True).start()
 
 
-def measure(binary, stack, port, extra):
+def checked_download(client, size):
+    """同一连接再次传输时，验证内容以及长度，不能把断流计作下载完成。"""
+    client.sendall(struct.pack("!I", size))
+    while size:
+        data = client.recv(min(65536, size))
+        if not data or data != b"x" * len(data):
+            raise ConnectionError(f"invalid resumed transfer with {size} bytes remaining")
+        size -= len(data)
+
+
+def reuse_connections(clients, pid, samples):
+    # 首次进入时已经等过 1 秒。每轮复用全部原连接，不重新拨号。
+    size = 1_000_000
+    for pause in (1, 5, 15):
+        if pause > 1:
+            time.sleep(pause)
+        samples[f"open-idle-{pause}s"] = memory(pid)
+        start = time.monotonic()
+        peak = transfer_all(clients, size, pid, checked_download, batch=50)
+        elapsed = time.monotonic() - start
+        samples[f"resumed-{pause}s-peak"] = peak | {
+            "seconds": round(elapsed, 6),
+            "payload_mbit_s": round(len(clients) * size * 8 / elapsed / 1e6, 2),
+        }
+
+
+def measure(binary, stack, port, extra, *, reuse=False):
     samples = {}
     with tempfile.TemporaryDirectory() as directory:
         config = Path(directory) / "config.yaml"
@@ -93,6 +119,8 @@ def measure(binary, stack, port, extra):
                 samples[f"download-peak-{size}"] = transfer_all(clients, size, process.pid, download, batch=50)
                 time.sleep(1)
                 samples[f"downloaded-{size}"] = memory(process.pid)
+            if reuse:
+                reuse_connections(clients, process.pid, samples)
             for client in clients:
                 client.close()
             time.sleep(28)
@@ -108,6 +136,7 @@ def main():
     parser.add_argument("binaries", nargs="*", metavar="NAME=PATH")
     parser.add_argument("--meow", type=Path, help="meow-rs release pinned by meow-lock.json")
     parser.add_argument("--reference-archive", type=Path)
+    parser.add_argument("--reuse", action="store_true", help="保持原连接，分别静置 1、5、15 秒后再下载并核对内容")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.inside:
@@ -119,6 +148,8 @@ def main():
         with tempfile.TemporaryDirectory() as directory:
             reference = install_reference(args.reference_archive, Path(directory))
             command = ["unshare", "-rn", sys.executable, "-B", str(Path(__file__).resolve()), "--inside"]
+            if args.reuse:
+                command.append("--reuse")
             raise SystemExit(subprocess.call([*command, f"mihomo={reference}", f"meow={args.meow.resolve(strict=True)}", *args.binaries]))
     _, limit = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(limit, 20_000), limit))
@@ -128,7 +159,7 @@ def main():
     report = {}
     for stack in ("system", "gvisor"):
         for name, path in (binary.split("=", 1) for binary in args.binaries):
-            samples = measure(os.path.abspath(path), stack, listener.getsockname()[1], EXTRA.get(name, {}))
+            samples = measure(os.path.abspath(path), stack, listener.getsockname()[1], EXTRA.get(name, {}), reuse=args.reuse)
             report.setdefault(stack, {})[name] = samples
             print(stack, name, {stage: sample["rss_mib"] for stage, sample in samples.items()}, file=sys.stderr, flush=True)
     print(json.dumps(report, indent=1))

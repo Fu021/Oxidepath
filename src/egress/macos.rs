@@ -210,13 +210,18 @@ pub(super) fn routes(tun: &str) -> io::Result<Vec<Route>> {
         .collect())
 }
 
-/// The networks that are routed through the interface.
+/// TUN installs unscoped routes. A route restricted to a specific interface
+/// does not cover traffic from ordinary sockets, even for the same prefix.
 pub(crate) fn networks_through(index: u32) -> io::Result<Vec<IpNet>> {
-    Ok(parse(&table()?)
+    Ok(unscoped_networks(&table()?, index))
+}
+
+fn unscoped_networks(data: &[u8], index: u32) -> Vec<IpNet> {
+    parse(data)
         .into_iter()
-        .filter(|entry| entry.index == index)
+        .filter(|entry| entry.index == index && !entry.scoped)
         .map(|entry| entry.network)
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -264,6 +269,24 @@ mod tests {
                     scoped: false
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn scoped_route_does_not_mask_a_missing_tun_route() {
+        let flags = libc::RTF_UP | libc::RTF_STATIC | libc::RTF_GATEWAY;
+        let present = libc::RTA_DST | libc::RTA_GATEWAY | libc::RTA_NETMASK;
+        let net = [16, 2, 0, 0, 198, 51, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let gateway = [16, 2, 0, 0, 198, 18, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mask = [7, 0, 0, 0, 255, 255, 255];
+        let addresses: &[&[u8]] = &[&net, &gateway, &mask];
+        let mut data = message(flags | libc::RTF_IFSCOPE, 5, addresses, present);
+        data.extend(message(flags, 4, addresses, present));
+        assert!(unscoped_networks(&data, 5).is_empty());
+        data.extend(message(flags, 5, addresses, present));
+        assert_eq!(
+            unscoped_networks(&data, 5),
+            ["198.51.100.0/24".parse::<IpNet>().unwrap()]
         );
     }
 

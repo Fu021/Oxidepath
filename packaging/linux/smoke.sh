@@ -14,7 +14,10 @@ if [[ "$name" != *-linux-"$(uname -m)".tar.gz ]]; then
 fi
 (
     cd -- "$(dirname -- "$archive")"
-    sha256sum --check -- "$name.sha256"
+    if [[ "$(sha256sum -- "$name")" != "$(< "$name.sha256")" ]]; then
+        echo "Checksum or package name mismatch: $name" >&2
+        exit 1
+    fi
 )
 
 test_root=$(mktemp -d)
@@ -42,7 +45,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir "$test_root/bundle" "$test_root/origin"
-tar -xzf "$archive" -C "$test_root/bundle" --strip-components=1
+tar --no-same-owner -xzf "$archive" -C "$test_root/bundle" --strip-components=1
 test -x "$test_root/bundle/oxidepath"
 test -s "$test_root/bundle/LICENSE-boringtun"
 export HOME="$test_root/home" XDG_CONFIG_HOME="$test_root/config"

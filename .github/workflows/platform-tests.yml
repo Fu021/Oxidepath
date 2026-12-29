@@ -57,13 +57,14 @@ jobs:
       freebsd: ${{ steps.select.outputs.freebsd }}
       android: ${{ steps.select.outputs.android }}
       openwrt: ${{ steps.select.outputs.openwrt }}
+      revision: ${{ steps.built.outputs.revision || github.sha }}
     steps:
-      - if: needs.packages.result == 'failure' || inputs.source-run
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - id: built
-        if: needs.packages.result == 'failure' || inputs.source-run
+        # 个别运行器未分配时，复用工作流可能以 cancelled 结束，且没有任何输出。
+        if: inputs.source-run || needs.packages.result != 'success' || !needs.packages.outputs.targets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -73,12 +74,13 @@ jobs:
           # 手动复测只接受本仓库 main 的打包产物。发布流程不接受此输入，始终从头构建。
           if [[ -n "$SOURCE_RUN" ]]; then
             [[ "$SOURCE_RUN" =~ ^[1-9][0-9]*$ && "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" |
-              jq -er --arg repo "$GITHUB_REPOSITORY" '
-                select(.event == "workflow_dispatch" and .head_repository.full_name == $repo and
-                  .head_branch == "main" and (.path == ".github/workflows/platform-tests.yml" or
-                  .path == ".github/workflows/platform-packages.yml")) |
-                "Testing packages from \(.html_url), commit \(.head_sha)"' | tee -a "$GITHUB_STEP_SUMMARY"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" > "$RUNNER_TEMP/source-run.json"
+            jq -er --arg repo "$GITHUB_REPOSITORY" '
+              select(.event == "workflow_dispatch" and .head_repository.full_name == $repo and
+                .head_branch == "main" and (.path == ".github/workflows/platform-tests.yml" or
+                .path == ".github/workflows/platform-packages.yml")) |
+              "Testing packages from \(.html_url), commit \(.head_sha)"' "$RUNNER_TEMP/source-run.json" | tee -a "$GITHUB_STEP_SUMMARY"
+            jq -er '"revision=" + (.head_sha | select(test("^[0-9a-f]{40}$")))' "$RUNNER_TEMP/source-run.json" >> "$GITHUB_OUTPUT"
           fi
           # 被调用的工作流失败时可能没有输出，以本次实际上传的包为准。
           targets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/${SOURCE_RUN:-$GITHUB_RUN_ID}/artifacts" \
@@ -90,6 +92,11 @@ jobs:
               elif ($wanted - map(.package) | length) != 0 then error("missing requested packages")
               else map(select(.package | IN($wanted[]))) end |
               if length == 0 then error("no packages to test") else . end')
+          if [[ -z "$SOURCE_RUN" || "$PACKAGES" == all ]]; then
+            jq -r --argjson available "$targets" '
+              map(.package) - ($available | map(.package)) | select(length > 0) |
+              "Packages unavailable for testing: " + join(", ")' packaging/platforms/targets.json >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
       - id: select
         env:
@@ -173,10 +180,11 @@ jobs:
         shell: bash
         env:
           PACKAGE: ${{ matrix.package }}
+          REVISION: ${{ needs.select.outputs.revision }}
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" packaging/platforms/unpack.py smoke smoke
+          "$python" packaging/platforms/unpack.py smoke smoke --package "$PACKAGE" --revision "$REVISION"
           "$python" compat/platform_reference.py "$PACKAGE" smoke
       - name: Install QEMU
         if: matrix.smoke == 'qemu'
@@ -206,7 +214,7 @@ jobs:
       - name: Run on macOS
         if: matrix.smoke == 'native' && runner.os == 'macOS'
         run: |
-          sudo python3 compat/platform_smoke.py smoke/oxidepath --reference smoke/mihomo --tun \
+          sudo python3 compat/platform_smoke.py smoke/oxidepath --reference smoke/mihomo --tun --route-recovery \
             --version "$(cat smoke/VERSION)" --json smoke/result.json
       # 运行器账户已有管理员权限。
       - name: Run on Windows
@@ -215,7 +223,7 @@ jobs:
         env:
           PYTHONUTF8: '1'
         run: |
-          python compat/platform_smoke.py smoke/oxidepath.exe --reference smoke/mihomo.exe --tun --windows-strict \
+          python compat/platform_smoke.py smoke/oxidepath.exe --reference smoke/mihomo.exe --tun --windows-strict --route-recovery \
             --version "$(cat smoke/VERSION)" --json smoke/result.json
       - &upload
         if: always()
@@ -256,8 +264,15 @@ jobs:
               tar -xpf /tmp/lib32.txz -C /
               service ldconfig restart
             fi
+            # 来宾命令失败会跳过文件回传。先同步报告，再在宿主检查退出状态。
+            status=0
             python3 compat/platform_smoke.py smoke/oxidepath --reference smoke/mihomo --tun \
-              --version "$(cat smoke/VERSION)" --json smoke/result.json
+              --version "$(cat smoke/VERSION)" --json smoke/result.json || status=$?
+            printf '%s\n' "$status" > smoke/freebsd.exit
+      - name: Check the FreeBSD result
+        run: |
+          test "$(cat smoke/freebsd.exit)" = 0
+          test -s smoke/result.json
       - *upload
 
   android:

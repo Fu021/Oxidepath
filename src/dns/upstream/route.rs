@@ -138,7 +138,18 @@ impl Dialer<'_> {
     }
 
     pub(super) async fn tcp(&self, target: &Target) -> io::Result<Tcp> {
-        let addresses = if matches!(self.selector, Selector::Rules) {
+        self.tcp_to(target, None).await
+    }
+
+    /// 数字上游的 IPv6 网卡编号只用于本机拨号。规则和代理仍然使用不带编号的目标。
+    pub(super) async fn tcp_to(
+        &self,
+        target: &Target,
+        known: Option<SocketAddr>,
+    ) -> io::Result<Tcp> {
+        let addresses = if let Some(address) = known {
+            vec![address]
+        } else if matches!(self.selector, Selector::Rules) {
             self.addresses(target).await?
         } else {
             Vec::new()

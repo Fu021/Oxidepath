@@ -2,7 +2,7 @@ use std::{
     error::Error,
     future::Future,
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
     num::NonZeroUsize,
     pin::Pin,
     sync::{Arc, OnceLock, Weak},
@@ -31,6 +31,8 @@ mod fallback;
 mod http;
 mod policy;
 mod quic;
+#[cfg(target_os = "linux")]
+mod resolved;
 mod route;
 mod tls;
 mod wrapper;
@@ -57,6 +59,67 @@ struct NumericServer {
     transport: Transport,
 }
 
+/// URL 中的 IPv6 区域标识。网卡可能在加载配置后才出现，或重连时换了编号。
+#[derive(Clone, PartialEq, Eq)]
+struct ScopedServer {
+    ip: Ipv6Addr,
+    zone: Box<str>,
+    port: Option<u16>,
+    transport: Transport,
+}
+
+impl ScopedServer {
+    fn parse(address: &str, transport: Transport) -> Result<Self, Box<dyn Error>> {
+        // DNS URL 使用 %25 分隔网卡名，resolv.conf 中的 % 则无需转义。
+        let url = crate::go_url::Url::parse(&format!("udp://{address}"))
+            .ok_or("invalid scoped IPv6 address")?;
+        let (ip, zone) = url.hostname().split_once('%').ok_or("missing IPv6 zone")?;
+        if zone.is_empty() || zone.contains(['[', ']', '\0']) {
+            return Err("invalid IPv6 zone".into());
+        }
+        // 只有省略端口才使用 53。固定版接受空端口或越界的十进制端口，但查询会失败。
+        let port = if url.host.ends_with(']') {
+            Some(53)
+        } else {
+            url.port().parse().ok().filter(|port| *port != 0)
+        };
+        Ok(Self {
+            ip: ip.parse()?,
+            zone: zone.into(),
+            port,
+            transport,
+        })
+    }
+
+    fn address(&self) -> io::Result<SocketAddr> {
+        let port = self.port.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS upstream port")
+        })?;
+        // 不能把找不到的网卡名截为数字前缀，否则可能把查询发给另一张网卡。
+        let index = if self.zone.bytes().all(|byte| byte.is_ascii_digit()) {
+            self.zone.parse::<u32>().unwrap_or(0)
+        } else {
+            #[cfg(unix)]
+            {
+                let name = std::ffi::CString::new(self.zone.as_ref()).map_err(io::Error::other)?;
+                // SAFETY: 名称以 NUL 结尾，调用期间有效。
+                unsafe { libc::if_nametoindex(name.as_ptr()) }
+            }
+            #[cfg(windows)]
+            {
+                egress::interface_index(&self.zone)?
+            }
+        };
+        if index == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown IPv6 zone {}", self.zone),
+            ));
+        }
+        Ok(SocketAddrV6::new(self.ip, port, 0, index).into())
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct NamedServer {
     host: String,
@@ -67,6 +130,7 @@ struct NamedServer {
 #[derive(Clone, PartialEq, Eq)]
 enum Endpoint {
     Numeric(NumericServer),
+    Scoped(Box<ScopedServer>),
     /// A UDP or TCP upstream named by host, resolved through the bootstrap servers.
     Named(NamedServer),
     Tls(Arc<TlsServer>),
@@ -149,6 +213,13 @@ impl Endpoint {
             }
             _ => return Err(UnsupportedScheme(transport.to_owned()).into()),
         };
+        if let Some((host, _)) = address.strip_prefix('[').and_then(|s| s.split_once(']'))
+            && host.contains('%')
+        {
+            // 必须先于 SocketAddr 解析，否则 %252 会被错当成网卡 252 而非 2。
+            let scoped = ScopedServer::parse(address, transport)?;
+            return Ok(Self::Scoped(Box::new(scoped)));
+        }
         let bare = address
             .strip_prefix('[')
             .and_then(|address| address.strip_suffix(']'))
@@ -178,6 +249,7 @@ impl Endpoint {
     fn check_listen(&self, listen: Option<SocketAddr>, field: &str) -> Result<(), Box<dyn Error>> {
         let address = match self {
             Self::Numeric(server) => Some(server.address),
+            Self::Scoped(server) => server.address().ok(),
             Self::Tls(server) => server.address(),
             Self::Http(server) => server.address(),
             Self::Quic(server) => server.address(),
@@ -274,6 +346,13 @@ impl Server {
         };
         let mut response = match &self.endpoint {
             Endpoint::Numeric(server) => Box::pin(server.exchange(&dialer, pkt, req)).await?,
+            Endpoint::Scoped(server) => {
+                let numeric = NumericServer {
+                    address: server.address()?,
+                    transport: server.transport,
+                };
+                Box::pin(numeric.exchange(&dialer, pkt, req)).await?
+            }
             Endpoint::Named(server) => Box::pin(server.exchange(&dialer, pkt, req)).await?,
             Endpoint::Tls(server) => Box::pin(server.exchange(&dialer, pkt, req)).await?,
             Endpoint::Http(server) => Box::pin(server.exchange(&dialer, req)).await?,
@@ -299,6 +378,8 @@ impl Server {
             }
             Endpoint::System => {
                 let mut servers = system_servers()?;
+                #[cfg(target_os = "linux")]
+                resolved::route(&mut servers, req).await?;
                 servers.retain(|address| Some(*address) != bootstrap.listen);
                 exchange_plainly(servers, req).await?
             }
@@ -455,7 +536,7 @@ impl Upstreams {
             prefer_h3,
         )? {
             let valid = match &server.endpoint {
-                Endpoint::Numeric(_) | Endpoint::System => true,
+                Endpoint::Numeric(_) | Endpoint::Scoped(_) | Endpoint::System => true,
                 Endpoint::Tls(tls) => tls.address().is_some(),
                 Endpoint::Http(http) => http.address().is_some(),
                 Endpoint::Quic(quic) => quic.address().is_some(),
@@ -653,6 +734,8 @@ impl Upstreams {
 /// Queries the system servers, or mihomo's default ones when none are configured.
 pub(super) async fn system_query(request: &Message) -> io::Result<Message> {
     let mut servers = system_servers().unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    resolved::route(&mut servers, request).await?;
     if servers.is_empty() {
         // The system does have servers, only behind the TUN. Asking public ones instead would
         // silently break names that only the servers of the local network know.
@@ -705,6 +788,10 @@ impl Drop for ExcludedSystemServers {
             if let Some(index) = excluded.iter().position(|address| address == server) {
                 excluded.swap_remove(index);
             }
+        }
+        #[cfg(target_os = "linux")]
+        if excluded.is_empty() {
+            resolved::clear();
         }
     }
 }
@@ -833,7 +920,12 @@ fn configured_servers() -> io::Result<Vec<SocketAddr>> {
 
 #[cfg(not(windows))]
 fn configured_servers() -> io::Result<Vec<SocketAddr>> {
-    Ok(std::fs::read_to_string("/etc/resolv.conf")?
+    read_servers("/etc/resolv.conf")
+}
+
+#[cfg(not(windows))]
+fn read_servers(path: &str) -> io::Result<Vec<SocketAddr>> {
+    Ok(std::fs::read_to_string(path)?
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -848,7 +940,7 @@ fn configured_servers() -> io::Result<Vec<SocketAddr>> {
 /// Link-local servers carry their interface, as in `fe80::1%eth0`.
 #[cfg(not(windows))]
 fn parse_zoned(address: &str) -> Option<SocketAddr> {
-    use std::net::{Ipv6Addr, ToSocketAddrs};
+    use std::net::ToSocketAddrs;
 
     let Some((ip, _)) = address.split_once('%') else {
         return Some(SocketAddr::new(address.parse().ok()?, 53));
@@ -1128,7 +1220,12 @@ impl NumericServer {
             }
             super::trace::log_truncated(&target.host, target.port, request);
         }
-        exchange_frame(dialer.tcp(&target).await?, packet, request).await
+        exchange_frame(
+            dialer.tcp_to(&target, Some(self.address)).await?,
+            packet,
+            request,
+        )
+        .await
     }
 
     async fn exchange_direct(self, packet: &[u8], request: &Message) -> io::Result<Message> {
@@ -1245,6 +1342,52 @@ pub(crate) fn parse_datagram(packet: &[u8], request: &Message) -> io::Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scoped(value: &str) -> Box<ScopedServer> {
+        let Endpoint::Scoped(server) = Endpoint::parse(value, false).unwrap() else {
+            panic!("expected a scoped DNS address: {value}");
+        };
+        server
+    }
+
+    #[test]
+    fn scoped_nameservers_decode_the_url_delimiter_once() {
+        let server = scoped("tcp://[fe80::53%252]:1053#RULES");
+        assert!(server.transport == Transport::Tcp);
+        assert_eq!(
+            server.address().unwrap(),
+            "[fe80::53%2]:1053".parse::<SocketAddr>().unwrap()
+        );
+        let named = scoped("[fe80::53%25w%61n0]");
+        assert!(named.transport == Transport::Udp);
+        assert_eq!(named.zone.as_ref(), "wan0");
+        assert_eq!(named.port, Some(53));
+        assert_eq!(scoped("udp://[fe80::53%25252]").zone.as_ref(), "252");
+    }
+
+    #[test]
+    fn invalid_scopes_and_ports_never_fall_back_to_another_endpoint() {
+        for address in [
+            "[fe80::53%2]:53",
+            "[fe80::53%wan0]:53",
+            "[fe80::53%25]",
+            "[fe80::53%25wan0%00]",
+            "[fe80::53%25wan0%2F]",
+            "[fe80::53%252]:+53",
+            "[fe80::53%252]:53:54",
+        ] {
+            assert!(Endpoint::parse(address, false).is_err(), "{address}");
+        }
+        for address in [
+            "[fe80::53%250]",
+            "[fe80::53%254294967296]",
+            "[fe80::53%252]:",
+            "[fe80::53%252]:0",
+            "[fe80::53%252]:65536",
+        ] {
+            assert!(scoped(address).address().is_err(), "{address}");
+        }
+    }
 
     #[test]
     fn system_dns_exclusions_end_with_the_last_tun_using_each_address() {

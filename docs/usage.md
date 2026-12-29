@@ -317,6 +317,8 @@ proxies:
 
 `padding: true` 启用复用连接的前段填充，`only-tcp: true` 让 UDP 沿用原节点设置。Shadowsocks、VMess、VLESS、Trojan、Sudoku、Hysteria2、TUIC v5 和 ShadowQUIC 命名入站支持 `mux-option.padding: true`，可要求客户端启用填充。这个选项接受布尔值和整数，非零整数表示开启。请勿给布尔值加引号。AnyTLS 和 TrustTunnel 也能接收带填充的复用流，但会忽略监听器的 `mux-option`，仍接受未填充的连接。
 
+使用 `h2mux` 时，如果发起新流后整条复用连接连续 5 秒没有收到任何数据，之后的请求将改用新连接。TUN 监测到默认网卡切换时也会停止复用旧连接。旧连接上的流可继续收发，已发出的数据不会在新连接上重放。
+
 `smux` 的开关接受布尔值或整数，`null` 使用默认值。`max-connections`、`min-streams` 和 `max-streams` 接受整数，也可写成整数文本，例如 `"0x10"` 表示 16。建议直接写十进制整数，带前导零的字符串会按八进制解析。选项名优先匹配原拼写，找不到时再忽略大小写。即使关闭复用，也会校验选项的类型。
 
 Linux 上可通过出站的 `smux.brutal-opts` 和命名监听器的 `mux-option.brutal` 协商 TCP Brutal 带宽。两端都设为 `enabled: true`，并用 `up` 和 `down` 指定发送和接收速率。速率数字默认按 Mbps 解释，也可写成 `"120 KBps"`。每端的发送速率取本端 `up` 与对端 `down` 的较小值。
@@ -465,7 +467,7 @@ rules:
 
 使用 fw3 的 OpenWrt 21.02.7 还需要装有 `iptables-mod-extra`，其中的 `addrtype` 匹配模块用于排除发往路由器自身的连接。如果 `iptables -m addrtype --help` 提示无法加载该模块，请先执行 `opkg update && opkg install iptables-mod-extra`，再启用 `auto-redirect`。
 
-启用自动路由时，Linux 的 `dns-mode` 默认为 `hijack`，把转发来的 DNS 查询改投 TUN。设为 `native` 或 `disabled` 时不安装这些改投规则。除 `disabled` 外，当内置解析器启用且存在 `resolvectl` 时，还会把 systemd-resolved 的默认解析指向 TUN，退出时还原。
+启用自动路由时，Linux 的 `dns-mode` 默认为 `hijack`，把转发来的 DNS 查询改投 TUN。设为 `native` 或 `disabled` 时不安装这些改投规则。除 `disabled` 外，当内置解析器启用且存在 `resolvectl` 时，还会把 systemd-resolved 的默认解析指向 TUN，退出时还原。`disabled` 不会关闭已进入 TUN 的报文所匹配的 `dns-hijack`。
 
 顶层 `tun` 与 mihomo 一致，不读取 `inet4-address`：TUN 的 IPv4 地址取 `dns.fake-ip-range` 首个地址的 `/30`，IPv6 地址使用 `inet6-address`（默认 `fdfe:dcba:9876::1/126`）。关闭顶层 `ipv6` 或系统检测不到可用的 IPv6 单播地址时，不分配 TUN IPv6 地址，也不启用 IPv6 fake-IP。环境变量 `SKIP_SYSTEM_IPV6_CHECK=1` 可跳过系统探测。需要自定义 IPv4 地址时使用命名 TUN 监听器。`gso`、`exclude-src-port`、`exclude-dst-port`、`loopback-address`、`include-package`、`udp-timeout`、`congestion-controller`、`file-descriptor`、`recvmsgx` 等选项按 mihomo 的类型校验并在 `GET /configs` 中回显，在 Linux 上不改变转发。
 
@@ -495,7 +497,9 @@ rules:
 | FreeBSD | 可使用常规代理端口，不提供 TUN。进程查找只在 64 位系统上启用。指定出口网卡时使用该网卡上与目标地址族相同的本地地址。 |
 | OpenWrt | 选择与 CPU 架构匹配的 Linux musl 包。确认内核支持 TUN，自动重定向所需的防火墙组件见 [Linux TUN](#linux-tun)。 |
 
-Android 和 macOS 的宿主程序可通过 `tun.file-descriptor` 传入当前进程已有的 TUN 描述符。宿主负责路由，且要在运行和重载期间保持原描述符有效。oxidepath 校验并使用独立副本，关闭设备时只关闭副本。填 `0` 表示自行创建设备。Android 宿主使用 VpnService 接管流量时，建议关闭 `auto-route`、`auto-detect-interface` 和 `auto-redirect`，由宿主排除代理自身的出站连接，避免流量绕回 TUN。
+Android 和 macOS 的宿主程序可通过 `tun.file-descriptor` 传入当前进程已有的 TUN 描述符。填 `0` 表示自行创建设备。宿主负责路由，并在运行和重载期间保持原描述符有效。oxidepath 校验并使用描述符副本，关闭设备时只关闭副本。两个描述符共享文件状态，启用 TUN 后原描述符也会进入非阻塞模式。宿主不要同时读取这个设备或把它改回阻塞模式。
+
+Android 宿主使用 VpnService 接管流量时，建议关闭 `auto-route`、`auto-detect-interface` 和 `auto-redirect`，由宿主排除代理自身的出站连接，避免流量绕回 TUN。
 
 Windows 可用以下配置提供本机控制器，管道名用 YAML 单引号保留反斜杠。
 
@@ -1341,6 +1345,8 @@ rules:
 
 SSH 出站在一条共享连接上为每个 TCP 目标打开 `direct-tcpip` 通道，连接关闭后再次使用时会重新建立。可用 `dialer-proxy` 指定 HTTP 或 SOCKS5 前置代理，也可指定包含这些节点的选择组。通过控制器关闭对应的 `Inner` 连接会断开共享的 SSH 传输。
 
+客户端直接连接真实 IP 时，DNS 反查得到的域名仍可用于规则匹配，但 SSH 会保留原 IP 和端口，以兼容服务器按数字地址设置的 `PermitOpen`。主动请求域名或连接 fake-IP 时仍转发域名。显式 `hosts` 地址优先。
+
 `private-key` 可直接填写含 `PRIVATE KEY` 的 PEM 文本，也可填写配置目录或 `SAFE_PATHS` 内的文件路径，支持 OpenSSH、PEM、PKCS#8 格式和带口令的私钥。认证先尝试私钥，再尝试 `password`。私钥、口令或 `host-key` 无效时配置加载失败。
 
 省略 `host-key` 时接受任何服务器密钥。填写后只接受列出的密钥，格式与 `authorized_keys` 中的一行相同。默认依次优先 ECDSA、RSA 和 Ed25519 主机密钥，服务器同时提供 RSA 和 Ed25519 时会收到 RSA 密钥。可用 `host-key-algorithms` 指定算法，例如 `ssh-ed25519`。SSH 出站不转发 UDP，匹配到它的 UDP 流量会继续匹配后续规则。客户端标识随机取 `SSH-2.0-OpenSSH_7.0`–`7.9` 或 `8.0`–`8.8`。
@@ -2173,7 +2179,7 @@ Linux 的 `dns.listen-routing-mark` 给新建的 DNS TCP 和 UDP 监听设置 `S
 
 省略 `fake-ip-filter` 时，`dns.msftncsi.com`、`www.msftncsi.com` 和 `www.msftconnecttest.com` 默认使用真实地址，便于 Windows 网络连通性检测。
 
-fake-IP 模式下，查询上游得到的真实地址会记录到反查表中。之后直接连接这些地址时，规则按域名匹配，代理按域名发起请求。设置 `dns.fake-ip-disable-mapping: true` 可关闭这项记录，`hosts` 的地址仍会记录。`redir-host` 模式始终记录，普通模式不记录。与 mihomo 相同，未指定、回环、链路本地、组播和广播地址不会被记录，私有地址会被记录。`RULE-SET` 可引用 `domain` 规则集或 `classical` 规则集中的域名条件，刷新后立即读取最新规则。
+fake-IP 模式下，查询上游得到的真实地址会记录到反查表中。之后直接连接这些地址时，规则按域名匹配，代理通常按域名发起请求。SSH 出站保留客户端指定的真实 IP。设置 `dns.fake-ip-disable-mapping: true` 可关闭这项记录，`hosts` 的地址仍会记录。`redir-host` 模式始终记录，普通模式不记录。与 mihomo 相同，未指定、回环、链路本地、组播和广播地址不会被记录，私有地址会被记录。`RULE-SET` 可引用 `domain` 规则集或 `classical` 规则集中的域名条件，刷新后立即读取最新规则。
 
 `blacklist` 和 `whitelist` 支持域名模式、`rule-set:名称一,名称二` 及 `geosite:分组一,分组二`。`blacklist` 中的匹配项使用真实地址，`whitelist` 中的匹配项使用 fake-IP。规则集名称区分大小写。
 
@@ -2190,6 +2196,12 @@ DoT 上游使用 `tls://`，DoQ 上游使用 `quic://`，默认端口均为 `853
 DoH 上游填写带路径的 `https://` URL，例如 `https://dns.example/dns-query`。客户端通过 TLS 协商 HTTP/2 或 HTTP/1.1，也接受使用相同 DNS 报文格式的明文 `http://` 上游，并默认跟随最多 10 次 HTTP 301/302/303/307/308 重定向（HTTP/3 目前跟随同源重定向）。设置 `dns.prefer-h3: true` 时，所有 HTTPS DoH 上游会并行探测 QUIC 与 TLS，优先使用更快的 HTTP/3 并在不可用时自动回退到 HTTP/2 或 HTTP/1.1；附加 `#h3=true` 则强制仅使用 HTTP/3（不回退）并在查询之间复用 QUIC 连接。DoT、DoQ 和 HTTPS 均默认使用系统信任根并校验证书中的 IP 或域名。可以附加 `#skip-cert-verify=true` 或 `#name-cert-verify=名称`，同时指定时仍按指定名称校验证书。所有 DNS 上游（含隧道内远端 DNS）还支持 `#ecs=<IP或CIDR>`（注入 EDNS0 Client Subnet，单 IP 自动补 `/32` 或 `/128`，非法值忽略）、`#ecs-override=true`（覆写客户端已携带的 ECS，否则保留原 ECS），以及 `#disable-ipv4=true`、`#disable-ipv6=true` 和 `#disable-qtype-<编号>=true`（匹配查询类型时直接返回空权威 NOERROR 应答，并在响应中剔除被屏蔽的记录类型）。多个 URL 片段选项用 `&` 拼接。`disable-qtype` 只接受十进制数字，例如 `#disable-qtype-65=true` 屏蔽 HTTPS 记录。`None`、`ATMA`、`UNSPEC`、`IXFR`、`AXFR`、`MAILB`、`MAILA` 和 `Reserved` 的编号不参与过滤。
 
 `nameserver`、`fallback` 和 `nameserver-policy` 可使用 `rcode://` 本地返回 DNS 状态码，例如 `rcode://name_error` 返回 NXDOMAIN。可选值为 `success`、`format_error`、`server_failure`、`name_error`、`not_implemented` 和 `refused`。同一组上游中，第一个 `rcode://` 条目优先返回。
+
+UDP、TCP 使用链路本地 IPv6 DNS 地址时，在 URL 中用 `%25` 分隔网卡名或编号。例如 `udp://[fe80::53%25wan0]:53` 指定 `wan0`，`tcp://[fe80::53%252]:53` 指定第 2 号网卡。`/etc/resolv.conf` 仍写成 `nameserver fe80::53%wan0`。网卡名称在查询时解析，网卡缺失时不会改用其他接口。
+
+Linux 上的 `system`、`system://` 和 `dhcp://system` 读取系统 DNS。若系统使用 systemd-resolved 的本地存根（`127.0.0.53` 或 `127.0.0.54`），同时 TUN 接管了默认解析，oxidepath 会通过 `busctl` 读取路由域，防止查询又被送回自身。公司内网等按域分流的查询仍由系统解析。其他网卡明确接管 `~.` 时也交给系统。其余查询使用系统列出的普通上游，排除 TUN 自身的地址。
+
+这种组合需要能读取 systemd-resolved 的 D-Bus 属性。如果读取失败，或普通查询只有强制 DNSSEC、强制 DNS over TLS 等无法直接使用的上游，对应查询会失败。可为 `dns.nameserver` 明确指定合适的上游，或设置 `tun.dns-mode: disabled` 保留系统 DNS 设置。
 
 `dhcp://网卡名` 在 Linux 上从该网卡的 DHCPv4 服务器获取 DNS 地址，例如 `dhcp://eth0`。程序在该网卡上广播 DHCPDISCOVER，读取 OFFER 中的 DNS 选项，并经该网卡向这些服务器的 53 端口发送 UDP 查询，多个服务器同时查询并取第一个有效应答。若有与网卡同名的代理或代理组，则改经该节点转发。获取结果缓存 1 小时，网卡地址变化时重新获取；同一时刻只发出一次 DISCOVER，等待最多 60 秒。网卡不存在、没有 IPv4 地址或 OFFER 不含 DNS 选项时，该上游查询失败。该上游不能用作 `default-nameserver`，其他平台暂不支持。
 

@@ -822,7 +822,8 @@ async fn serve_session(
     let mut anytls: Option<AnyTlsAssociation> = None;
     let mut packet_association = None;
     let mut first = true;
-    let mut direct_route = false;
+    // 只有首包选路。同一会话后续遇到新域名时仍需按该直连节点的 ip-version 选择地址。
+    let mut direct_ip_version = None;
     let mut dns_route = false;
     let mut dns_queries = FuturesUnordered::new();
     let mut destinations = HashMap::<String, Destination>::new();
@@ -927,7 +928,9 @@ async fn serve_session(
                         break;
                     }
                     target = routed;
-                    direct_route = selection.policy.is_direct();
+                    direct_ip_version = selection.policy.is_direct().then(|| {
+                        selection.policy.direct_node().map(|node| node.dialing.ip_version()).unwrap_or_default()
+                    });
                     dns_route = selection.policy.is_dns();
                     route_info = Some((selection, host, dns_mode, rule, source_asn, destination_asn, process, rematch_name, special_rules));
                 } else if cached.is_none()
@@ -979,7 +982,7 @@ async fn serve_session(
                     (cached, &association, &trojan, &shadowsocks, &framed, &anytls, &packet_association)
                 {
                     let address = SocketAddr::new(*ip, target.port);
-                    if !direct_route && config.listens_on(address, true) {
+                    if direct_ip_version.is_none() && config.listens_on(address, true) {
                         continue;
                     }
                     address
@@ -999,7 +1002,7 @@ async fn serve_session(
                             Some(IpTunnel::Ip(association)) => association.resolve(&target, config, snapshot.resolver.as_ref()).await,
                             Some(IpTunnel::WireGuard(association)) => association.resolve(&target, config, snapshot.resolver.as_ref()).await,
                             Some(IpTunnel::EasyTier(association)) => association.resolve(&target, config, snapshot.resolver.as_ref()).await,
-                            None if direct_route => config.lookup_direct(&target.host, target.port, resolver).await,
+                            None if direct_ip_version.is_some() => config.lookup_direct(&target.host, target.port, resolver).await,
                             None => config.lookup(&target.host, target.port, resolver).await,
                         }
                         .map_err(|error| io::Error::new(error.kind(), format!("can't resolve ip: {error}")))
@@ -1031,12 +1034,12 @@ async fn serve_session(
                         }
                     };
                     if target.host.parse::<IpAddr>().is_err()
-                        && let Some(node) = route_info.as_ref().and_then(|(selection, ..)| selection.policy.direct_node())
+                        && let Some(version) = direct_ip_version
                     {
-                        node.dialing.order_addresses(&mut addresses);
+                        version.order_addresses(&mut addresses);
                     }
                     // 直连允许发往本进程的监听地址，环路由回环检测在下一跳拒绝。
-                    let Some(address) = addresses.into_iter().find(|address| direct_route || !config.listens_on(*address, true))
+                    let Some(address) = addresses.into_iter().find(|address| direct_ip_version.is_some() || !config.listens_on(*address, true))
                     else { continue };
                     address
                 };
@@ -1281,7 +1284,7 @@ async fn serve_session(
                     let destination = if config.hosts.find(&host).is_some() {
                         Destination::HostsLookup(host)
                     } else {
-                        if direct_route
+                        if direct_ip_version.is_some()
                             && let (Some(shortcut), Some(socket), Some(guard), Some(ip)) = (&shortcut, &direct, &guard, socket_ip)
                         {
                             shortcut.0.path.lock().unwrap().get_or_insert_with(|| DirectPath {

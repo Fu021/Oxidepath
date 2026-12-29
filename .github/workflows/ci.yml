@@ -63,6 +63,7 @@ jobs:
         run: |
           python3 -B -m unittest discover -s compat -p 'test_*.py'
           python3 -B -m unittest discover -s benchmarks -p 'test_*.py'
+          python3 -B -m unittest discover -s packaging/platforms -p 'test_*.py'
           cargo +1.95.0 fmt --all -- --check
           cargo +1.95.0 clippy --locked --all-targets -- -D warnings
           cargo +1.95.0 test --locked
@@ -334,6 +335,14 @@ jobs:
           sudo mkdir -p /dev/net
           if ! test -c /dev/net/tun; then sudo mknod /dev/net/tun c 10 200; fi
           sudo chmod 666 /dev/net/tun
+      - name: Check the system resolver with an isolated TUN
+        if: matrix.shard == 4
+        run: |
+          if ! test -x /usr/lib/systemd/systemd-resolved || ! command -v dbus-daemon >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y dbus-daemon systemd-resolved
+          fi
+          python3 -B compat/tun_resolved_smoke.py --candidate target/debug/oxidepath
       - name: Restore compatibility asset cache
         id: compat-assets-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9

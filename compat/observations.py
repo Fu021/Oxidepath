@@ -16,6 +16,12 @@ DEVIATIONS = {
     },
     # #2780、#3293：规则集加载后重新选择上游。
     "dns-rule-set-loading-after": {"flags": "8580", "upstreams": ["provider"]},
+    # #2578：前置拨号选中直连时，代理服务器仍由 proxy-server-nameserver 解析。
+    **{
+        f"dns-direct-dialer-{network}-{via}": {"direct": 0, "forwarded": True, "primary": 0, "proxy": 1}
+        for network in ("tcp", "udp")
+        for via in ("direct", "group", "named")
+    },
     # 清缓存后重新查询，不与清空前尚未应答的同名请求合并。
     "cache-dns-flush-in-flight": {
         "status": 204, "addresses": ["203.0.113.1", "203.0.113.2", "203.0.113.2"], "queries": 2,

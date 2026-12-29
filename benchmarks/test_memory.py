@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import bench_memory as bench
+import bench_memory_tun as tun
 import bench_udp
 
 
@@ -114,6 +115,33 @@ class UdpCloseTests(unittest.TestCase):
 
 
 class TransferTests(unittest.TestCase):
+    def test_tun_reuse_rejects_truncated_and_incorrect_responses(self):
+        for response in (b"xxx", b"xxxy", b"xxxx"):
+            client, peer = socket.socketpair()
+            with self.subTest(response=response), client, peer:
+                client.settimeout(5)
+                peer.sendall(response)
+                peer.shutdown(socket.SHUT_WR)
+                with nullcontext() if response == b"xxxx" else self.assertRaises(ConnectionError):
+                    tun.checked_download(client, 4)
+                self.assertEqual(peer.recv(4), b"\0\0\0\4")
+
+    def test_tun_reuse_preserves_clients_and_records_each_peak(self):
+        clients = [object(), object()]
+        samples = {}
+        with patch.object(tun.time, "sleep") as sleep, \
+                patch.object(tun.time, "monotonic", side_effect=[1, 2, 7, 8, 23, 24]), \
+                patch.object(tun, "memory", return_value={"rss_mib": 10}), \
+                patch.object(tun, "transfer_all", return_value={"rss_mib": 12}) as transfer:
+            tun.reuse_connections(clients, 123, samples)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(5,), (15,)])
+        self.assertEqual(transfer.call_count, 3)
+        for call in transfer.call_args_list:
+            self.assertIs(call.args[0], clients)
+        for pause in (1, 5, 15):
+            self.assertEqual(samples[f"open-idle-{pause}s"]["rss_mib"], 10)
+            self.assertEqual(samples[f"resumed-{pause}s-peak"]["payload_mbit_s"], 16)
+
     def handshake(self, listener, address):
         peer, _ = listener.accept()
         with peer:
