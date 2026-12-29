@@ -1,0 +1,436 @@
+use super::*;
+use futures::task::noop_waker_ref;
+use std::mem::MaybeUninit;
+
+fn stream() -> TcpStream {
+    TcpStream {
+        src_addr: ([127, 0, 0, 1], 1234).into(),
+        dst_addr: ([127, 0, 0, 1], 4321).into(),
+        notify: Arc::new(Notify::new()),
+        control: Arc::new(SpinMutex::new(TcpSocketControl::new(16, 8))),
+    }
+}
+
+fn write(stream: &mut TcpStream, data: &[u8]) -> usize {
+    let mut cx = Context::from_waker(noop_waker_ref());
+    match Pin::new(stream).poll_write(&mut cx, data) {
+        Poll::Ready(Ok(n)) => n,
+        other => panic!("unexpected write result: {other:?}"),
+    }
+}
+
+fn drain(stream: &TcpStream, expected: &[u8]) {
+    let mut out = [0; 8];
+    let n = stream.control.lock().send_buffer.dequeue_slice(&mut out);
+    assert_eq!(&out[..n], expected);
+}
+
+// Simulate successive stack checks without a wall-clock wait.
+fn check(stream: &TcpStream, second: i64, queued: usize) -> Option<Instant> {
+    let mut next = None;
+    let now = Instant::from_secs(second);
+    let _retired = stream
+        .control
+        .lock()
+        .check_idle_send(queued, now, &mut next);
+    next
+}
+
+#[test]
+fn only_reclaim_after_last_ack_and_an_uninterrupted_idle_interval() {
+    let mut s = stream();
+    assert_eq!(write(&mut s, b""), 0);
+    assert_eq!(check(&s, 0, 0), None);
+    assert_eq!(write(&mut s, b"123456789"), 8);
+    assert_eq!(check(&s, 1, 0), None); // bridge still has data
+    drain(&s, b"12345678");
+    assert_eq!(check(&s, 2, 8), None); // TCP still has unacknowledged data
+    assert_eq!(check(&s, 3, 0), Some(Instant::from_secs(4)));
+    assert_eq!(write(&mut s, b"again"), 5);
+    drain(&s, b"again");
+    assert_eq!(check(&s, 4, 0), Some(Instant::from_secs(5)));
+    assert_eq!(s.control.lock().send_buffer.capacity(), 8);
+    assert_eq!(check(&s, 5, 0), None);
+    assert_eq!(s.control.lock().send_buffer.capacity(), 0);
+    assert_eq!(check(&s, 6, 0), None); // no periodic wakeup
+    assert_eq!(write(&mut s, b"abcdefghi"), 8);
+    drain(&s, b"abcdefgh");
+}
+
+#[test]
+fn half_close_after_reuse_waits_for_all_bytes_and_the_handshake() {
+    let mut s = stream();
+    assert_eq!(write(&mut s, b"one"), 3);
+    drain(&s, b"one");
+    assert!(check(&s, 0, 0).is_some());
+    assert_eq!(check(&s, 1, 0), None);
+    assert_eq!(s.control.lock().send_buffer.capacity(), 0);
+    s.control.lock().recv_state = TcpSocketState::Closed;
+    assert_eq!(write(&mut s, b"two"), 3);
+    let mut cx = Context::from_waker(noop_waker_ref());
+    assert!(Pin::new(&mut s).poll_shutdown(&mut cx).is_pending());
+    assert!(!s.control.lock().ready_to_close(TcpState::Established));
+    assert_eq!(check(&s, 2, 0), None);
+    drain(&s, b"two");
+    assert!(!s.control.lock().ready_to_close(TcpState::Listen));
+    assert!(!s.control.lock().ready_to_close(TcpState::SynReceived));
+    assert!(s.control.lock().ready_to_close(TcpState::Established));
+    assert_eq!(check(&s, 3, 0), None);
+    s.control.lock().send_state = TcpSocketState::Closing;
+    assert_eq!(check(&s, 4, 3), None);
+    assert_eq!(s.control.lock().send_buffer.capacity(), 8);
+    assert_eq!(check(&s, 5, 0), None);
+    assert_eq!(s.control.lock().send_buffer.capacity(), 0);
+    assert!(s.control.lock().send_waker.is_some());
+    assert!(matches!(
+        Pin::new(&mut s).poll_write(&mut cx, b"late"),
+        Poll::Ready(Err(err)) if err.kind() == std::io::ErrorKind::BrokenPipe
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn final_ack_preserves_data_queued_behind_a_full_read_buffer() {
+    exercise_final_ack(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn final_ack_releases_the_closed_socket_when_the_reader_drops() {
+    exercise_final_ack(true).await;
+}
+
+// All endpoints share one client address and port.
+#[derive(Clone, Copy)]
+struct Target(u8, u16);
+
+impl Target {
+    fn segment(self, seq: u32, ack: Option<u32>, fin: bool, payload: &[u8]) -> Vec<u8> {
+        let tcp = etherparse::PacketBuilder::ipv4([10, 0, 0, 2], [198, 18, 0, self.0], 64)
+            .tcp(1234, self.1, seq, 4096);
+        let tcp = match ack {
+            Some(ack) => tcp.ack(ack),
+            None => tcp.syn(),
+        };
+        let mut bytes = Vec::new();
+        let tcp = if fin { tcp.fin() } else { tcp };
+        tcp.write(&mut bytes, payload).unwrap();
+        bytes
+    }
+
+    async fn reply(self, frames: &mut Receiver<Vec<u8>>, ack: u32, fin: bool) -> u32 {
+        loop {
+            let frame = frames.recv().await.unwrap();
+            let ip = IpPacket::new_checked(frame.as_slice()).unwrap();
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            assert!(tcp.ack() && !tcp.rst());
+            if ip.src_addr() != std::net::IpAddr::from([198, 18, 0, self.0])
+                || tcp.src_port() != self.1
+            {
+                continue;
+            }
+            if tcp.ack_number().0 as u32 == ack && tcp.fin() == fin && tcp.window_len() > 0 {
+                assert_eq!(tcp.syn(), ack == 1 && !fin);
+                return tcp.seq_number().0 as u32;
+            }
+        }
+    }
+
+    async fn finish(
+        self,
+        tx: &Sender<Vec<u8>>,
+        frames: &mut Receiver<Vec<u8>>,
+        stream: &mut TcpStream,
+        seq: u32,
+        ack: u32,
+    ) {
+        use std::future::poll_fn;
+        // We acknowledged the peer's FIN before local shutdown, so this FIN enters
+        // LAST-ACK. Wait for the stack to process its ACK before draining either queue.
+        {
+            let mut closing =
+                std::pin::pin!(poll_fn(|cx| Pin::new(&mut *stream).poll_shutdown(cx)));
+            assert!(futures::poll!(closing.as_mut()).is_pending());
+            let fin = self.reply(frames, seq, true).await;
+            assert_eq!(fin, ack);
+            tx.send(self.segment(seq, Some(fin.wrapping_add(1)), false, b""))
+                .await
+                .unwrap();
+            closing.await.unwrap();
+        }
+        assert_eq!(stream.control.lock().send_state, TcpSocketState::Closed);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropping_a_stream_while_its_syn_is_queued_still_completes_the_handshake() {
+    use futures::StreamExt;
+    use tokio::sync::mpsc::channel;
+
+    let dest = Target(1, 4321);
+    let (tx, packets) = channel(8);
+    let (output, mut frames) = channel(1);
+    // With no egress capacity the virtual device leaves the SYN in its input queue.
+    output.try_send(Vec::new()).unwrap();
+    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
+    let task = tokio::spawn(runner);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tx.send(dest.segment(0, None, false, b"")).await.unwrap();
+        let stream = listener.next().await.unwrap().0;
+        let control = stream.control.clone();
+        drop(stream);
+        tokio::task::yield_now().await;
+        assert_eq!(control.lock().send_state, TcpSocketState::Close);
+        assert!(frames.recv().await.unwrap().is_empty());
+        let ack = dest.reply(&mut frames, 1, false).await.wrapping_add(1);
+        tx.send(dest.segment(1, Some(ack), false, b""))
+            .await
+            .unwrap();
+        assert_eq!(dest.reply(&mut frames, 1, true).await, ack);
+    })
+    .await
+    .expect("a rejected stream lost its queued SYN");
+    task.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reset_during_handshake_releases_tuple_for_the_next_syn() {
+    exercise_handshake_reset(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reset_immediately_followed_by_syn_does_not_reopen_the_old_stream() {
+    exercise_handshake_reset(true).await;
+}
+
+async fn exercise_handshake_reset(same_batch: bool) {
+    use futures::StreamExt;
+    use std::future::poll_fn;
+    use tokio::sync::mpsc::{channel, error::TryRecvError};
+
+    let (tx, packets) = channel(8);
+    let (output, mut frames) = channel(8);
+    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
+    let task = tokio::spawn(runner);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let dest = Target(1, 4321);
+        tx.send(dest.segment(0, None, false, b"")).await.unwrap();
+        let mut old = listener.next().await.unwrap().0;
+        let ack = dest.reply(&mut frames, 1, false).await.wrapping_add(1);
+        // A server-first protocol can already have queued a greeting in SYN-RECEIVED.
+        assert_eq!(write(&mut old, b"old"), 3);
+        let mut reset = Vec::new();
+        etherparse::PacketBuilder::ipv4([10, 0, 0, 2], [198, 18, 0, dest.0], 64)
+            .tcp(1234, dest.1, 1, 4096)
+            .rst()
+            .ack(ack)
+            .write(&mut reset, b"")
+            .unwrap();
+        tx.try_send(reset).unwrap();
+        if same_batch {
+            // No yield between packets. A Listen socket left by RST must not
+            // consume the following SYN using the stale stream and greeting.
+            tx.try_send(dest.segment(0, None, false, b"")).unwrap();
+        }
+
+        // EOF proves the runner processed the reset without dropping the old reader.
+        let mut bytes = [0; 8];
+        let mut buf = ReadBuf::new(&mut bytes);
+        poll_fn(|cx| Pin::new(&mut old).poll_read(cx, &mut buf))
+            .await
+            .unwrap();
+        assert!(buf.filled().is_empty());
+        assert_eq!(old.control.lock().send_state, TcpSocketState::Closed);
+
+        if !same_batch {
+            tx.send(dest.segment(0, None, false, b"")).await.unwrap();
+        }
+        let mut fresh = listener.next().await.unwrap().0;
+        assert!(!Arc::ptr_eq(&old.control, &fresh.control));
+        let ack = dest.reply(&mut frames, 1, false).await.wrapping_add(1);
+        tx.send(dest.segment(1, Some(ack), false, b""))
+            .await
+            .unwrap();
+        tx.send(dest.segment(1, Some(ack), false, b"new"))
+            .await
+            .unwrap();
+        poll_fn(|cx| Pin::new(&mut fresh).poll_read(cx, &mut buf))
+            .await
+            .unwrap();
+        assert_eq!(buf.filled(), b"new");
+        assert!(matches!(
+            listener.stream_rx.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+    })
+    .await
+    .expect("handshake reset or tuple reuse timed out");
+    task.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retransmitted_syn_is_unique_per_live_tuple() {
+    use futures::StreamExt;
+    use std::future::poll_fn;
+    use tokio::sync::mpsc::{channel, error::TryRecvError};
+
+    async fn connect(
+        target: Target,
+        tx: &Sender<Vec<u8>>,
+        frames: &mut Receiver<Vec<u8>>,
+        listener: &mut TcpListener,
+        marker: u8,
+        retry: bool,
+    ) -> (TcpStream, u32) {
+        let syn = target.segment(0, None, false, b"");
+        tx.send(syn.clone()).await.unwrap();
+        if retry {
+            // Two SYNs queued before the first poll, then a retransmit while
+            // the SYN-ACK is still outstanding.
+            tx.send(syn.clone()).await.unwrap();
+        }
+        let (mut stream, src, dst) = listener.next().await.unwrap();
+        assert_eq!(src, SocketAddr::from(([10, 0, 0, 2], 1234)));
+        assert_eq!(dst, SocketAddr::from(([198, 18, 0, target.0], target.1)));
+        let ack = target.reply(frames, 1, false).await.wrapping_add(1);
+        if retry {
+            tx.send(syn).await.unwrap();
+        }
+        tx.send(target.segment(1, Some(ack), false, b""))
+            .await
+            .unwrap();
+        tx.send(target.segment(1, Some(ack), false, &[marker]))
+            .await
+            .unwrap();
+        // Processing the marker proves every earlier SYN reached the runner.
+        let mut byte = [0];
+        let mut read = ReadBuf::new(&mut byte);
+        poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, &mut read))
+            .await
+            .unwrap();
+        assert_eq!(read.filled(), &[marker]);
+        assert!(matches!(
+            listener.stream_rx.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        (stream, ack)
+    }
+
+    let (tx, packets) = channel(16);
+    let (output, mut frames) = channel(16);
+    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
+    let task = tokio::spawn(runner);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let dest = Target(1, 4321);
+        let (mut first, ack) = connect(dest, &tx, &mut frames, &mut listener, 1, true).await;
+        let second = connect(Target(2, 4321), &tx, &mut frames, &mut listener, 2, false).await;
+        let third = connect(Target(1, 4322), &tx, &mut frames, &mut listener, 3, false).await;
+
+        tx.send(dest.segment(2, Some(ack), true, b""))
+            .await
+            .unwrap();
+        dest.reply(&mut frames, 3, false).await;
+        dest.finish(&tx, &mut frames, &mut first, 3, ack).await;
+        drop(first);
+        let fresh = connect(dest, &tx, &mut frames, &mut listener, 4, true).await;
+        for stream in [second.0, third.0, fresh.0] {
+            assert_eq!(stream.control.lock().recv_state, TcpSocketState::Normal);
+        }
+    })
+    .await
+    .expect("SYN retry or tuple reuse timed out");
+    task.abort();
+}
+
+async fn exercise_final_ack(drop_unread: bool) {
+    use futures::StreamExt;
+    use std::future::poll_fn;
+    use tokio::sync::mpsc::channel;
+
+    let dest = Target(1, 4321);
+    let (tx, packets) = channel(8);
+    let (output, mut frames) = channel(8);
+    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
+    let task = tokio::spawn(runner);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tx.send(dest.segment(0, None, false, b"")).await.unwrap();
+        let mut stream = listener.next().await.unwrap().0;
+        let ack = dest.reply(&mut frames, 1, false).await.wrapping_add(1);
+        tx.send(dest.segment(1, Some(ack), false, b""))
+            .await
+            .unwrap();
+
+        // Fill the bridge, wait for the window to reopen, then send the tail and FIN.
+        tx.send(dest.segment(1, Some(ack), false, b"0123456789abcdef"))
+            .await
+            .unwrap();
+        dest.reply(&mut frames, 17, false).await;
+        assert_eq!(stream.control.lock().recv_buffer.len(), 16);
+        tx.send(dest.segment(17, Some(ack), true, b"tail"))
+            .await
+            .unwrap();
+        dest.reply(&mut frames, 22, false).await;
+
+        dest.finish(&tx, &mut frames, &mut stream, 22, ack).await;
+
+        if drop_unread {
+            // A closed socket with unread TCP data no longer receives packet events.
+            // The reader's Drop must wake the runner and retire this socket.
+            let control = Arc::downgrade(&stream.control);
+            drop(stream);
+            while control.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!task.is_finished());
+            return;
+        }
+
+        // The old TCP connection is closed but its tail is still in smoltcp.
+        // The same tuple must be available before the previous reader drains it.
+        tx.send(dest.segment(0, None, false, b"")).await.unwrap();
+        let mut fresh = listener.next().await.unwrap().0;
+        let ack = dest.reply(&mut frames, 1, false).await.wrapping_add(1);
+        tx.send(dest.segment(1, Some(ack), false, b""))
+            .await
+            .unwrap();
+
+        let mut bytes = [0; 24];
+        let mut buf = ReadBuf::new(&mut bytes);
+        loop {
+            let before = buf.filled().len();
+            poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, &mut buf))
+                .await
+                .unwrap();
+            if buf.filled().len() == before {
+                break;
+            }
+        }
+        assert_eq!(buf.filled(), b"0123456789abcdeftail");
+
+        // Retiring the old reader must leave the replacement socket registered.
+        tx.send(dest.segment(1, Some(ack), false, b"new"))
+            .await
+            .unwrap();
+        buf.clear();
+        poll_fn(|cx| Pin::new(&mut fresh).poll_read(cx, &mut buf))
+            .await
+            .unwrap();
+        assert_eq!(buf.filled(), b"new");
+    })
+    .await
+    .expect("TCP half-close timed out");
+    task.abort();
+}
+
+#[test]
+fn short_read_initializes_only_the_bytes_dequeued() {
+    let mut s = stream();
+    assert_eq!(s.control.lock().recv_buffer.enqueue_slice(b"ping"), 4);
+    let mut storage = [MaybeUninit::uninit(); 32];
+    let mut buf = ReadBuf::uninit(&mut storage);
+    let mut cx = Context::from_waker(noop_waker_ref());
+    assert!(matches!(
+        Pin::new(&mut s).poll_read(&mut cx, &mut buf),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(buf.filled(), b"ping");
+    assert_eq!(buf.initialized().len(), 4);
+}

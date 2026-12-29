@@ -44,6 +44,8 @@ enum TcpSocketState {
 
 struct TcpSocketControl {
     send_buffer: RingBuffer<'static, u8>,
+    send_buffer_size: u32,
+    send_idle: bool,
     send_waker: Option<Waker>,
     recv_buffer: RingBuffer<'static, u8>,
     recv_waker: Option<Waker>,
@@ -51,9 +53,62 @@ struct TcpSocketControl {
     send_state: TcpSocketState,
 }
 
-struct TcpSocketCreation {
-    control: SharedControl,
-    socket: TcpSocket<'static>,
+impl TcpSocketControl {
+    fn new(recv_buffer_size: u32, send_buffer_size: u32) -> Self {
+        Self {
+            // The bridge needs no storage before the first write. The actual
+            // TCP socket still has its full receive and retransmit windows.
+            send_buffer: RingBuffer::new(Vec::new()),
+            send_buffer_size,
+            send_idle: false,
+            send_waker: None,
+            recv_buffer: RingBuffer::new(vec![0u8; recv_buffer_size as usize]),
+            recv_waker: None,
+            recv_state: TcpSocketState::Normal,
+            send_state: TcpSocketState::Normal,
+        }
+    }
+
+    fn ready_to_close(&self, state: TcpState) -> bool {
+        self.send_state == TcpSocketState::Close
+            && self.send_buffer.is_empty()
+            && !matches!(state, TcpState::Listen | TcpState::SynReceived)
+    }
+
+    // Require two consecutive idle checks a second apart. A write in
+    // between clears the mark even if the new data has already been ACKed.
+    fn check_idle_send(
+        &mut self,
+        queued: usize,
+        now: Instant,
+        next_check: &mut Option<Instant>,
+    ) -> Option<RingBuffer<'static, u8>> {
+        let drained =
+            queued == 0 && self.send_buffer.capacity() != 0 && self.send_buffer.is_empty();
+        let idle =
+            drained && self.send_state == TcpSocketState::Normal && self.send_waker.is_none();
+        // After SHUT_WR no new writes are possible. A shutdown waiter
+        // needs the final ACK notification, not the empty bridge ring.
+        if (idle && self.send_idle) || (drained && self.send_state == TcpSocketState::Closing) {
+            self.send_idle = false;
+            return Some(std::mem::replace(
+                &mut self.send_buffer,
+                RingBuffer::new(Vec::new()),
+            ));
+        }
+        self.send_idle = idle;
+        if idle {
+            *next_check = Some(now + Duration::from_secs(1));
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SocketKey {
+    Connection(SocketAddr, SocketAddr),
+    // A closed stream can still have unread data when a new SYN reuses its addresses.
+    Draining(SocketHandle),
 }
 
 type SharedNotify = Arc<Notify>;
@@ -70,16 +125,15 @@ impl TcpListenerRunner {
         iface_ingress_tx_avail: Arc<AtomicBool>,
         tcp_rx: Receiver<AnyIpPktFrame>,
         stream_tx: UnboundedSender<TcpStream>,
-        sockets: HashMap<SocketHandle, SharedControl>,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
     ) -> Runner {
         Runner::new(async move {
             let notify = Arc::new(Notify::new());
-            let (socket_tx, socket_rx) = unbounded_channel::<TcpSocketCreation>();
+            let (socket_tx, socket_rx) = unbounded_channel();
             let res = tokio::select! {
-                v = Self::handle_packet(notify.clone(), iface_ingress_tx, iface_ingress_tx_avail.clone(), tcp_rx, stream_tx, socket_tx, tcp_recv_buffer_size, tcp_send_buffer_size) => v,
-                v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, sockets, socket_rx) => v,
+                v = Self::handle_packet(notify.clone(), iface_ingress_tx, iface_ingress_tx_avail.clone(), tcp_rx, socket_tx) => v,
+                v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, socket_rx, stream_tx, tcp_recv_buffer_size, tcp_send_buffer_size) => v,
             };
             res?;
             trace!("VirtDevice::poll thread exited");
@@ -87,17 +141,14 @@ impl TcpListenerRunner {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_packet(
         notify: SharedNotify,
         iface_ingress_tx: UnboundedSender<Vec<u8>>,
         iface_ingress_tx_avail: Arc<AtomicBool>,
         mut tcp_rx: Receiver<AnyIpPktFrame>,
-        stream_tx: UnboundedSender<TcpStream>,
-        socket_tx: UnboundedSender<TcpSocketCreation>,
-        tcp_recv_buffer_size: u32,
-        tcp_send_buffer_size: u32,
+        socket_tx: UnboundedSender<(SocketAddr, SocketAddr)>,
     ) -> std::io::Result<()> {
+        let mut reset_pending = false;
         while let Some(frame) = tcp_rx.recv().await {
             let packet = match IpPacket::new_checked(frame.as_slice()) {
                 Ok(p) => p,
@@ -128,14 +179,61 @@ impl TcpListenerRunner {
                     continue;
                 }
             };
-            let src_port = packet.src_port();
-            let dst_port = packet.dst_port();
-
-            let src_addr = SocketAddr::new(src_ip, src_port);
-            let dst_addr = SocketAddr::new(dst_ip, dst_port);
-
-            // TCP first handshake packet, create a new Connection
+            // Forward retransmitted SYNs to TCP too. Only the socket owner
+            // can tell whether this pair of endpoints needs a new stream.
             if packet.syn() && !packet.ack() {
+                let src = SocketAddr::new(src_ip, packet.src_port());
+                let dst = SocketAddr::new(dst_ip, packet.dst_port());
+                // A handshake RST reverts the old socket to LISTEN. Give
+                // handle_socket a chance to retire it before passing a new
+                // SYN to that same listener, even in a single input batch.
+                if reset_pending {
+                    while iface_ingress_tx_avail.load(Ordering::Acquire) {
+                        tokio::task::yield_now().await;
+                    }
+                    reset_pending = false;
+                }
+                socket_tx
+                    .send((src, dst))
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
+            }
+            reset_pending |= packet.rst();
+
+            // Pipeline tcp stream packet
+            iface_ingress_tx
+                .send(frame)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
+            iface_ingress_tx_avail.store(true, Ordering::Release);
+            notify.notify_one();
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_socket(
+        notify: SharedNotify,
+        mut device: VirtualDevice,
+        mut iface: Interface,
+        iface_ingress_tx_avail: Arc<AtomicBool>,
+        mut socket_rx: UnboundedReceiver<(SocketAddr, SocketAddr)>,
+        stream_tx: UnboundedSender<TcpStream>,
+        tcp_recv_buffer_size: u32,
+        tcp_send_buffer_size: u32,
+    ) -> std::io::Result<()> {
+        let mut sockets: HashMap<SocketKey, (SocketHandle, SharedControl)> = HashMap::new();
+        let mut socket_set = SocketSet::new(vec![]);
+        let mut next_check = None;
+        loop {
+            while let Ok((src_addr, dst_addr)) = socket_rx.try_recv() {
+                let key = SocketKey::Connection(src_addr, dst_addr);
+                if let Some(&(handle, _)) = sockets.get(&key) {
+                    if socket_set.get::<TcpSocket>(handle).state() != TcpState::Closed {
+                        continue;
+                    }
+                    let old = sockets.remove(&key).unwrap();
+                    sockets.insert(SocketKey::Draining(handle), old);
+                }
+
                 let mut socket = TcpSocket::new(
                     TcpSocketBuffer::new(vec![0u8; tcp_recv_buffer_size as usize]),
                     TcpSocketBuffer::new(vec![0u8; tcp_send_buffer_size as usize]),
@@ -153,14 +251,10 @@ impl TcpListenerRunner {
 
                 trace!("created TCP connection for {} <-> {}", src_addr, dst_addr);
 
-                let control = Arc::new(SpinMutex::new(TcpSocketControl {
-                    send_buffer: RingBuffer::new(vec![0u8; tcp_send_buffer_size as usize]),
-                    send_waker: None,
-                    recv_buffer: RingBuffer::new(vec![0u8; tcp_recv_buffer_size as usize]),
-                    recv_waker: None,
-                    recv_state: TcpSocketState::Normal,
-                    send_state: TcpSocketState::Normal,
-                }));
+                let control = Arc::new(SpinMutex::new(TcpSocketControl::new(
+                    tcp_recv_buffer_size,
+                    tcp_send_buffer_size,
+                )));
 
                 stream_tx
                     .send(TcpStream {
@@ -170,34 +264,7 @@ impl TcpListenerRunner {
                         control: control.clone(),
                     })
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
-                socket_tx
-                    .send(TcpSocketCreation { control, socket })
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
-            }
-
-            // Pipeline tcp stream packet
-            iface_ingress_tx
-                .send(frame)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
-            iface_ingress_tx_avail.store(true, Ordering::Release);
-            notify.notify_one();
-        }
-        Ok(())
-    }
-
-    async fn handle_socket(
-        notify: SharedNotify,
-        mut device: VirtualDevice,
-        mut iface: Interface,
-        iface_ingress_tx_avail: Arc<AtomicBool>,
-        mut sockets: HashMap<SocketHandle, SharedControl>,
-        mut socket_rx: UnboundedReceiver<TcpSocketCreation>,
-    ) -> std::io::Result<()> {
-        let mut socket_set = SocketSet::new(vec![]);
-        loop {
-            while let Ok(TcpSocketCreation { control, socket }) = socket_rx.try_recv() {
-                let handle = socket_set.add(socket);
-                sockets.insert(handle, control);
+                sockets.insert(key, (socket_set.add(socket), control));
             }
 
             let before_poll = Instant::now();
@@ -211,29 +278,25 @@ impl TcpListenerRunner {
 
             // Check all the sockets' status
             let mut sockets_to_remove = Vec::new();
+            // One deadline for the whole stack, only while a drained buffer
+            // awaits confirmation. Otherwise look for one during normal polls.
+            let check_idle = !matches!(next_check, Some(at) if at > before_poll);
+            if check_idle {
+                next_check = None;
+            }
 
-            for (socket_handle, control) in sockets.iter() {
-                let socket_handle = *socket_handle;
-                let socket = socket_set.get_mut::<TcpSocket>(socket_handle);
+            let input_drained = !iface_ingress_tx_avail.load(Ordering::Acquire);
+            for (&key, (handle, control)) in &sockets {
+                let socket = socket_set.get_mut::<TcpSocket>(*handle);
+                // A handshake RST returns a passive socket to LISTEN. Our
+                // listeners are single-use. Never discard a new listener
+                // while backpressure could still be holding its first SYN.
+                if input_drained && socket.state() == TcpState::Listen {
+                    socket.close();
+                }
                 let mut control = control.lock();
 
-                // Remove the socket only when it is in the closed state.
-                if socket.state() == TcpState::Closed {
-                    sockets_to_remove.push(socket_handle);
-
-                    control.send_state = TcpSocketState::Closed;
-                    control.recv_state = TcpSocketState::Closed;
-
-                    if let Some(waker) = control.send_waker.take() {
-                        waker.wake();
-                    }
-                    if let Some(waker) = control.recv_waker.take() {
-                        waker.wake();
-                    }
-
-                    trace!("closed TCP connection");
-                    continue;
-                }
+                let closed = socket.state() == TcpState::Closed;
 
                 // SHUT_WR — only close once the send_buffer has been fully
                 // drained into the smoltcp socket.  Closing earlier transitions
@@ -241,10 +304,7 @@ impl TcpListenerRunner {
                 // the send loop below never runs and the remaining data is lost.
                 // Wait for the handshake as well: smoltcp miscounts the ACK of
                 // its SYN once the socket left SYN_RECEIVED and never sends FIN.
-                if matches!(control.send_state, TcpSocketState::Close)
-                    && control.send_buffer.is_empty()
-                    && socket.state() != TcpState::SynReceived
-                {
+                if !closed && control.ready_to_close(socket.state()) {
                     trace!("closing TCP Write Half, {:?}", socket.state());
 
                     socket.close();
@@ -304,6 +364,21 @@ impl TcpListenerRunner {
                     }
                 }
 
+                if closed {
+                    // The final ACK can arrive while the reader's ring is full.
+                    // Complete shutdown now, but keep any unread bytes in smoltcp
+                    // until poll_read makes space or the reader drops the stream.
+                    control.send_state = TcpSocketState::Closed;
+                    if let Some(waker) = control.send_waker.take() {
+                        waker.wake();
+                    }
+                    if control.recv_state != TcpSocketState::Normal {
+                        sockets_to_remove.push(key);
+                        trace!("closed TCP connection");
+                    }
+                    continue;
+                }
+
                 // Check if writable
                 let mut wake_sender = false;
                 while socket.can_send() && !control.send_buffer.is_empty() {
@@ -336,11 +411,18 @@ impl TcpListenerRunner {
                         waker.wake();
                     }
                 }
+
+                if check_idle {
+                    let retired =
+                        control.check_idle_send(socket.send_queue(), before_poll, &mut next_check);
+                    drop(control);
+                    drop(retired);
+                }
             }
 
-            for socket_handle in sockets_to_remove {
-                sockets.remove(&socket_handle);
-                socket_set.remove(socket_handle);
+            for key in sockets_to_remove {
+                let (handle, _) = sockets.remove(&key).unwrap();
+                socket_set.remove(handle);
             }
 
             // Ensure every loop iteration yields to the runtime. When egress
@@ -357,9 +439,12 @@ impl TcpListenerRunner {
             if iface_ingress_tx_avail.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             } else {
-                let next_duration = iface
+                let mut next_duration = iface
                     .poll_delay(before_poll, &socket_set)
                     .unwrap_or(Duration::from_millis(5));
+                if let Some(at) = next_check {
+                    next_duration = next_duration.min(at - before_poll);
+                }
                 if next_duration != Duration::ZERO {
                     let _ = tokio::time::timeout(
                         tokio::time::Duration::from(next_duration),
@@ -399,7 +484,6 @@ impl TcpListener {
             iface_ingress_tx_avail,
             tcp_rx,
             stream_tx,
-            HashMap::new(),
             tcp_recv_buffer_size,
             tcp_send_buffer_size,
         );
@@ -510,7 +594,8 @@ impl AsyncRead for TcpStream {
             return Poll::Pending;
         }
 
-        let recv_buf = buf.initialize_unfilled();
+        let count = buf.remaining().min(control.recv_buffer.len());
+        let recv_buf = buf.initialize_unfilled_to(count);
         let n = control.recv_buffer.dequeue_slice(recv_buf);
         buf.advance(n);
 
@@ -535,7 +620,22 @@ impl AsyncWrite for TcpStream {
             return Err(std::io::ErrorKind::BrokenPipe.into()).into();
         }
 
-        // Write to buffer
+        // Allocate outside the spin lock. Only the stream can install a
+        // buffer, but the stack can close the socket while the lock is free.
+        if control.send_buffer.capacity() == 0 {
+            if buf.is_empty() {
+                return Ok(0).into();
+            }
+            let size = control.send_buffer_size;
+            drop(control);
+            let storage = vec![0u8; size as usize];
+            control = self.control.lock();
+            if control.send_state != TcpSocketState::Normal {
+                drop(control);
+                return Err(std::io::ErrorKind::BrokenPipe.into()).into();
+            }
+            control.send_buffer = RingBuffer::new(storage);
+        }
 
         if control.send_buffer.is_full() {
             if let Some(old_waker) = control.send_waker.replace(cx.waker().clone()) {
@@ -550,6 +650,7 @@ impl AsyncWrite for TcpStream {
         let n = control.send_buffer.enqueue_slice(buf);
 
         if n > 0 {
+            control.send_idle = false;
             self.notify.notify_one();
         }
 
@@ -583,3 +684,6 @@ impl AsyncWrite for TcpStream {
         Poll::Pending
     }
 }
+
+#[cfg(test)]
+mod tests;
