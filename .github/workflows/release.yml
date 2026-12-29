@@ -42,6 +42,9 @@ jobs:
 
   platforms:
     needs: check
+    permissions:
+      actions: read
+      contents: read
     uses: ./.github/workflows/platform-tests.yml
 
   github-release:
@@ -59,26 +62,44 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            echo "$GITHUB_REF_NAME is already released"
-            exit 0
-          fi
-          mkdir "$RUNNER_TEMP/packages"
-          for arch in x86_64 aarch64; do
-            gh run download "$GITHUB_RUN_ID" --name "oxidepath-linux-$arch" --dir "$RUNNER_TEMP/packages"
+          # 新发布和重试时都要求每个平台有完整的安装包和校验文件。
+          jq -er '"linux-x86_64", "linux-aarch64", .[].package' packaging/platforms/targets.json > "$RUNNER_TEMP/targets"
+          mapfile -t packages < "$RUNNER_TEMP/targets"
+          directory="$RUNNER_TEMP/packages"
+          files=()
+          for package in "${packages[@]}"; do
+            extension=tar.gz
+            if [[ "$package" == windows-* ]]; then extension=zip; fi
+            archive="$directory/oxidepath-${GITHUB_REF_NAME#v}-$package.$extension"
+            files+=("$archive" "$archive.sha256")
           done
-          # 每个平台都必须有包，缺少任何一个就不发布。
-          for package in $(jq -r '.[].package' packaging/platforms/targets.json); do
-            gh run download "$GITHUB_RUN_ID" --name "package-$package" --dir "$RUNNER_TEMP/packages"
-            ls "$RUNNER_TEMP/packages/oxidepath-${GITHUB_REF_NAME#v}-$package".*
-          done
-          (cd "$RUNNER_TEMP/packages" && sha256sum --check ./*.sha256)
-          prerelease=()
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            prerelease=(--prerelease)
+          release="$RUNNER_TEMP/release.json"
+          if ! gh release view "$GITHUB_REF_NAME" --json isDraft,assets > "$release" 2>/dev/null; then
+            mkdir "$directory"
+            for package in "${packages[@]}"; do
+              case "$package" in
+                linux-x86_64|linux-aarch64) artifact=oxidepath-$package ;;
+                *) artifact=package-$package ;;
+              esac
+              gh run download "$GITHUB_RUN_ID" --name "$artifact" --dir "$directory"
+            done
+            for file in "${files[@]}"; do
+              test -s "$file" || { echo "::error::missing ${file##*/}"; exit 1; }
+            done
+            (cd "$directory" && sha256sum --check ./*.sha256)
+            prerelease=()
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+              prerelease=(--prerelease)
+            fi
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "Oxidepath $GITHUB_REF_NAME" \
+              --notes-file "docs/releases/$GITHUB_REF_NAME.md" "${prerelease[@]}" "${files[@]}"
+            gh release view "$GITHUB_REF_NAME" --json isDraft,assets > "$release"
           fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Oxidepath $GITHUB_REF_NAME" \
-            --notes-file "docs/releases/$GITHUB_REF_NAME.md" "${prerelease[@]}" "$RUNNER_TEMP"/packages/*
+          jq -e '.isDraft == false' "$release" > /dev/null || { echo "::error::release is still a draft"; exit 1; }
+          for file in "${files[@]}"; do
+            jq -e --arg name "${file##*/}" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' "$release" > /dev/null \
+              || { echo "::error::release is missing ${file##*/}"; exit 1; }
+          done
 
   crates-io:
     name: Publish to crates.io

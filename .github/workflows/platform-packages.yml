@@ -40,13 +40,14 @@ jobs:
         env:
           PACKAGES: ${{ inputs.packages }}
         run: |
-          targets=$(jq -c --arg packages "$PACKAGES" \
-            '($packages | split(" ")) as $wanted | map(select($packages == "all" or (.package | IN($wanted[]))))' \
-            packaging/platforms/targets.json)
-          if [ "$targets" = '[]' ]; then
-            echo "::error::no package matches $PACKAGES"
-            exit 1
-          fi
+          targets=$(jq -ce --arg packages "$PACKAGES" '
+            [$packages | scan("[^[:space:]]+")] as $wanted |
+            ($wanted - map(.package)) as $unknown |
+            if $wanted == ["all"] then .
+            elif ($unknown | length) != 0 then error("unknown packages: \($unknown)")
+            else map(select(.package | IN($wanted[]))) end |
+            if length == 0 then error("no package selected") else . end
+          ' packaging/platforms/targets.json)
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
 
   build:

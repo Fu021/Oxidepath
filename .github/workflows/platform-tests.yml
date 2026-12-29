@@ -41,17 +41,39 @@ jobs:
   select:
     name: Select tests
     needs: packages
+    # 某个目标构建失败仍会阻止发布，但其他包可以继续测试。
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
     outputs:
       host: ${{ steps.select.outputs.host }}
       freebsd: ${{ steps.select.outputs.freebsd }}
       android: ${{ steps.select.outputs.android }}
       openwrt: ${{ steps.select.outputs.openwrt }}
     steps:
+      - if: needs.packages.result == 'failure'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - id: built
+        if: needs.packages.result == 'failure'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 被调用的工作流失败时可能没有输出，以本次实际上传的包为准。
+          targets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.expired == false) | .name' |
+            jq -Rsc --slurpfile all packaging/platforms/targets.json \
+              'split("\n") as $built | $all[0] | map(select(("package-" + .package) | IN($built[])))')
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
       - id: select
         env:
-          TARGETS: ${{ needs.packages.outputs.targets }}
+          TARGETS: ${{ steps.built.outputs.targets || needs.packages.outputs.targets }}
         run: |
+          jq -e 'type == "array"' <<< "$TARGETS" > /dev/null
           {
             echo "host=$(jq -c 'map(select(.smoke == "native" or .smoke == "qemu"))' <<< "$TARGETS")"
             echo "freebsd=$(jq -c 'map(select(.smoke == "freebsd"))' <<< "$TARGETS")"
@@ -85,7 +107,7 @@ jobs:
   host:
     name: Smoke ${{ matrix.package }}
     needs: select
-    if: needs.select.outputs.host != '[]'
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.host != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -176,7 +198,7 @@ jobs:
   freebsd:
     name: Smoke ${{ matrix.package }}
     needs: select
-    if: needs.select.outputs.freebsd != '[]'
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.freebsd != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -210,7 +232,7 @@ jobs:
   android:
     name: Smoke ${{ matrix.package }}
     needs: select
-    if: needs.select.outputs.android != '[]'
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.android != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -243,7 +265,7 @@ jobs:
   openwrt:
     name: Smoke OpenWrt ${{ matrix.release }}
     needs: select
-    if: needs.select.outputs.openwrt == 'true'
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.openwrt == 'true' }}
     strategy:
       fail-fast: false
       matrix:

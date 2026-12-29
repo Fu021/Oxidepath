@@ -4,10 +4,13 @@
 
 只用标准库、回环服务和临时目录。`--tun` 需要管理员权限：TUN 只接管文档保留网段和 fake-IP 网段，
 不影响本机其他流量。其他架构的程序用 `--launcher "qemu-mips-static"` 运行，Android 设备上的程序
-用 `--adb` 运行。结果应与预期一致；与预期不同但固定版的结果相同时也算通过。
+用 `--adb` 运行。即使固定版也出错，基本转发和受支持系统上的 TUN 测试仍须通过。
+TUN 的内存分别在空闲、8 个并发下载尚未结束时和结束 3 秒后采样。强杀当场的残留只作记录，
+重新启用并正常退出后须清理干净。
 """
 
 import argparse
+import concurrent.futures
 import contextlib
 import http.client
 import http.server
@@ -39,6 +42,8 @@ PROBE = b"platform smoke\n"
 BIG = bytes(range(256)) * 4096
 # RFC 5737 保留给文档的网段，正常网络中不会用到。
 TEST_NETWORK = "198.51.100"
+TUN_LOAD_HOST = f"{TEST_NETWORK}.14"
+TUN_CHUNK = b"x" * 65536
 FAKE_NETWORK = "198.18."
 FAKE_NAME = "site.fake.smoke.test"
 TUN_DEVICE = "utun225" if MACOS else "smoketun"
@@ -121,7 +126,14 @@ class Node(socketserver.BaseRequestHandler):
         stream.sendall(b"\x05\x00\x00\x01" + bytes(6))
         read_head(stream)
         body = f"via {host}:{port}\n".encode()
-        stream.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+        chunk = TUN_CHUNK if host == TUN_LOAD_HOST else b""
+        stream.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % (len(chunk) + len(body)))
+        if chunk:
+            stream.sendall(chunk)
+            # 每个下载都已开始，最后一段等采完内存再发送。
+            self.server.ready.wait()
+            self.server.resume.wait(30)
+        stream.sendall(body)
 
 
 class Nameserver(socketserver.BaseRequestHandler):
@@ -190,6 +202,7 @@ class Fixtures:
             Threaded(("127.0.0.1", 0), Origin), Threaded(("127.0.0.1", 0), Node), Threaded(("127.0.0.1", 0), Nameserver),
         ]
         self.origin, self.node, self.nameserver = (server.server_address[1] for server in self.servers)
+        self.node_server = self.servers[1]
         for server in self.servers:
             threading.Thread(target=server.serve_forever, daemon=True).start()
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -292,10 +305,9 @@ class Local:
             return int(output(["powershell", "-NoProfile", "-Command", script])[1].strip()) // 1024
         return int(output(["ps", "-o", "rss=", "-p", str(pid)])[1].strip())
 
-    def fetch(self, host, port):
+    def fetch(self, host, port, timeout=5):
         """不经代理端口直接连接，用来验证 TUN。"""
-        with socket.create_connection((host, port), timeout=5) as stream:
-            stream.settimeout(5)
+        with socket.create_connection((host, port), timeout=timeout) as stream:
             stream.sendall(b"GET / HTTP/1.0\r\nHost: smoke\r\n\r\n")
             data = b""
             while chunk := stream.recv(4096):
@@ -320,16 +332,23 @@ class Android(Local):
         self.linux = True
 
     def prepare(self, program, ports):
-        self.home = "/data/local/tmp/oxsmoke"
-        self.adb("shell", f"rm -rf {self.home}; mkdir -p {self.home}")
-        self.adb("push", str(program), f"{self.home}/program")
-        self.adb("shell", f"chmod 755 {self.home}/program")
-        self.program = [f"{self.home}/program"]
-        inbound, outbound = ports
-        for port in inbound:
-            self.adb("forward", f"tcp:{port}", f"tcp:{port}")
-        for port in outbound:
-            self.adb("reverse", f"tcp:{port}", f"tcp:{port}")
+        self.mappings = []
+        self.home = self.adb("shell", "mktemp -d /data/local/tmp/oxsmoke.XXXXXX")[1].strip()
+        if not re.fullmatch(r"/data/local/tmp/oxsmoke\.[a-zA-Z0-9]+", self.home):
+            raise Failure(f"invalid adb temporary directory: {self.home!r}")
+        try:
+            self.adb("push", str(program), f"{self.home}/program")
+            self.adb("shell", f"chmod 755 {self.home}/program")
+            self.program = [f"{self.home}/program"]
+            inbound, outbound = ports
+            for direction, selected in (("forward", inbound), ("reverse", outbound)):
+                for port in selected:
+                    address = f"tcp:{port}"
+                    self.adb(direction, "--no-rebind", address, address)
+                    self.mappings.append((direction, address))
+        except BaseException:
+            self.close()
+            raise
 
     @staticmethod
     def adb(*arguments, check=True):
@@ -377,15 +396,15 @@ class Android(Local):
     def rss(self):
         return int(re.search(r"VmRSS:\s+(\d+)", self.shell(f"cat /proc/{self.pid}/status"))[1])
 
-    def fetch(self, host, port):
-        text = self.shell(f"printf 'GET / HTTP/1.0\\r\\nHost: smoke\\r\\n\\r\\n' | nc -w 5 {host} {port}")
+    def fetch(self, host, port, timeout=5):
+        text = self.shell(f"printf 'GET / HTTP/1.0\\r\\nHost: smoke\\r\\n\\r\\n' | nc -w {timeout} {host} {port}")
         if "HTTP/" not in text:
             raise ConnectionError(text.strip() or "no answer")
         return text
 
     def close(self):
-        self.adb("forward", "--remove-all", check=False)
-        self.adb("reverse", "--remove-all", check=False)
+        for direction, address in self.mappings:
+            self.adb(direction, "--remove", address, check=False)
         self.shell(f"rm -rf {self.home}")
 
 
@@ -628,9 +647,9 @@ class Smoke:
 
     # DNS
 
-    def resolve(self, name):
+    def resolve(self, name, server=None):
         query = dns_query(name)
-        with socket.create_connection(("127.0.0.1", self.dns), timeout=10) as stream:
+        with socket.create_connection(server or ("127.0.0.1", self.dns), timeout=10) as stream:
             stream.sendall(struct.pack("!H", len(query)) + query)
             return first_address(receive(stream, struct.unpack("!H", receive(stream, 2))[0]))
 
@@ -661,18 +680,24 @@ class Smoke:
             commands = ["ip -o address", "ip rule", "ip route show table all", "nft list tables"]
             if self.openwrt:
                 commands += ["ls /etc/nftables.d", "iptables-save", "nft list ruleset"]
-        return {line.strip() for command in commands for line in self.host.shell(command).splitlines()}
+        lines = set()
+        for command in commands:
+            output = self.host.shell(command)
+            if not output.strip() and (MACOS or WINDOWS):
+                raise Failure(f"no network snapshot from {command}")
+            lines.update(line.strip() for line in output.splitlines())
+        return lines
 
-    def leftovers(self):
-        markers = (TUN_DEVICE, f"{TEST_NETWORK}.", FAKE_NETWORK, "lookup 2022", "mihomo", "oxidepath")
-        deadline = time.monotonic() + 10
+    def leftovers(self, wait=10):
+        markers = (TUN_DEVICE.lower(), f"{TEST_NETWORK}.", FAKE_NETWORK, "lookup 2022", "mihomo", "oxidepath")
+        deadline = time.monotonic() + wait
         while True:
             lines = sorted(
-                line for line in self.network() - self.before if any(marker in line for marker in markers)
+                line for line in self.network() - self.before if any(marker in line.lower() for marker in markers)
             )
             if not lines:
                 return "clean"
-            if time.monotonic() > deadline:
+            if time.monotonic() >= deadline:
                 return lines[:20]
             time.sleep(0.5)
 
@@ -701,6 +726,29 @@ class Smoke:
         command = f"ip netns exec smokelan wget -q -T 5 -O - http://{TEST_NETWORK}.20/"
         return self.host.shell(command).strip()
 
+    def tun_load(self):
+        """通过真实的 TUN 路由同时下载，采样时所有请求都仍在回环节点上等待。"""
+        time.sleep(2)
+        self.memory["tun.idle"] = self.host.rss()
+        count = 8
+        node = self.fixtures.node_server
+        node.ready = threading.Barrier(count + 1, timeout=15)
+        node.resume = threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
+            downloads = [pool.submit(self.host.fetch, TUN_LOAD_HOST, 80, 45) for _ in range(count)]
+            try:
+                node.ready.wait()
+                self.memory["tun.load"] = self.host.rss()
+            finally:
+                node.resume.set()
+            expected = TUN_CHUNK.decode() + f"via {TUN_LOAD_HOST}:80\n"
+            for download in downloads:
+                if download.result().partition("\r\n\r\n")[2] != expected:
+                    return "wrong payload"
+        time.sleep(3)
+        self.memory["tun.settled"] = self.host.rss()
+        return "ok"
+
     def tun(self):
         self.before = self.network()
         self.check("tun.enable", lambda: self.set_tun(True))
@@ -710,10 +758,12 @@ class Smoke:
             if not self.host.remote:
                 server = (f"{TEST_NETWORK}.53", 53)
                 self.check("tun.dns", lambda: self.fake(self.resolve_udp(server, FAKE_NAME)))
+                self.check("tun.dns.tcp", lambda: self.fake(self.resolve(FAKE_NAME, server)))
             self.check("tun.fake-ip", lambda: self.tun_fetch(self.resolve(FAKE_NAME)))
             if self.openwrt:
                 self.check("tun.firewall", self.firewall)
                 self.check("tun.forwarded", self.forwarded)
+            self.check("tun.load", self.tun_load)
         self.check("tun.disable", lambda: self.set_tun(False))
         self.check("tun.leftovers.disabled", self.leftovers)
         if not working:
@@ -724,10 +774,11 @@ class Smoke:
         self.start()
         self.check("tun.before-kill", lambda: [self.set_tun(True), self.tun_fetch(f"{TEST_NETWORK}.12")])
         self.host.stop(force=True)
+        self.check("tun.leftovers.after-kill", lambda: self.leftovers(wait=0))
         self.start()
         self.check("tun.after-kill", lambda: [self.set_tun(True), self.tun_fetch(f"{TEST_NETWORK}.13")])
         self.check("tun.stop-after-kill", self.host.stop)
-        self.check("tun.leftovers.killed", self.leftovers)
+        self.check("tun.leftovers.after-recovery", self.leftovers)
         self.start()
 
     def load(self):
@@ -843,6 +894,8 @@ EXPECTED = {
     "tun.enable": 204,
     "tun.tcp": f"via {TEST_NETWORK}.10:80",
     "tun.dns": "fake address",
+    "tun.dns.tcp": "fake address",
+    "tun.load": "ok",
     "tun.fake-ip": f"via {FAKE_NAME}:80",
     "tun.firewall": "accepted",
     "tun.forwarded": f"via {TEST_NETWORK}.20:80",
@@ -854,20 +907,28 @@ EXPECTED = {
     "tun.before-kill": [204, f"via {TEST_NETWORK}.12:80"],
     "tun.after-kill": [204, f"via {TEST_NETWORK}.13:80"],
     "tun.stop-after-kill": True,
-    "tun.leftovers.killed": "clean",
+    "tun.leftovers.after-kill": "clean",
+    "tun.leftovers.after-recovery": "clean",
 }
 
 
 def compare(candidate, reference):
-    """与预期不同、固定版也没有给出同样结果的检查项。"""
+    """检查实际功能，避免两个程序都无法转发时误报通过。"""
     failures = []
     for name, value in candidate.items():
-        if value == EXPECTED[name]:
+        # FreeBSD 上两个程序都不能建立 TUN，但仍须能关闭它并清理干净。
+        expected = "unreachable" if FREEBSD and name == "tun.tcp" else EXPECTED[name]
+        if type(value) is type(expected) and value == expected:
             continue
-        if reference is not None and reference.get(name) == value:
-            print(f"note: {name} is {value!r} for both programs, expected {EXPECTED[name]!r}")
+        # 强杀后系统可能仍在移除网卡，Linux 的策略规则还要等下次启用 TUN 才会清理。
+        if name == "tun.leftovers.after-kill" and isinstance(value, list):
+            print("note: network settings remained immediately after the forced stop")
             continue
-        failures.append(f"{name}: expected {EXPECTED[name]!r}, got {value!r}")
+        # 部分平台（如 32 位 FreeBSD）不支持进程查找。
+        if name == "process" and value == "unknown" and reference is not None and reference.get(name) == value:
+            print("note: neither program can look up the process")
+            continue
+        failures.append(f"{name}: expected {expected!r}, got {value!r}")
         if reference is not None:
             failures[-1] += f", mihomo gives {reference.get(name, 'no result')!r}"
     if reference is not None:
@@ -891,9 +952,10 @@ def main():
     report = {}
     failures = []
     with Fixtures() as fixtures:
-        programs = {"oxidepath": arguments.program}
+        programs = {}
         if arguments.reference:
             programs["mihomo"] = arguments.reference
+        programs["oxidepath"] = arguments.program
         for name, program in programs.items():
             print(f"{name}:", flush=True)
             host = Android() if arguments.adb else Local(shlex.split(arguments.launcher))

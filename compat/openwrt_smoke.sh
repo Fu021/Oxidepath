@@ -30,6 +30,8 @@ if command -v fw4 > /dev/null; then
     fw4 start
     nft list chain inet fw4 forward > /dev/null
 else
+    # 容器共享宿主机内核。即使宿主机支持 nftables，旧固件也要验证 iptables。
+    export DISABLE_NFTABLES=1
     fw3 start
     iptables -S FORWARD
 fi
