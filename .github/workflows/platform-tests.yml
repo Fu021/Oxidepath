@@ -1,0 +1,285 @@
+name: Platform Tests
+
+# 构建各平台的发布包，再到对应系统上运行，并与同平台的固定版 mihomo 对照。
+# 其他架构的 Linux 程序由 qemu 运行，FreeBSD 和 Android 用虚拟机，软路由用 OpenWrt 官方根文件系统。
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: Packages to build and test, separated by spaces, or all
+        default: all
+      unit-tests:
+        description: Also run the unit tests on Windows and macOS
+        type: boolean
+        default: true
+      patch:
+        description: Uncommitted changes to test, from git diff --binary | xz -9e | base64 -w0
+        default: ''
+  workflow_call:
+    inputs:
+      packages:
+        type: string
+        default: all
+      unit-tests:
+        type: boolean
+        default: true
+      patch:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    name: Packages
+    uses: ./.github/workflows/platform-packages.yml
+    with:
+      packages: ${{ inputs.packages }}
+      patch: ${{ inputs.patch }}
+
+  select:
+    name: Select tests
+    needs: packages
+    runs-on: ubuntu-24.04
+    outputs:
+      host: ${{ steps.select.outputs.host }}
+      freebsd: ${{ steps.select.outputs.freebsd }}
+      android: ${{ steps.select.outputs.android }}
+      openwrt: ${{ steps.select.outputs.openwrt }}
+    steps:
+      - id: select
+        env:
+          TARGETS: ${{ needs.packages.outputs.targets }}
+        run: |
+          {
+            echo "host=$(jq -c 'map(select(.smoke == "native" or .smoke == "qemu"))' <<< "$TARGETS")"
+            echo "freebsd=$(jq -c 'map(select(.smoke == "freebsd"))' <<< "$TARGETS")"
+            echo "android=$(jq -c 'map(select(.smoke == "android"))' <<< "$TARGETS")"
+            echo "openwrt=$(jq 'any(.package == "linux-x86_64-musl")' <<< "$TARGETS")"
+          } >> "$GITHUB_OUTPUT"
+
+  unit:
+    name: Unit tests (${{ matrix.os }})
+    if: inputs.unit-tests
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        with:
+          patch: ${{ inputs.patch }}
+      - name: Test
+        run: cargo test --locked --no-fail-fast
+
+  host:
+    name: Smoke ${{ matrix.package }}
+    needs: select
+    if: needs.select.outputs.host != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select.outputs.host) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - &patch
+        name: Apply the uncommitted changes
+        if: inputs.patch != ''
+        shell: bash
+        env:
+          PATCH: ${{ inputs.patch }}
+        run: |
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          "$python" -c '
+          import base64, lzma, os, sys
+          sys.stdout.buffer.write(lzma.decompress(base64.b64decode(os.environ["PATCH"])))
+          ' | git apply --ignore-whitespace
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: package-${{ matrix.package }}
+          path: smoke
+      - &prepare
+        name: Unpack the package and the reference
+        shell: bash
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          "$python" packaging/platforms/unpack.py smoke smoke
+          "$python" compat/platform_reference.py "$PACKAGE" smoke
+      - name: Install QEMU
+        if: matrix.smoke == 'qemu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static
+      - name: Run under QEMU
+        if: matrix.smoke == 'qemu'
+        env:
+          LAUNCHER: ${{ matrix.launcher }}
+        run: |
+          python3 compat/platform_smoke.py smoke/oxidepath --reference smoke/mihomo --launcher "$LAUNCHER" \
+            --version "$(cat smoke/VERSION)" --json smoke/result.json
+      # 独立的网络命名空间让 TUN 改动不影响运行器自己的连接。
+      - name: Run on Linux
+        if: matrix.smoke == 'native' && runner.os == 'Linux'
+        run: |
+          sudo unshare --net sh -euc '
+            ip link set lo up
+            ip link add uplink type dummy
+            ip address add 203.0.113.2/24 dev uplink
+            ip link set uplink up
+            ip route add default via 203.0.113.1
+            exec python3 compat/platform_smoke.py smoke/oxidepath --reference smoke/mihomo --tun \
+              --version "$(cat smoke/VERSION)" --json smoke/result.json
+          '
+      - name: Run on macOS
+        if: matrix.smoke == 'native' && runner.os == 'macOS'
+        run: |
+          sudo python3 compat/platform_smoke.py smoke/oxidepath --reference smoke/mihomo --tun \
+            --version "$(cat smoke/VERSION)" --json smoke/result.json
+      # 运行器账户已有管理员权限。
+      - name: Run on Windows
+        if: matrix.smoke == 'native' && runner.os == 'Windows'
+        shell: bash
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          python compat/platform_smoke.py smoke/oxidepath.exe --reference smoke/mihomo.exe --tun \
+            --version "$(cat smoke/VERSION)" --json smoke/result.json
+      - &upload
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: smoke-${{ matrix.package }}
+          path: smoke/result.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  freebsd:
+    name: Smoke ${{ matrix.package }}
+    needs: select
+    if: needs.select.outputs.freebsd != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select.outputs.freebsd) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *patch
+      - *download
+      - *prepare
+      - name: Run in a virtual machine
+        uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45
+        with:
+          release: '14.4'
+          arch: ${{ matrix.vm }}
+          prepare: pkg install -y python3
+          run: |
+            set -eu
+            # 32 位程序需要兼容库，系统镜像不一定带有。
+            if [ '${{ matrix.package }}' = freebsd-i686 ] && [ ! -e /libexec/ld-elf32.so.1 ]; then
+              fetch -o /tmp/lib32.txz https://download.freebsd.org/releases/amd64/14.4-RELEASE/lib32.txz
+              [ "$(sha256 -q /tmp/lib32.txz)" = 21c579d1a5c5c5d270a31cf65fb3125b7eaa186de497ce0ae7b8115cbc12bf0a ]
+              tar -xpf /tmp/lib32.txz -C /
+              service ldconfig restart
+            fi
+            python3 compat/platform_smoke.py smoke/oxidepath --reference smoke/mihomo --tun \
+              --version "$(cat smoke/VERSION)" --json smoke/result.json
+      - *upload
+
+  android:
+    name: Smoke ${{ matrix.package }}
+    needs: select
+    if: needs.select.outputs.android != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select.outputs.android) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *patch
+      - *download
+      - *prepare
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run in an emulator
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          target: default
+          # 每行单独执行。
+          script: |
+            adb root
+            adb wait-for-device
+            python3 compat/platform_smoke.py smoke/oxidepath --reference smoke/mihomo --adb --tun --version "$(cat smoke/VERSION)" --json smoke/result.json
+      - *upload
+
+  openwrt:
+    name: Smoke OpenWrt ${{ matrix.release }}
+    needs: select
+    if: needs.select.outputs.openwrt == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 使用 nftables 的 fw4。
+          - release: 24.10.8
+            digest: sha256:9972a4b4747cd136abd597475d7b88c51a49fd849d0d53f069a2f4bf446061b9
+            package: linux-x86_64-musl
+          # 使用 iptables 的 fw3。
+          - release: 21.02.7
+            digest: sha256:7fc2353153c65d64a35a5fb4dc21a15bb048d812c19df3d8d4ea97745349ef79
+            package: linux-x86_64-musl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *patch
+      - *download
+      - *prepare
+      - name: Load the kernel modules of a router
+        run: |
+          for module in tun veth nft_redir nft_chain_nat nft_ct nft_reject_inet nft_masq nf_flow_table_inet nft_flow_offload \
+            iptable_nat iptable_filter iptable_mangle ip6table_nat ip6table_filter ip6table_mangle xt_REDIRECT xt_addrtype \
+            xt_conntrack xt_comment xt_MASQUERADE xt_CT ipt_REJECT ip6t_REJECT xt_TCPMSS; do
+            sudo modprobe "$module" || echo "no $module"
+          done
+      - name: Run in OpenWrt
+        env:
+          DIGEST: ${{ matrix.digest }}
+        run: |
+          docker run --rm --privileged --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work" --workdir /work \
+            "openwrt/rootfs@$DIGEST" /bin/sh compat/openwrt_smoke.sh smoke
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: smoke-openwrt-${{ matrix.release }}
+          path: smoke/result.json
+          if-no-files-found: ignore
+          retention-days: 14

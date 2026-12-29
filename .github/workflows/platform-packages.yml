@@ -1,0 +1,94 @@
+name: Platform Packages
+
+# 构建 packaging/platforms/targets.json 中的全部发布包。glibc 版的 Linux x86_64 和 aarch64 包另由 linux-packages.yml 构建。
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: Packages to build, separated by spaces, or all
+        default: all
+      patch:
+        description: Uncommitted changes to build, from git diff --binary | xz -9e | base64 -w0
+        default: ''
+  workflow_call:
+    inputs:
+      packages:
+        type: string
+        default: all
+      patch:
+        type: string
+        default: ''
+    outputs:
+      targets:
+        description: The selected entries of targets.json
+        value: ${{ jobs.select.outputs.targets }}
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: Select packages
+    runs-on: ubuntu-24.04
+    outputs:
+      targets: ${{ steps.select.outputs.targets }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - id: select
+        env:
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          targets=$(jq -c --arg packages "$PACKAGES" \
+            '($packages | split(" ")) as $wanted | map(select($packages == "all" or (.package | IN($wanted[]))))' \
+            packaging/platforms/targets.json)
+          if [ "$targets" = '[]' ]; then
+            echo "::error::no package matches $PACKAGES"
+            exit 1
+          fi
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.package }}
+    needs: select
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select.outputs.targets) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      PACKAGE: ${{ matrix.package }}
+    steps:
+      # Windows 检出时默认改换行符，会改变编入程序的文本和测试数据。
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        with:
+          patch: ${{ inputs.patch }}
+      - name: Install the cross compiler
+        if: matrix.build == 'zig'
+        run: pip install --break-system-packages ziglang==0.17.1 cargo-zigbuild==0.25.1
+      - name: Install Clang
+        if: matrix.build == 'freebsd'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm
+      - name: Build and package
+        shell: bash
+        run: |
+          program=$(bash packaging/platforms/build.sh "$PACKAGE" | tail -n 1)
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          "$python" packaging/platforms/package.py "$program" "$PACKAGE" "$RUNNER_TEMP/packages"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: package-${{ matrix.package }}
+          path: ${{ runner.temp }}/packages/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30

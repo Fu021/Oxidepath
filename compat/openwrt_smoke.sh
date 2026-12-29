@@ -1,0 +1,38 @@
+#!/bin/sh
+# 在 OpenWrt 官方根文件系统容器中运行平台冒烟测试。容器没有启动系统服务，这里只准备防火墙和一个局域网设备。
+# 用法：sh compat/openwrt_smoke.sh 程序所在目录
+set -eu
+
+directory=$1
+mkdir -p /var/lock /var/run/ubus /var/state /dev/net
+[ -e /dev/net/tun ] || mknod /dev/net/tun c 10 200
+opkg update > /dev/null
+opkg install python3 ip-full > /dev/null
+
+# 防火墙脚本要向 ubus 查询网络接口。
+ubusd &
+sleep 1
+
+# 局域网设备在另一个网络命名空间里，经 lan0 把流量交给路由器。
+ip netns add smokelan
+ip link add lan0 type veth peer name eth0 netns smokelan
+ip address add 192.0.2.1/24 dev lan0
+ip link set lan0 up
+ip netns exec smokelan ip link set lo up
+ip netns exec smokelan ip address add 192.0.2.2/24 dev eth0
+ip netns exec smokelan ip link set eth0 up
+ip netns exec smokelan ip route add default via 192.0.2.1
+echo 1 > /proc/sys/net/ipv4/ip_forward
+
+uci set firewall.@zone[0].device='lan0'
+uci commit firewall
+if command -v fw4 > /dev/null; then
+    fw4 start
+    nft list chain inet fw4 forward > /dev/null
+else
+    fw3 start
+    iptables -S FORWARD
+fi
+
+python3 compat/platform_smoke.py "$directory/oxidepath" --reference "$directory/mihomo" --openwrt \
+    --version "$(cat "$directory/VERSION")" --json "$directory/result.json"

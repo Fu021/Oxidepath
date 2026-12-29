@@ -1,6 +1,6 @@
 name: Release
 
-# 推送 `v*` 标签后依次打包、发布 GitHub Release、发布 crates.io 指引包。
+# 推送 `v*` 标签后依次打包并在各平台测试、发布 GitHub Release、发布 crates.io 指引包。
 # 任一步失败时修复后重跑失败的任务，已完成的发布会跳过。
 on:
   push:
@@ -40,9 +40,13 @@ jobs:
     with:
       soak-minutes: '60'
 
+  platforms:
+    needs: check
+    uses: ./.github/workflows/platform-tests.yml
+
   github-release:
     name: Publish GitHub Release
-    needs: packages
+    needs: [packages, platforms]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -62,6 +66,11 @@ jobs:
           mkdir "$RUNNER_TEMP/packages"
           for arch in x86_64 aarch64; do
             gh run download "$GITHUB_RUN_ID" --name "oxidepath-linux-$arch" --dir "$RUNNER_TEMP/packages"
+          done
+          # 每个平台都必须有包，缺少任何一个就不发布。
+          for package in $(jq -r '.[].package' packaging/platforms/targets.json); do
+            gh run download "$GITHUB_RUN_ID" --name "package-$package" --dir "$RUNNER_TEMP/packages"
+            ls "$RUNNER_TEMP/packages/oxidepath-${GITHUB_REF_NAME#v}-$package".*
           done
           (cd "$RUNNER_TEMP/packages" && sha256sum --check ./*.sha256)
           prerelease=()

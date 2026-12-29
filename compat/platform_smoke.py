@@ -1,0 +1,929 @@
+"""在任一受支持的系统上验证发布的程序，并可与同平台的固定版 mihomo 对照。
+
+    python3 compat/platform_smoke.py PROGRAM [--reference REFERENCE] [--tun] [--json FILE]
+
+只用标准库、回环服务和临时目录。`--tun` 需要管理员权限：TUN 只接管文档保留网段和 fake-IP 网段，
+不影响本机其他流量。其他架构的程序用 `--launcher "qemu-mips-static"` 运行，Android 设备上的程序
+用 `--adb` 运行。结果应与预期一致；与预期不同但固定版的结果相同时也算通过。
+"""
+
+import argparse
+import contextlib
+import http.client
+import http.server
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+WINDOWS = os.name == "nt"
+MACOS = sys.platform == "darwin"
+FREEBSD = sys.platform.startswith("freebsd")
+LINUX = sys.platform.startswith("linux")
+
+SECRET = "smoke"
+PROBE = b"platform smoke\n"
+BIG = bytes(range(256)) * 4096
+# RFC 5737 保留给文档的网段，正常网络中不会用到。
+TEST_NETWORK = "198.51.100"
+FAKE_NETWORK = "198.18."
+FAKE_NAME = "site.fake.smoke.test"
+TUN_DEVICE = "utun225" if MACOS else "smoketun"
+
+
+class Failure(Exception):
+    pass
+
+
+def receive(stream, size):
+    data = b""
+    while len(data) < size:
+        chunk = stream.recv(size - len(data))
+        if not chunk:
+            raise ConnectionError("connection closed early")
+        data += chunk
+    return data
+
+
+def read_head(stream):
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = stream.recv(4096)
+        if not chunk:
+            raise ConnectionError("connection closed before the end of the head")
+        data += chunk
+    return data
+
+
+def parse_address(kind, stream):
+    if kind == 1:
+        host = socket.inet_ntop(socket.AF_INET, receive(stream, 4))
+    elif kind == 4:
+        host = socket.inet_ntop(socket.AF_INET6, receive(stream, 16))
+    else:
+        host = receive(stream, receive(stream, 1)[0]).decode()
+    return host, struct.unpack("!H", receive(stream, 2))[0]
+
+
+class Threaded(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+    allow_reuse_address = not WINDOWS
+    request_queue_size = 256
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+class Origin(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    release = threading.Event()
+
+    def do_GET(self):
+        body = BIG if self.path.endswith("/big") else PROBE
+        if self.path.endswith("/hold"):
+            self.release.wait(20)
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+class Node(socketserver.BaseRequestHandler):
+    """一个 SOCKS5 出站节点，自己回答所有请求并写明收到的目标。"""
+
+    def handle(self):
+        stream = self.request
+        stream.settimeout(20)
+        _, methods = receive(stream, 2)
+        receive(stream, methods)
+        stream.sendall(b"\x05\x00")
+        _, command, _, kind = receive(stream, 4)
+        host, port = parse_address(kind, stream)
+        if command != 1:
+            stream.sendall(b"\x05\x07\x00\x01" + bytes(6))
+            return
+        stream.sendall(b"\x05\x00\x00\x01" + bytes(6))
+        read_head(stream)
+        body = f"via {host}:{port}\n".encode()
+        stream.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+
+
+class Nameserver(socketserver.BaseRequestHandler):
+    """基于 TCP 的 DNS 上游，每个名称的 A 记录都是 127.0.0.1。"""
+
+    def handle(self):
+        self.request.settimeout(20)
+        with contextlib.suppress(OSError):
+            while True:
+                size = struct.unpack("!H", receive(self.request, 2))[0]
+                answer = answer_dns(receive(self.request, size))
+                self.request.sendall(struct.pack("!H", len(answer)) + answer)
+
+
+def question_end(message):
+    position = 12
+    while message[position]:
+        position += message[position] + 1
+    return position + 5
+
+
+def answer_dns(query):
+    end = question_end(query)
+    is_a = struct.unpack("!H", query[end - 4:end - 2])[0] == 1
+    head = query[:2] + struct.pack("!HHHHH", 0x8180, 1, int(is_a), 0, 0)
+    record = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + bytes([127, 0, 0, 1])
+    return head + query[12:end] + (record if is_a else b"")
+
+
+def dns_query(name):
+    labels = b"".join(bytes([len(label)]) + label.encode() for label in name.split("."))
+    return struct.pack("!HHHHHH", 0x5353, 0x100, 1, 0, 0, 0) + labels + b"\0" + struct.pack("!HH", 1, 1)
+
+
+def first_address(answer):
+    if struct.unpack("!H", answer[6:8])[0] == 0:
+        return ""
+    end = question_end(answer)
+    return socket.inet_ntoa(answer[end + 12:end + 16])
+
+
+def free_ports(count):
+    sockets = []
+    try:
+        # 同一端口还要用于 UDP，两种协议都空闲才可用。
+        while len(sockets) < 2 * count:
+            tcp = socket.socket()
+            tcp.bind(("127.0.0.1", 0))
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                udp.bind(tcp.getsockname())
+            except OSError:
+                tcp.close()
+                udp.close()
+                continue
+            sockets += [tcp, udp]
+        return [tcp.getsockname()[1] for tcp in sockets[::2]]
+    finally:
+        for item in sockets:
+            item.close()
+
+
+class Fixtures:
+    def __enter__(self):
+        self.servers = [
+            Threaded(("127.0.0.1", 0), Origin), Threaded(("127.0.0.1", 0), Node), Threaded(("127.0.0.1", 0), Nameserver),
+        ]
+        self.origin, self.node, self.nameserver = (server.server_address[1] for server in self.servers)
+        for server in self.servers:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.udp.bind(("127.0.0.1", 0))
+        self.echo = self.udp.getsockname()[1]
+        threading.Thread(target=self.serve_udp, daemon=True).start()
+        return self
+
+    def serve_udp(self):
+        while True:
+            try:
+                data, source = self.udp.recvfrom(65535)
+                self.udp.sendto(data[::-1], source)
+            except ConnectionResetError:
+                continue
+            except OSError:
+                return
+
+    def __exit__(self, *_):
+        for server in self.servers:
+            server.shutdown()
+            server.server_close()
+        self.udp.close()
+
+
+def output(command, timeout=60):
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    return result.returncode, result.stdout.decode(errors="replace")
+
+
+class Local:
+    """在本机运行的程序。"""
+
+    remote = False
+
+    def __init__(self, launcher):
+        self.launcher = launcher
+        self.linux = LINUX
+
+    def prepare(self, program, _ports):
+        self.root = Path(tempfile.mkdtemp(prefix="oxsmoke-"))
+        self.home = str(self.root)
+        self.program = [*self.launcher, str(Path(program).resolve())]
+
+    def write(self, name, text):
+        (self.root / name).write_text(text, encoding="utf-8")
+
+    def path(self, name):
+        return str(self.root / name)
+
+    def run(self, *arguments):
+        return output([*self.program, *arguments])
+
+    def shell(self, command):
+        try:
+            return output(shlex.split(command))[1]
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    def start(self, *arguments):
+        self.log = open(self.root / "log.txt", "ab")
+        flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {}
+        self.process = subprocess.Popen(
+            [*self.program, *arguments], stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT, **flags,
+        )
+
+    def running(self):
+        return self.process.poll() is None
+
+    def stop(self, force=False):
+        if force:
+            self.process.kill()
+        elif WINDOWS:
+            self.process.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            self.process.terminate()
+        try:
+            self.process.wait(20)
+            return True
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+            return False
+        finally:
+            self.log.close()
+
+    def read_log(self):
+        try:
+            return (self.root / "log.txt").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    def rss(self):
+        pid = self.process.pid
+        if self.linux:
+            text = Path(f"/proc/{pid}/status").read_text()
+            return int(re.search(r"VmRSS:\s+(\d+)", text)[1])
+        if WINDOWS:
+            script = f"(Get-Process -Id {pid}).WorkingSet64"
+            return int(output(["powershell", "-NoProfile", "-Command", script])[1].strip()) // 1024
+        return int(output(["ps", "-o", "rss=", "-p", str(pid)])[1].strip())
+
+    def fetch(self, host, port):
+        """不经代理端口直接连接，用来验证 TUN。"""
+        with socket.create_connection((host, port), timeout=5) as stream:
+            stream.settimeout(5)
+            stream.sendall(b"GET / HTTP/1.0\r\nHost: smoke\r\n\r\n")
+            data = b""
+            while chunk := stream.recv(4096):
+                data += chunk
+        return data.decode(errors="replace")
+
+    def close(self):
+        # Windows 释放程序文件稍慢。
+        for _ in range(20):
+            shutil.rmtree(self.root, ignore_errors=True)
+            if not self.root.exists():
+                break
+            time.sleep(0.25)
+
+
+class Android(Local):
+    """通过 adb 在设备上运行的程序。设备与本机的回环端口互相转发。"""
+
+    remote = True
+
+    def __init__(self):
+        self.linux = True
+
+    def prepare(self, program, ports):
+        self.home = "/data/local/tmp/oxsmoke"
+        self.adb("shell", f"rm -rf {self.home}; mkdir -p {self.home}")
+        self.adb("push", str(program), f"{self.home}/program")
+        self.adb("shell", f"chmod 755 {self.home}/program")
+        self.program = [f"{self.home}/program"]
+        inbound, outbound = ports
+        for port in inbound:
+            self.adb("forward", f"tcp:{port}", f"tcp:{port}")
+        for port in outbound:
+            self.adb("reverse", f"tcp:{port}", f"tcp:{port}")
+
+    @staticmethod
+    def adb(*arguments, check=True):
+        code, text = output(["adb", *arguments])
+        if check and code:
+            raise Failure(f"adb {' '.join(arguments)}: {text}")
+        return code, text
+
+    def write(self, name, text):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / name
+            source.write_text(text, encoding="utf-8")
+            self.adb("push", str(source), self.path(name))
+
+    def path(self, name):
+        return f"{self.home}/{name}"
+
+    def run(self, *arguments):
+        return self.adb("shell", shlex.join([*self.program, *arguments]), check=False)
+
+    def shell(self, command):
+        return self.adb("shell", command, check=False)[1]
+
+    def start(self, *arguments):
+        command = shlex.join([*self.program, *arguments])
+        text = self.shell(f"nohup {command} >> {self.home}/log.txt 2>&1 < /dev/null & echo pid=$!")
+        self.pid = int(re.search(r"pid=(\d+)", text)[1])
+
+    def running(self):
+        return "yes" in self.shell(f"kill -0 {self.pid} 2>/dev/null && echo yes")
+
+    def stop(self, force=False):
+        self.shell(f"kill -{'KILL' if force else 'TERM'} {self.pid}")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if not self.running():
+                return True
+            time.sleep(0.25)
+        self.shell(f"kill -KILL {self.pid}")
+        return False
+
+    def read_log(self):
+        return self.shell(f"cat {self.home}/log.txt")
+
+    def rss(self):
+        return int(re.search(r"VmRSS:\s+(\d+)", self.shell(f"cat /proc/{self.pid}/status"))[1])
+
+    def fetch(self, host, port):
+        text = self.shell(f"printf 'GET / HTTP/1.0\\r\\nHost: smoke\\r\\n\\r\\n' | nc -w 5 {host} {port}")
+        if "HTTP/" not in text:
+            raise ConnectionError(text.strip() or "no answer")
+        return text
+
+    def close(self):
+        self.adb("forward", "--remove-all", check=False)
+        self.adb("reverse", "--remove-all", check=False)
+        self.shell(f"rm -rf {self.home}")
+
+
+class Smoke:
+    def __init__(self, host, fixtures, tun, openwrt):
+        self.host = host
+        self.fixtures = fixtures
+        self.with_tun = tun
+        self.openwrt = openwrt
+        self.results = {}
+        self.memory = {}
+        self.mixed, self.controller, self.dns = free_ports(3)
+        self.pipe = rf"\\.\pipe\oxsmoke-{os.getpid()}"
+
+    def config(self):
+        policy = f"tcp://127.0.0.1:{self.fixtures.nameserver}"
+        config = {
+            "mixed-port": self.mixed,
+            "allow-lan": False,
+            "mode": "rule",
+            "log-level": "info",
+            "ipv6": False,
+            "secret": SECRET,
+            "external-controller": f"127.0.0.1:{self.controller}",
+            "find-process-mode": "always",
+            "hosts": {"origin.smoke.test": "127.0.0.1"},
+            "dns": {
+                "enable": True,
+                "listen": f"127.0.0.1:{self.dns}",
+                "ipv6": False,
+                "enhanced-mode": "fake-ip",
+                "fake-ip-range": "198.18.0.1/16",
+                "fake-ip-filter-mode": "whitelist",
+                "fake-ip-filter": ["+.fake.smoke.test"],
+                # TUN 打开期间系统的其他查询照常由系统的服务器回答。
+                "nameserver": [policy if self.host.remote else "system"],
+                "nameserver-policy": {"+.smoke.test": policy},
+            },
+            "tun": {
+                "enable": False,
+                "device": TUN_DEVICE,
+                "stack": "gvisor",
+                "auto-route": True,
+                "auto-redirect": self.openwrt,
+                "auto-detect-interface": True,
+                "route-address": [f"{TEST_NETWORK}.0/24", "198.18.0.0/16"],
+                "dns-hijack": ["any:53"],
+            },
+            "proxies": [
+                {"name": "node", "type": "socks5", "server": "127.0.0.1", "port": self.fixtures.node},
+            ],
+            "rules": [
+                "DOMAIN,reject.smoke.test,REJECT",
+                "DOMAIN-SUFFIX,fake.smoke.test,node",
+                f"IP-CIDR,{TEST_NETWORK}.0/24,node,no-resolve",
+                "MATCH,DIRECT",
+            ],
+        }
+        if WINDOWS:
+            config["external-controller-pipe"] = self.pipe
+        elif not self.host.remote:
+            config["external-controller-unix"] = "controller.sock"
+        return config
+
+    def check(self, name, function):
+        try:
+            value = function()
+        except Exception as error:
+            value = f"{type(error).__name__}: {error}"
+        self.results[name] = value
+        print(f"  {name}: {value}", flush=True)
+
+    def api(self, method, path, body=None, secret=SECRET):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.controller}{path}", method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(request, timeout=30) as response:
+                status, data = response.status, response.read()
+        except urllib.error.HTTPError as error:
+            status, data = error.code, error.read()
+        return status, json.loads(data) if data.strip() else None
+
+    def start(self):
+        self.host.start("-d", self.host.home, "-f", self.host.path("config.yaml"))
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                if self.api("GET", "/version")[0] == 200:
+                    with socket.create_connection(("127.0.0.1", self.mixed), timeout=1):
+                        return
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
+            if not self.host.running():
+                raise Failure("the program exited during startup")
+            if time.monotonic() > deadline:
+                raise Failure("the program did not open its ports within 60 seconds")
+            time.sleep(0.2)
+
+    # 代理入站
+
+    def proxy(self):
+        stream = socket.create_connection(("127.0.0.1", self.mixed), timeout=15)
+        stream.settimeout(15)
+        return stream
+
+    @staticmethod
+    def http_body(stream, head):
+        stream.sendall(head)
+        response = http.client.HTTPResponse(stream)
+        response.begin()
+        return response.status, response.read()
+
+    def origin_request(self, path="/probe"):
+        return f"GET {path} HTTP/1.1\r\nHost: smoke\r\nConnection: close\r\n\r\n".encode()
+
+    def expect_probe(self, stream, head=None):
+        status, body = self.http_body(stream, head or self.origin_request())
+        return "ok" if (status, body) == (200, PROBE) else f"HTTP {status}, {len(body)} bytes"
+
+    def http_forward(self):
+        with self.proxy() as stream:
+            target = f"127.0.0.1:{self.fixtures.origin}"
+            head = f"GET http://{target}/probe HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"
+            return self.expect_probe(stream, head.encode())
+
+    def http_connect(self):
+        with self.proxy() as stream:
+            target = f"127.0.0.1:{self.fixtures.origin}"
+            stream.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+            head = read_head(stream)
+            if b" 200 " not in head.split(b"\r\n")[0]:
+                return head.split(b"\r\n")[0].decode(errors="replace")
+            return self.expect_probe(stream)
+
+    def socks(self, host, port, command=1):
+        stream = self.proxy()
+        try:
+            stream.sendall(b"\x05\x01\x00")
+            receive(stream, 2)
+            try:
+                address = b"\x01" + socket.inet_aton(host)
+            except OSError:
+                address = b"\x03" + bytes([len(host)]) + host.encode()
+            stream.sendall(bytes([5, command, 0]) + address + struct.pack("!H", port))
+            _, reply, _, kind = receive(stream, 4)
+            bound = parse_address(kind, stream)
+            if reply:
+                raise ConnectionError(f"SOCKS5 reply {reply}")
+            return stream, bound
+        except BaseException:
+            stream.close()
+            raise
+
+    def socks_probe(self, host):
+        stream, _ = self.socks(host, self.fixtures.origin)
+        with stream:
+            return self.expect_probe(stream)
+
+    def socks_node(self):
+        stream, _ = self.socks(FAKE_NAME, 80)
+        with stream:
+            return self.http_body(stream, self.origin_request())[1].decode().strip()
+
+    def rejected(self):
+        try:
+            stream, _ = self.socks("reject.smoke.test", 80)
+            with stream:
+                stream.sendall(self.origin_request())
+                return "closed" if not stream.recv(1) else "answered"
+        except (ConnectionError, socket.timeout) as error:
+            return "closed" if isinstance(error, ConnectionError) else "timeout"
+
+    def socks_udp(self):
+        stream, (_, port) = self.socks("0.0.0.0", 0, command=3)
+        with stream, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(2)
+            header = b"\0\0\0\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", self.fixtures.echo)
+            for _ in range(5):
+                udp.sendto(header + PROBE, ("127.0.0.1", port))
+                with contextlib.suppress(socket.timeout):
+                    return "ok" if udp.recvfrom(65535)[0][10:] == PROBE[::-1] else "wrong payload"
+            return "no answer"
+
+    def large_download(self):
+        stream, _ = self.socks("127.0.0.1", self.fixtures.origin)
+        with stream:
+            return "ok" if self.http_body(stream, self.origin_request("/big"))[1] == BIG else "wrong payload"
+
+    # 控制器
+
+    def connection_process(self):
+        Origin.release.clear()
+        stream, _ = self.socks("127.0.0.1", self.fixtures.origin)
+        try:
+            with stream:
+                stream.sendall(self.origin_request("/hold"))
+                source = str(stream.getsockname()[1])
+                time.sleep(0.5)
+                connections = self.api("GET", "/connections")[1]["connections"] or []
+                for connection in connections:
+                    if connection["metadata"]["sourcePort"] == source:
+                        name = connection["metadata"]["process"].lower()
+                        return "found" if name == process_name() else name or "unknown"
+                return "connection not listed"
+        finally:
+            Origin.release.set()
+
+    def patch_mode(self):
+        status, _ = self.api("PATCH", "/configs", {"mode": "direct"})
+        mode = self.api("GET", "/configs")[1]["mode"]
+        self.api("PATCH", "/configs", {"mode": "rule"})
+        return [status, mode]
+
+    def reload(self):
+        status, _ = self.api("PUT", "/configs?force=true", {"path": "", "payload": ""})
+        time.sleep(1)
+        return [status, self.socks_probe("127.0.0.1")]
+
+    def local_controller(self):
+        request = b"GET /version HTTP/1.1\r\nHost: smoke\r\nConnection: close\r\n\r\n"
+        if WINDOWS:
+            with open(self.pipe, "r+b", buffering=0) as pipe:
+                pipe.write(request)
+                return pipe.read(64).split(b"\r\n")[0].decode()
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(10)
+            # 套接字路径有长度上限，换到目录里用短名连接。
+            previous = os.getcwd()
+            os.chdir(self.host.home)
+            try:
+                stream.connect("controller.sock")
+            finally:
+                os.chdir(previous)
+            stream.sendall(request)
+            return stream.recv(64).split(b"\r\n")[0].decode()
+
+    # DNS
+
+    def resolve(self, name):
+        query = dns_query(name)
+        with socket.create_connection(("127.0.0.1", self.dns), timeout=10) as stream:
+            stream.sendall(struct.pack("!H", len(query)) + query)
+            return first_address(receive(stream, struct.unpack("!H", receive(stream, 2))[0]))
+
+    def resolve_udp(self, server, name):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(2)
+            for _ in range(4):
+                udp.sendto(dns_query(name), server)
+                with contextlib.suppress(socket.timeout, ConnectionResetError):
+                    return first_address(udp.recvfrom(4096)[0])
+        return "no answer"
+
+    @staticmethod
+    def fake(address):
+        return "fake address" if address.startswith(FAKE_NETWORK) else address
+
+    # TUN
+
+    def network(self):
+        """系统的网卡、路由和 DNS 设置，每行一项。"""
+        if WINDOWS:
+            commands = ["route print", "netsh interface ipv4 show dnsservers", "netsh interface show interface"]
+        elif MACOS:
+            commands = ["netstat -rn", "ifconfig", "scutil --dns"]
+        elif FREEBSD:
+            commands = ["netstat -rn", "ifconfig"]
+        else:
+            commands = ["ip -o address", "ip rule", "ip route show table all", "nft list tables"]
+            if self.openwrt:
+                commands += ["ls /etc/nftables.d", "iptables-save", "nft list ruleset"]
+        return {line.strip() for command in commands for line in self.host.shell(command).splitlines()}
+
+    def leftovers(self):
+        markers = (TUN_DEVICE, f"{TEST_NETWORK}.", FAKE_NETWORK, "lookup 2022", "mihomo", "oxidepath")
+        deadline = time.monotonic() + 10
+        while True:
+            lines = sorted(
+                line for line in self.network() - self.before if any(marker in line for marker in markers)
+            )
+            if not lines:
+                return "clean"
+            if time.monotonic() > deadline:
+                return lines[:20]
+            time.sleep(0.5)
+
+    def set_tun(self, enable):
+        return self.api("PATCH", "/configs", {"tun": {"enable": enable}})[0]
+
+    def tun_fetch(self, host, port=80, wait=15):
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                return self.host.fetch(host, port).split("\r\n\r\n", 1)[1].strip()
+            except (OSError, IndexError, subprocess.TimeoutExpired):
+                if time.monotonic() > deadline:
+                    return "unreachable"
+                time.sleep(0.5)
+
+    def firewall(self):
+        """OpenWrt 的防火墙是否放行 TUN 的转发流量。"""
+        rules = self.host.shell("nft list chain inet fw4 forward")
+        if "chain forward" not in rules:
+            rules = self.host.shell("iptables-save")
+        return "accepted" if re.search(rf'(iifname|-i) "?{TUN_DEVICE}"? .*(accept|ACCEPT)', rules) else "not accepted"
+
+    def forwarded(self):
+        """局域网设备经软路由访问网站，设备由 openwrt_smoke.sh 放在另一个网络命名空间中。"""
+        command = f"ip netns exec smokelan wget -q -T 5 -O - http://{TEST_NETWORK}.20/"
+        return self.host.shell(command).strip()
+
+    def tun(self):
+        self.before = self.network()
+        self.check("tun.enable", lambda: self.set_tun(True))
+        self.check("tun.tcp", lambda: self.tun_fetch(f"{TEST_NETWORK}.10"))
+        working = self.results["tun.tcp"].startswith("via ")
+        if working:
+            if not self.host.remote:
+                server = (f"{TEST_NETWORK}.53", 53)
+                self.check("tun.dns", lambda: self.fake(self.resolve_udp(server, FAKE_NAME)))
+            self.check("tun.fake-ip", lambda: self.tun_fetch(self.resolve(FAKE_NAME)))
+            if self.openwrt:
+                self.check("tun.firewall", self.firewall)
+                self.check("tun.forwarded", self.forwarded)
+        self.check("tun.disable", lambda: self.set_tun(False))
+        self.check("tun.leftovers.disabled", self.leftovers)
+        if not working:
+            return
+        self.check("tun.again", lambda: [self.set_tun(True), self.tun_fetch(f"{TEST_NETWORK}.11")])
+        self.check("tun.stop", self.host.stop)
+        self.check("tun.leftovers.stopped", self.leftovers)
+        self.start()
+        self.check("tun.before-kill", lambda: [self.set_tun(True), self.tun_fetch(f"{TEST_NETWORK}.12")])
+        self.host.stop(force=True)
+        self.start()
+        self.check("tun.after-kill", lambda: [self.set_tun(True), self.tun_fetch(f"{TEST_NETWORK}.13")])
+        self.check("tun.stop-after-kill", self.host.stop)
+        self.check("tun.leftovers.killed", self.leftovers)
+        self.start()
+
+    def load(self):
+        time.sleep(2)
+        self.memory["idle"] = self.host.rss()
+        with contextlib.suppress(OSError):
+            threads = [threading.Thread(target=self.load_worker) for _ in range(16)]
+            for thread in threads:
+                thread.start()
+            time.sleep(1)
+            self.memory["load"] = self.host.rss()
+            for thread in threads:
+                thread.join()
+        time.sleep(3)
+        self.memory["settled"] = self.host.rss()
+
+    def load_worker(self):
+        for _ in range(12):
+            with contextlib.suppress(OSError):
+                self.large_download()
+
+    def run(self, program):
+        fixtures = self.fixtures
+        inbound = [self.mixed, self.controller, self.dns]
+        self.host.prepare(program, (inbound, [fixtures.origin, fixtures.node, fixtures.nameserver]))
+        try:
+            self.host.write("config.yaml", json.dumps(self.config(), indent=1))
+            self.host.write("invalid.yaml", json.dumps({"mode": "rule", "rules": ["MATCH,missing"]}))
+            home = self.host.home
+            code, self.version = self.host.run("-v")
+            self.version = self.version.strip().splitlines()[0] if self.version.strip() else ""
+            print(f"  {self.version}")
+            self.check("version", lambda: code)
+            self.check("test.valid", lambda: self.host.run("-d", home, "-f", self.host.path("config.yaml"), "-t")[0])
+            self.check("test.invalid", lambda: self.host.run("-d", home, "-f", self.host.path("invalid.yaml"), "-t")[0])
+            self.start()
+            self.checks()
+            if self.with_tun:
+                self.tun()
+            self.load()
+            self.check("stop", self.host.stop)
+            self.start()
+            self.check("restart", lambda: self.socks_probe("127.0.0.1"))
+            self.host.stop()
+        except BaseException:
+            print(self.host.read_log()[-20000:], file=sys.stderr)
+            with contextlib.suppress(Exception):
+                self.host.stop(force=True)
+            raise
+        finally:
+            self.log = self.host.read_log()
+            self.host.close()
+
+    def checks(self):
+        self.check("controller.version", lambda: self.api("GET", "/version")[1]["meta"])
+        self.check("controller.unauthorized", lambda: self.api("GET", "/version", secret="wrong")[0])
+        self.check("controller.mode", self.patch_mode)
+        self.check("controller.proxies", lambda: self.api("GET", "/proxies/node")[1]["type"])
+        if not self.host.remote:
+            self.check("controller.local", self.local_controller)
+        self.check("http.forward", self.http_forward)
+        self.check("http.connect", self.http_connect)
+        self.check("socks5.address", lambda: self.socks_probe("127.0.0.1"))
+        self.check("socks5.hosts", lambda: self.socks_probe("origin.smoke.test"))
+        self.check("socks5.dns", lambda: self.socks_probe("real.smoke.test"))
+        self.check("socks5.node", self.socks_node)
+        self.check("socks5.large", self.large_download)
+        self.check("rule.reject", self.rejected)
+        self.check("dns.real", lambda: self.resolve("real.smoke.test"))
+        self.check("dns.fake", lambda: self.fake(self.resolve(FAKE_NAME)))
+        if not self.host.remote:
+            self.check("socks5.udp", self.socks_udp)
+            self.check("dns.udp", lambda: self.resolve_udp(("127.0.0.1", self.dns), "real.smoke.test"))
+            self.check("process", self.connection_process)
+        self.check("reload", self.reload)
+
+
+def process_name():
+    """系统报告的本进程程序名。虚拟环境中的 Python 只是链接。"""
+    if LINUX:
+        return Path(os.readlink("/proc/self/exe")).name.lower()
+    if MACOS:
+        return Path(output(["ps", "-o", "comm=", "-p", str(os.getpid())])[1].strip()).name.lower()
+    # Windows 的虚拟环境会另起基础解释器。
+    return Path(os.path.realpath(getattr(sys, "_base_executable", sys.executable))).name.lower()
+
+
+EXPECTED = {
+    "version": 0,
+    "test.valid": 0,
+    "test.invalid": 1,
+    "controller.version": True,
+    "controller.unauthorized": 401,
+    "controller.mode": [204, "direct"],
+    "controller.proxies": "Socks5",
+    "controller.local": "HTTP/1.1 200 OK",
+    "http.forward": "ok",
+    "http.connect": "ok",
+    "socks5.address": "ok",
+    "socks5.hosts": "ok",
+    "socks5.dns": "ok",
+    "socks5.node": f"via {FAKE_NAME}:80",
+    "socks5.large": "ok",
+    "socks5.udp": "ok",
+    "rule.reject": "closed",
+    "dns.real": "127.0.0.1",
+    "dns.udp": "127.0.0.1",
+    "dns.fake": "fake address",
+    "process": "found",
+    "reload": [204, "ok"],
+    "stop": True,
+    "restart": "ok",
+    "tun.enable": 204,
+    "tun.tcp": f"via {TEST_NETWORK}.10:80",
+    "tun.dns": "fake address",
+    "tun.fake-ip": f"via {FAKE_NAME}:80",
+    "tun.firewall": "accepted",
+    "tun.forwarded": f"via {TEST_NETWORK}.20:80",
+    "tun.disable": 204,
+    "tun.leftovers.disabled": "clean",
+    "tun.again": [204, f"via {TEST_NETWORK}.11:80"],
+    "tun.stop": True,
+    "tun.leftovers.stopped": "clean",
+    "tun.before-kill": [204, f"via {TEST_NETWORK}.12:80"],
+    "tun.after-kill": [204, f"via {TEST_NETWORK}.13:80"],
+    "tun.stop-after-kill": True,
+    "tun.leftovers.killed": "clean",
+}
+
+
+def compare(candidate, reference):
+    """与预期不同、固定版也没有给出同样结果的检查项。"""
+    failures = []
+    for name, value in candidate.items():
+        if value == EXPECTED[name]:
+            continue
+        if reference is not None and reference.get(name) == value:
+            print(f"note: {name} is {value!r} for both programs, expected {EXPECTED[name]!r}")
+            continue
+        failures.append(f"{name}: expected {EXPECTED[name]!r}, got {value!r}")
+        if reference is not None:
+            failures[-1] += f", mihomo gives {reference.get(name, 'no result')!r}"
+    if reference is not None:
+        for name in reference.keys() - candidate.keys():
+            failures.append(f"{name}: not reached, mihomo gives {reference[name]!r}")
+    return failures
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("program", type=Path)
+    parser.add_argument("--reference", type=Path, help="同平台的固定版 mihomo")
+    parser.add_argument("--version", help="程序应报告的版本号")
+    parser.add_argument("--launcher", default="", help="运行程序所用的模拟器命令")
+    parser.add_argument("--adb", action="store_true", help="在 adb 连接的 Android 设备上运行")
+    parser.add_argument("--tun", action="store_true", help="同时检查 TUN，需要管理员权限")
+    parser.add_argument("--openwrt", action="store_true", help="同时检查 auto-redirect 与 OpenWrt 防火墙")
+    parser.add_argument("--json", type=Path, help="保存两个程序的结果和内存占用")
+    arguments = parser.parse_args()
+
+    report = {}
+    failures = []
+    with Fixtures() as fixtures:
+        programs = {"oxidepath": arguments.program}
+        if arguments.reference:
+            programs["mihomo"] = arguments.reference
+        for name, program in programs.items():
+            print(f"{name}:", flush=True)
+            host = Android() if arguments.adb else Local(shlex.split(arguments.launcher))
+            smoke = Smoke(host, fixtures, arguments.tun or arguments.openwrt, arguments.openwrt)
+            try:
+                smoke.run(program)
+            except (Failure, OSError, subprocess.SubprocessError) as error:
+                failures.append(f"{name}: {error}")
+            report[name] = {"version": getattr(smoke, "version", ""), "results": smoke.results, "rss_kib": smoke.memory}
+            print(f"  RSS (KiB): {smoke.memory}", flush=True)
+            report[name]["log"] = getattr(smoke, "log", "")
+
+    candidate, reference = report["oxidepath"], report.get("mihomo")
+    if arguments.version and candidate["version"] != f"oxidepath {arguments.version}":
+        failures.append(f"version: expected {arguments.version}, got {candidate['version']!r}")
+    failures += compare(candidate["results"], reference and reference["results"])
+    for stage, value in candidate["rss_kib"].items():
+        limit = reference and reference["rss_kib"].get(stage)
+        if limit and value > limit * 1.1:
+            print(f"::warning::{stage} RSS is {value} KiB, mihomo uses {limit} KiB")
+    if arguments.json:
+        arguments.json.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+    if failures:
+        print(candidate.get("log", "")[-20000:], file=sys.stderr)
+        for failure in failures:
+            print(f"::error::{failure}")
+        return 1
+    print("all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
