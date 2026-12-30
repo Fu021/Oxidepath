@@ -61,7 +61,8 @@ class ReleaseNotesTests(unittest.TestCase):
             rendered = release_notes.render_notes(sample, "v0.1.0-alpha.15")
             self.assertTrue(rendered.startswith("# v0.1.0-alpha.15\n\n## 下载\n"))
             self.assertLess(rendered.index("## 下载"), rendered.index("## 更新"))
-            self.assertIn("（多数手机和平板）", rendered)
+            self.assertNotIn("img.shields.io", rendered)
+            self.assertNotIn("多数手机和平板", rendered)
             for package in release_notes.load_expected_packages():
                 filename = release_notes.asset_name("0.1.0-alpha.15", package)
                 self.assertIn(

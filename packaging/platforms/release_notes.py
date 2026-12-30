@@ -37,46 +37,46 @@ REQUIRED_SECTIONS_WITH_USAGE = [
 PLACEHOLDER_RE = re.compile(r"<(?:版本号|完整版本|主题句|面向用户|可选|同提交|Topic sentence|Optional|Translate)[^>]*>")
 
 # 下载区按常见桌面/服务器优先分组，所有包必须与 linux-x86_64/linux-aarch64 + targets.json 完全一致。
-DOWNLOAD_GROUPS: list[tuple[str, list[tuple[str, str, bool, str]]]] = [
+DOWNLOAD_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
     ("Windows", [
-        ("windows-x86_64", "x64 (.zip)", True, ""),
-        ("windows-aarch64", "ARM64 (.zip)", True, ""),
-        ("windows-i686", "x86 (.zip)", True, ""),
+        ("windows-x86_64", "x64 (.zip)"),
+        ("windows-aarch64", "ARM64 (.zip)"),
+        ("windows-i686", "x86 (.zip)"),
     ]),
     ("Linux (glibc)", [
-        ("linux-x86_64", "x64 (.tar.gz)", True, ""),
-        ("linux-aarch64", "ARM64 (.tar.gz)", True, ""),
+        ("linux-x86_64", "x64 (.tar.gz)"),
+        ("linux-aarch64", "ARM64 (.tar.gz)"),
     ]),
     ("macOS", [
-        ("macos-aarch64", "Apple Silicon (.tar.gz)", True, ""),
-        ("macos-x86_64", "Intel (.tar.gz)", True, ""),
+        ("macos-aarch64", "Apple Silicon (.tar.gz)"),
+        ("macos-x86_64", "Intel (.tar.gz)"),
     ]),
     ("Android（命令行）", [
-        ("android-aarch64", "ARM64 (.tar.gz)", True, " （多数手机和平板）"),
-        ("android-armv7", "ARMv7 (.tar.gz)", True, ""),
-        ("android-x86_64", "x64 (.tar.gz)", False, ""),
-        ("android-i686", "x86 (.tar.gz)", False, ""),
+        ("android-aarch64", "ARM64 (.tar.gz)"),
+        ("android-armv7", "ARMv7 (.tar.gz)"),
+        ("android-x86_64", "x64 (.tar.gz)"),
+        ("android-i686", "x86 (.tar.gz)"),
     ]),
     ("Linux / OpenWrt (musl)", [
-        ("linux-x86_64-musl", "x64-musl", False, ""),
-        ("linux-aarch64-musl", "ARM64-musl", False, ""),
-        ("linux-i686", "i686", False, ""),
-        ("linux-armv5", "ARMv5", False, ""),
-        ("linux-armv6", "ARMv6", False, ""),
-        ("linux-armv7", "ARMv7", False, ""),
-        ("linux-mips", "MIPS", False, ""),
-        ("linux-mipsle", "MIPSLE", False, ""),
-        ("linux-mips64", "MIPS64", False, ""),
-        ("linux-mips64le", "MIPS64LE", False, ""),
-        ("linux-loong64", "LoongArch64", False, ""),
-        ("linux-ppc64le", "PPC64LE", False, ""),
-        ("linux-riscv64", "RISC-V 64", False, ""),
-        ("linux-s390x", "s390x", False, ""),
+        ("linux-x86_64-musl", "x64-musl"),
+        ("linux-aarch64-musl", "ARM64-musl"),
+        ("linux-i686", "i686"),
+        ("linux-armv5", "ARMv5"),
+        ("linux-armv6", "ARMv6"),
+        ("linux-armv7", "ARMv7"),
+        ("linux-mips", "MIPS"),
+        ("linux-mipsle", "MIPSLE"),
+        ("linux-mips64", "MIPS64"),
+        ("linux-mips64le", "MIPS64LE"),
+        ("linux-loong64", "LoongArch64"),
+        ("linux-ppc64le", "PPC64LE"),
+        ("linux-riscv64", "RISC-V 64"),
+        ("linux-s390x", "s390x"),
     ]),
     ("FreeBSD", [
-        ("freebsd-x86_64", "x64", False, ""),
-        ("freebsd-aarch64", "ARM64", False, ""),
-        ("freebsd-i686", "i686", False, ""),
+        ("freebsd-x86_64", "x64"),
+        ("freebsd-aarch64", "ARM64"),
+        ("freebsd-i686", "i686"),
     ]),
 ]
 
@@ -141,7 +141,7 @@ def render_downloads(tag: str, repo: str = DEFAULT_REPO, targets_path: Path = TA
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise ValueError(f"invalid repository: {repo!r}")
     expected = load_expected_packages(targets_path)
-    configured = [pkg for _, items in DOWNLOAD_GROUPS for pkg, _, _, _ in items]
+    configured = [pkg for _, items in DOWNLOAD_GROUPS for pkg, _ in items]
     if len(configured) != len(set(configured)) or set(configured) != set(expected):
         missing = sorted(set(expected) - set(configured))
         extra = sorted(set(configured) - set(expected))
@@ -151,22 +151,12 @@ def render_downloads(tag: str, repo: str = DEFAULT_REPO, targets_path: Path = TA
     rows = ["## 下载", "", "| 平台 | 安装包 |", "| --- | --- |"]
     for group, items in DOWNLOAD_GROUPS:
         parts: list[str] = []
-        stacked = any(badge for _, _, badge, _ in items)
-        for package, label, badge, note in items:
+        for package, label in items:
             filename = asset_name(version, package)
             encoded_asset = urllib.parse.quote(filename, safe="")
             url = f"https://github.com/{repo}/releases/download/{encoded_tag}/{encoded_asset}"
-            entry = f"[{label}]({url})"
-            if badge:
-                count_url = (
-                    f"https://img.shields.io/github/downloads/{repo}/{encoded_tag}/{encoded_asset}"
-                    "?label=downloads&displayAssetName=false"
-                )
-                entry += f" [![{package} downloads]({count_url})]({url})"
-            entry += note
-            parts.append(entry)
-        separator = "<br>" if stacked else " · "
-        rows.append(f"| {group} | {separator.join(parts)} |")
+            parts.append(f"[{label}]({url})")
+        rows.append(f"| {group} | {' · '.join(parts)} |")
     return "\n".join(rows)
 
 
