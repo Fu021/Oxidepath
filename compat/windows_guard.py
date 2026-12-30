@@ -93,8 +93,13 @@ def state(output, index):
 
 
 def collision(smoke, output):
+    from platform_smoke import free_ports
+
     host = smoke.host
     with held_adapter(output) as (name, index, guid):
+        # 新建 Wintun 网卡时 Windows 可能重划动态 UDP 排除端口段，此处重新确认空闲端口。
+        previous = (smoke.mixed, smoke.controller, smoke.dns)
+        smoke.mixed, smoke.controller, smoke.dns = free_ports(3)
         config = smoke.config()
         config["tun"].update({"device": name, "dns-mode": "hijack", "strict-route": False})
         host.write("config.yaml", json.dumps(config))
@@ -119,6 +124,7 @@ def collision(smoke, output):
         finally:
             if host.running():
                 host.stop(force=True)
+            smoke.mixed, smoke.controller, smoke.dns = previous
 
 
 def reload_adapter(smoke, output):
