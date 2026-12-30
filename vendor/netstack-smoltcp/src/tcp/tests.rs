@@ -192,6 +192,160 @@ async fn dropping_a_stream_while_its_syn_is_queued_still_completes_the_handshake
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn fresh_syn_can_reuse_a_tuple_in_time_wait() {
+    exercise_time_wait(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn time_wait_reuse_in_one_batch_preserves_the_old_streams_unread_tail() {
+    exercise_time_wait(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn last_ack_final_ack_and_syn_in_one_batch_reuses_the_tuple() {
+    use futures::StreamExt;
+    use std::future::poll_fn;
+    use tokio::sync::mpsc::channel;
+
+    let dest = Target(1, 53);
+    let (tx, packets) = channel(8);
+    let (output, mut frames) = channel(8);
+    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
+    let task = tokio::spawn(runner);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tx.send(dest.segment(0, None, false, b"")).await.unwrap();
+        let mut old = listener.next().await.unwrap().0;
+        let ack = dest.reply(&mut frames, 1, false).await.wrapping_add(1);
+        tx.send(dest.segment(1, Some(ack), false, b""))
+            .await
+            .unwrap();
+        // Peer closes first -> CLOSE-WAIT.
+        tx.send(dest.segment(1, Some(ack), true, b"")).await.unwrap();
+        dest.reply(&mut frames, 2, false).await;
+
+        // Local shutdown -> LAST-ACK, waiting for the peer's pure final ACK.
+        let mut closing = std::pin::pin!(poll_fn(|cx| Pin::new(&mut old).poll_shutdown(cx)));
+        assert!(futures::poll!(closing.as_mut()).is_pending());
+        let fin = dest.reply(&mut frames, 2, true).await;
+
+        // Final ACK (no FIN/RST/SYN) and fresh SYN arrive in the same batch.
+        const NEXT: u32 = 200_000;
+        tx.try_send(dest.segment(2, Some(fin.wrapping_add(1)), false, b""))
+            .unwrap();
+        tx.try_send(dest.segment(NEXT, None, false, b"")).unwrap();
+
+        closing.await.unwrap();
+        let mut fresh = listener.next().await.unwrap().0;
+        let frame = frames.recv().await.unwrap();
+        let ip = IpPacket::new_checked(frame.as_slice()).unwrap();
+        let syn_ack = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(syn_ack.syn() && syn_ack.ack() && !syn_ack.rst());
+        assert_eq!(syn_ack.ack_number().0 as u32, NEXT + 1);
+        let next_ack = (syn_ack.seq_number().0 as u32).wrapping_add(1);
+        tx.send(dest.segment(NEXT + 1, Some(next_ack), false, b""))
+            .await
+            .unwrap();
+        tx.send(dest.segment(NEXT + 1, Some(next_ack), false, b"ok"))
+            .await
+            .unwrap();
+        let mut bytes = [0; 8];
+        let mut buf = ReadBuf::new(&mut bytes);
+        poll_fn(|cx| Pin::new(&mut fresh).poll_read(cx, &mut buf))
+            .await
+            .unwrap();
+        assert_eq!(buf.filled(), b"ok");
+    })
+    .await
+    .expect("new SYN after LAST-ACK final ACK timed out");
+    task.abort();
+}
+
+async fn exercise_time_wait(unread: bool) {
+    use futures::StreamExt;
+    use std::future::poll_fn;
+    use tokio::sync::mpsc::channel;
+
+    let dest = Target(1, 53);
+    let (tx, packets) = channel(8);
+    let (output, mut frames) = channel(8);
+    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
+    let task = tokio::spawn(runner);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tx.send(dest.segment(0, None, false, b"")).await.unwrap();
+        let mut old = listener.next().await.unwrap().0;
+        let ack = dest.reply(&mut frames, 1, false).await.wrapping_add(1);
+        tx.send(dest.segment(1, Some(ack), false, b""))
+            .await
+            .unwrap();
+        tx.send(dest.segment(1, Some(ack), false, b"0123456789abcdef"))
+            .await
+            .unwrap();
+        dest.reply(&mut frames, 17, false).await;
+        assert_eq!(old.control.lock().recv_buffer.len(), 16);
+        let mut bytes = [0; 24];
+        let mut buf = ReadBuf::new(&mut bytes);
+        if !unread {
+            poll_fn(|cx| Pin::new(&mut old).poll_read(cx, &mut buf))
+                .await
+                .unwrap();
+            assert_eq!(buf.filled(), b"0123456789abcdef");
+            buf.clear();
+        }
+
+        // As with a DNS request rejected without a reply, the stack closes first.
+        let mut closing = std::pin::pin!(poll_fn(|cx| Pin::new(&mut old).poll_shutdown(cx)));
+        assert!(futures::poll!(closing.as_mut()).is_pending());
+        let fin = dest.reply(&mut frames, 17, true).await;
+        let tail: &[u8] = if unread { b"tail" } else { b"" };
+        tx.try_send(dest.segment(17, Some(fin.wrapping_add(1)), true, tail))
+            .unwrap();
+        if !unread {
+            dest.reply(&mut frames, 18, false).await;
+        }
+        // A delayed copy of the original SYN must not deliver a new stream.
+        tx.try_send(dest.segment(0, None, false, b"")).unwrap();
+        const NEXT: u32 = 100_000;
+        tx.try_send(dest.segment(NEXT, None, false, b"")).unwrap();
+        // When the FIN+tail and replacement SYN arrive in one batch, smoltcp's
+        // delayed ACK timer for the old TIME-WAIT socket has not expired yet
+        // before the new SYN detaches and replaces it, so the next egress frame
+        // is the SYN-ACK for the fresh stream.
+        let mut fresh = listener.next().await.unwrap().0;
+        let frame = frames.recv().await.unwrap();
+        let ip = IpPacket::new_checked(frame.as_slice()).unwrap();
+        let syn_ack = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(syn_ack.syn() && syn_ack.ack() && !syn_ack.rst());
+        assert_eq!(syn_ack.ack_number().0 as u32, NEXT + 1);
+        let ack = (syn_ack.seq_number().0 as u32).wrapping_add(1);
+        tx.send(dest.segment(NEXT + 1, Some(ack), false, b""))
+            .await
+            .unwrap();
+        tx.send(dest.segment(NEXT + 1, Some(ack), false, b"new"))
+            .await
+            .unwrap();
+        closing.await.unwrap();
+        if unread {
+            poll_fn(|cx| Pin::new(&mut old).poll_read(cx, &mut buf))
+                .await
+                .unwrap();
+            assert_eq!(buf.filled(), b"0123456789abcdeftail");
+        }
+        buf.clear();
+        poll_fn(|cx| Pin::new(&mut old).poll_read(cx, &mut buf))
+            .await
+            .unwrap();
+        assert!(buf.filled().is_empty());
+        poll_fn(|cx| Pin::new(&mut fresh).poll_read(cx, &mut buf))
+            .await
+            .unwrap();
+        assert_eq!(buf.filled(), b"new");
+    })
+    .await
+    .expect("new SYN was not accepted during TIME-WAIT");
+    task.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn reset_during_handshake_releases_tuple_for_the_next_syn() {
     exercise_handshake_reset(false).await;
 }

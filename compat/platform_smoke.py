@@ -43,6 +43,8 @@ PROBE = b"platform smoke\n"
 BIG = bytes(range(256)) * 4096
 # RFC 5737 保留给文档的网段，正常网络中不会用到。
 TEST_NETWORK = "198.51.100"
+# Android 模拟器访问宿主机 127.0.0.1 的专用地址。只在受控模拟器的包名测试中使用。
+AVD_HOST = "10.0.2.2"
 TUN_LOAD_HOST = f"{TEST_NETWORK}.14"
 TUN_CHUNK = b"x" * 65536
 FAKE_NETWORK = "198.18."
@@ -360,7 +362,8 @@ class Android(Local):
 
     remote = True
 
-    def __init__(self):
+    def __init__(self, packages=False):
+        self.packages = packages
         self.linux = True
         self.pid = None
         self.observations = []
@@ -443,9 +446,16 @@ class Android(Local):
         # 发信号前在同一条命令里核对可执行文件，避免误杀复用了 PID 的无关进程。
         proc = f"/proc/{self.pid}"
         action = f"kill -{send} {self.pid} && " if send else ""
+        # 在带官方 ARM64 翻译层的 x86_64 Android 模拟器中，binfmt_misc 会将 exe 指向翻译器，
+        # 此时额外核对 /proc/<pid>/cmdline 前两项精确等于被测程序路径，绝不放宽到任意进程。
         command = (
             f'exe=$(readlink {proc}/exe 2>/dev/null); '
-            f'if [ "$exe" = "{self.home}/program" ]; then {action}echo running; '
+            f'match=0; if [ "$exe" = "{self.home}/program" ]; then match=1; '
+            'elif [ "$exe" = "/system/bin/berberis_program_runner_binfmt_misc_arm64" ] '
+            '|| [ "$exe" = "/system/bin/ndk_translation_program_runner_binfmt_misc_arm64" ]; then '
+            f'if tr "\\000" "\\n" < {proc}/cmdline 2>/dev/null | sed -n "1,2p" '
+            f'| grep -qxF "{self.home}/program"; then match=1; fi; fi; '
+            f'if [ "$match" = 1 ]; then {action}echo running; '
             f"elif [ ! -d {proc} ] || grep -q '^State:.*Z' {proc}/status 2>/dev/null; then echo stopped; "
             'elif [ -z "$exe" ]; then echo unreadable; '
             f"else echo 'unexpected executable for pid {self.pid}'; exit 1; fi"
@@ -641,6 +651,8 @@ class Smoke:
                 "MATCH,DIRECT",
             ],
         }
+        if self.host.remote and self.host.packages:
+            config["rules"].insert(0, f"IP-CIDR,{AVD_HOST}/32,node,no-resolve")
         if self.openwrt:
             # 局域网 UDP 经 TUN 还原域名，再由回环 DNS 上游解析到应答服务。
             config["rules"].insert(0, f"DOMAIN,{LAN_UDP_NAME},DIRECT")
@@ -1179,6 +1191,54 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         self.memory["tun.settled"] = self.host.rss()
         return "ok"
 
+    def android_package_routes(self):
+        """系统 Shell 包与 root 访问同一服务。直连和 TUN 都必须拿到完整的成功响应。"""
+        package = "com.android.shell"
+        if self.host.shell("id -u", required=True).strip() != "0":
+            raise Failure("Android package tests require root")
+        details = self.host.shell(f"pm path {package} && dumpsys package {package}", required=True)
+        if not (re.search(r"(?m)^package:\S+\.apk\s*$", details)
+                and re.search(r"(?m)^\s*(?:userId|appId)=2000\b", details)):
+            raise Failure(f"cannot verify installed {package} with UID 2000")
+
+        def observe(mode):
+            port = self.fixtures.origin
+            response = self.host.probe(mode, (AVD_HOST, port), self.origin_request(), 10)
+            header, _, body = response.partition(b"\r\n\r\n")
+            if re.match(rb"HTTP/1\.[01] 200 ", header):
+                if body == PROBE:
+                    return "direct"
+                if body == f"via {AVD_HOST}:{port}\n".encode():
+                    return "node"
+            raise Failure(f"unexpected {mode} response from Android: {response[:160]!r}")
+
+        def paths():
+            return {"shell": observe("http-shell"), "root": observe("http")}
+
+        def configure(options):
+            status, _ = self.api("PATCH", "/configs", {"tun": options})
+            if status != 204:
+                raise Failure(f"TUN package configuration returned HTTP {status}")
+
+        result = {"disabled": paths()}
+        networks = self.config()["tun"]["route-address"]
+        reset = {"enable": False, "route-address": networks, "include-package": [], "exclude-package": []}
+        for key in ("include-package", "exclude-package"):
+            try:
+                configure({**reset, "enable": True, "route-address": [*networks, f"{AVD_HOST}/32"], key: [package]})
+                deadline = time.monotonic() + 15
+                while not self.linux_test_route():
+                    if time.monotonic() >= deadline:
+                        raise Failure(f"TUN not ready after {key}")
+                    time.sleep(0.5)
+                result[key] = paths()
+            finally:
+                configure(reset)
+                remaining = self.leftovers()
+                if remaining != "clean":
+                    raise Failure(f"leftovers after {key}: {remaining}")
+        return result
+
     def tun(self):
         self.before = self.network()
         if self.route_recovery and self.host.linux:
@@ -1233,6 +1293,8 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         self.check("tun.leftovers.disabled", self.leftovers)
         if not working:
             return
+        if self.host.remote and self.host.packages:
+            self.check("tun.android-packages", self.android_package_routes)
         self.check("tun.again", lambda: [self.set_tun(True), self.tun_fetch(f"{TEST_NETWORK}.11")])
         self.check("tun.stop", self.host.stop)
         self.check("tun.leftovers.stopped", self.leftovers)
@@ -1383,6 +1445,11 @@ EXPECTED = {
     "stop": True,
     "restart": "ok",
     "tun.enable": 204,
+    "tun.android-packages": {
+        "disabled": {"shell": "direct", "root": "direct"},
+        "include-package": {"shell": "node", "root": "direct"},
+        "exclude-package": {"shell": "direct", "root": "node"},
+    },
     "tun.unsupported": "invalid argument",
     "tun.leftovers.unsupported": "clean",
     "tun.tcp": f"via {TEST_NETWORK}.10:80",
@@ -1458,6 +1525,7 @@ def main():
     parser.add_argument("--version", help="程序应报告的版本号")
     parser.add_argument("--launcher", default="", help="运行程序所用的模拟器命令")
     parser.add_argument("--adb", action="store_true", help="在 adb 连接的 Android 设备上运行")
+    parser.add_argument("--android-packages", action="store_true", help="仅限 Android 模拟器，验证实际安装的系统 Shell 包的 TUN 分流")
     parser.add_argument("--tun", action="store_true", help="同时检查 TUN，需要管理员权限")
     parser.add_argument("--windows-strict", action="store_true", help="仅限 Windows 隔离测试机，启用严格路由，暂时限制系统 IPv6 和 DNS")
     parser.add_argument("--route-recovery", action="store_true", help="仅限隔离测试机，删除并验证测试网卡的一条路由")
@@ -1466,12 +1534,14 @@ def main():
     arguments = parser.parse_args()
     if arguments.windows_strict and (not WINDOWS or not arguments.tun or arguments.adb):
         parser.error("--windows-strict requires local Windows and --tun")
-    if arguments.route_recovery:
+    if arguments.android_packages and not (arguments.adb and arguments.tun and arguments.reference):
+        parser.error("--android-packages requires --adb, --tun and --reference")
+    if arguments.route_recovery or arguments.android_packages:
         if not (arguments.tun or arguments.openwrt) or not (WINDOWS or MACOS or LINUX or arguments.adb):
             parser.error("--route-recovery requires Windows, macOS, Linux or Android with TUN")
         if arguments.adb and not any(Android.adb("shell", "getprop", key)[1].strip() == "1"
                                      for key in ("ro.kernel.qemu", "ro.boot.qemu")):
-            parser.error("--route-recovery requires an Android emulator")
+            parser.error("Android route tests require an Android emulator")
 
     report = {}
     failures = []
@@ -1482,7 +1552,7 @@ def main():
         programs["oxidepath"] = arguments.program
         for name, program in programs.items():
             print(f"{name}:", flush=True)
-            host = Android() if arguments.adb else Local(shlex.split(arguments.launcher))
+            host = Android(arguments.android_packages) if arguments.adb else Local(shlex.split(arguments.launcher))
             smoke = Smoke(host, fixtures, arguments.tun or arguments.openwrt, arguments.openwrt,
                           arguments.windows_strict, arguments.route_recovery)
             try:
@@ -1494,6 +1564,10 @@ def main():
             report[name]["log"] = getattr(smoke, "log", "")
 
     candidate, reference = report["oxidepath"], report.get("mihomo")
+    if arguments.android_packages:
+        routes = reference["results"].get("tun.android-packages")
+        if routes != EXPECTED["tun.android-packages"]:
+            failures.append(f"mihomo Android package routing did not match the test paths: {routes!r}")
     if arguments.version and candidate["version"] != f"oxidepath {arguments.version}":
         failures.append(f"version: expected {arguments.version}, got {candidate['version']!r}")
     failures += compare(candidate["results"], reference and reference["results"],

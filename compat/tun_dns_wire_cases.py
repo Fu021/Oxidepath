@@ -27,19 +27,24 @@ def send_udp(packet, timeout=TIMEOUT):
             return None
 
 
-def send_tcp(packet, timeout=TIMEOUT):
+def send_tcp(packet, timeout=TIMEOUT, *, source_port=0):
     try:
         with socket.socket() as client:
-            client.bind((CLIENT, 0))
+            client.bind((CLIENT, source_port))
             client.settimeout(timeout)
             client.connect(HIJACK)
             client.sendall(struct.pack("!H", len(packet)) + packet)
             with client.makefile("rb") as stream:
                 header = stream.read(2)
                 if len(header) < 2:
+                    if source_port and header:
+                        raise EOFError("incomplete DNS/TCP length prefix")
                     return None
                 return stream.read(struct.unpack("!H", header)[0])
-    except OSError:
+    except OSError as error:
+        if source_port:
+            error.add_note(f"DNS/TCP source port reuse: {source_port}")
+            raise
         return None
 
 
@@ -61,6 +66,7 @@ def run_cases(binary):
         upstream = Upstream()
         try:
             mixed, = available_ports(1)
+            reuse_port = 0
             config = {
                 "mixed-port": mixed,
                 "log-level": "silent",
@@ -85,10 +91,16 @@ def run_cases(binary):
                     send_udp(q(name, 1))
                 for label, make in CASES:
                     packet = make()
+                    if label == "q-badptr":
+                        reuse_port, = available_ports(1, udp=False)
                     for protocol, send in (("udp", send_udp), ("tcp", send_tcp)):
                         upstream.log.clear()
-                        # 首次反查可能延迟数秒才到上游，等待同一请求，避免将记录算到下一项。
-                        response = send(packet, timeout=7 if label in ("ptr", "ptr6") else TIMEOUT)
+                        # q-badptr 由服务端先关闭。同一源端口应能在旧连接的 TIME_WAIT 内重新建连。
+                        if protocol == "tcp" and reuse_port and label in ("q-badptr", "https-ad"):
+                            response = send_tcp(packet, source_port=reuse_port)
+                        else:
+                            # 首次反查可能延迟数秒才到上游，等待同一请求，避免将记录算到下一项。
+                            response = send(packet, timeout=7 if label in ("ptr", "ptr6") else TIMEOUT)
                         time.sleep(0.3 if label.startswith("flaky") else 0.05)
                         results[f"tun-dns-wire-{mode}-{label}/{protocol}"] = {
                             "response": _ttl_shape(parse(response)),

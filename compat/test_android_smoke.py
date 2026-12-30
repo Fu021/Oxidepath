@@ -67,24 +67,30 @@ class EmulatorTests(unittest.TestCase):
                                     hashlib.sha256(archive.read_bytes()).hexdigest())
         target = self.targets[package]
         env = dict(ANDROID_HOME=str(self.sdk), ANDROID_NDK_HOME=str(self.ndk), RUNNER_TEMP=str(self.root),
-                   PACKAGE=package, IMAGE=target["image"], API=str(target["api"]), PATH="/usr/bin:/bin")
+                   PACKAGE=package, IMAGE=target["image"], API=str(target["api"]),
+                   TAG=target.get("tag", "default"), PATH="/usr/bin:/bin")
         return subprocess.run(["bash", "-c", source, "android_smoke.sh", "smoke"], env=env, cwd=self.root,
                               text=True, capture_output=True, timeout=10)
 
     def test_arm_uses_separate_images_and_checks_both_backends(self):
-        for package, abi in [("android-aarch64", "arm64-v8a"), ("android-armv7", "armeabi-v7a")]:
-            result = self.prepare(package)
-            self.assertEqual(result.returncode, 97, result.stderr)
-            self.assertIn(f"system-images;android-24;default;{abi}", result.stdout)
-            self.assertIn("https://dl.google.com/android/repository/emulator-linux_x64-12325540.zip", result.stdout)
-            result = self.prepare(package, omit="armel" if abi == "arm64-v8a" else "aarch64")
-            self.assertIn("missing emulator backend", result.stderr)
-            self.assertNotIn("reached adb", result.stdout)
+        result = self.prepare("android-armv7")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertIn("system-images;android-24;default;armeabi-v7a", result.stdout)
+        self.assertIn("https://dl.google.com/android/repository/emulator-linux_x64-12325540.zip", result.stdout)
+        result = self.prepare("android-armv7", omit="aarch64")
+        self.assertIn("missing emulator backend", result.stderr)
+        self.assertNotIn("reached adb", result.stdout)
+
+    def test_arm64_uses_google_apis_x86_64_translation_image(self):
+        result = self.prepare("android-aarch64")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertIn("system-images;android-34;google_apis;x86_64", result.stdout)
+        self.assertNotIn("download", result.stdout)
 
     def test_no_arm_download_without_preexisting_matching_license(self):
         self.license.write_text("stale\n")
         for _ in range(2):
-            result = self.prepare("android-aarch64")
+            result = self.prepare("android-armv7")
             self.assertIn("license has not been accepted", result.stderr)
             self.assertNotIn("download", result.stdout)
             self.assertNotIn("reached adb", result.stdout)
@@ -259,6 +265,30 @@ class AndroidTests(unittest.TestCase):
         self.assertTrue(smoke.compare(alternate, reference))
         self.assertTrue(smoke.compare(reference, {}))
         self.assertTrue(smoke.compare({key: "failure"}, {key: "failure"}))
+
+    def test_android_package_routes_checks_install_paths_and_cleanup(self):
+        fixtures = Mock(origin=8080)
+        test = smoke.Smoke(self.host, fixtures, True, False)
+        test.controller = 9090
+        test.mixed = 7890
+        test.dns = 1053
+        direct = b"HTTP/1.0 200 OK\r\n\r\n" + smoke.PROBE
+        proxied = b"HTTP/1.0 200 OK\r\n\r\nvia 10.0.2.2:8080\n"
+        details = "package:/system/priv-app/Shell/Shell.apk\n  appId=2000\n"
+        with patch.object(self.host, "shell", side_effect=["0\n", details]), \
+             patch.object(test, "api", return_value=(204, "")) as api, \
+             patch.object(test, "linux_test_route", return_value=True), \
+             patch.object(test, "leftovers", return_value="clean"), \
+             patch.object(self.host, "probe", side_effect=[direct, direct, proxied, direct, direct, proxied]):
+            result = test.android_package_routes()
+        self.assertEqual(result, smoke.EXPECTED["tun.android-packages"])
+        self.assertEqual(api.call_count, 4)
+        self.assertEqual(api.call_args_list[0].args[2]["tun"]["include-package"], ["com.android.shell"])
+        self.assertEqual(api.call_args_list[2].args[2]["tun"]["exclude-package"], ["com.android.shell"])
+
+        with patch.object(self.host, "shell", side_effect=["0\n", "package:/system/priv-app/Shell/Shell.apk\n  appId=1000\n"]):
+            with self.assertRaisesRegex(smoke.Failure, "UID 2000"):
+                test.android_package_routes()
 
 
 if __name__ == "__main__":

@@ -9,11 +9,20 @@ export ANDROID_SERIAL=emulator-5554
 avd="oxidepath-$$"
 mkdir -p "$ANDROID_AVD_HOME"
 case "$PACKAGE" in
-    android-armv7) abi=armeabi-v7a; target=armv7a-linux-androideabi ;;
-    android-aarch64) abi=arm64-v8a; target=aarch64-linux-android ;;
-    android-i686) abi=x86; target=i686-linux-android ;;
-    android-x86_64) abi=x86_64; target=x86_64-linux-android ;;
+    android-armv7) abi=armeabi-v7a ;;
+    android-aarch64) abi=arm64-v8a ;;
+    android-i686) abi=x86 ;;
+    android-x86_64) abi=x86_64 ;;
     *) echo "unknown Android package: $PACKAGE" >&2; exit 2 ;;
+esac
+# 探针按模拟器原生架构编译。在带官方 ARM64 翻译层的 x86_64 模拟器中，
+# binfmt_misc 翻译器会拒绝改写 argv[0] 的 ARM64 探针；被测的 oxidepath 仍使用安装包本身的 ARM64 程序。
+case "$IMAGE" in
+    armeabi-v7a) target=armv7a-linux-androideabi ;;
+    arm64-v8a) target=aarch64-linux-android ;;
+    x86) target=i686-linux-android ;;
+    x86_64) target=x86_64-linux-android ;;
+    *) echo "unknown Android image: $IMAGE" >&2; exit 2 ;;
 esac
 
 # 旧镜像不一定有 nc。探针使用与被测程序相同的 ABI，支持 TCP 和 UDP。
@@ -22,7 +31,7 @@ ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:?Android NDK required}}
     -std=c11 -Wall -Wextra -Werror -O2 compat/android_probe.c -o "$directory/android-probe"
 
 # 使用托管运行器已配置的 SDK，不在工作流里代为确认许可。
-image="system-images;android-$API;default;$IMAGE"
+image="system-images;android-$API;${TAG:-default};$IMAGE"
 sdkmanager --install emulator platform-tools "$image" < /dev/null
 printf 'no\n' | avdmanager create avd --name "$avd" --package "$image"
 
@@ -137,6 +146,11 @@ while ! timeout "$prop_timeout" adb shell getprop sys.boot_completed 2>/dev/null
     fi
     if (( SECONDS >= progress )); then
         echo "Waiting for $IMAGE to boot (${SECONDS}s)"
+        if [[ "$IMAGE" == arm64-v8a ]] &&
+           [[ $(grep -cE "Service 'zygote(64)?' .*killed by signal 11" "$log" || true) -ge 5 ]]; then
+            echo "Android zygote repeatedly crashed during boot: $image" >&2
+            exit 1
+        fi
         ps -p "$pid" -o pid,stat,etime,time,pcpu,rss,comm || true
         timeout 10 adb get-state || true
         our_device && timeout 15 adb shell '
@@ -178,5 +192,19 @@ timeout 30 adb shell -T '
     done
     if [ -c /dev/tun ]; then ls -l /dev/tun; else echo "/dev/tun missing"; fi
 '
-python3 -B compat/platform_smoke.py "$directory/oxidepath" --reference "$directory/mihomo" --adb --tun --route-recovery \
-    --version "$(cat "$directory/VERSION")" --json "$directory/result.json"
+package_check=()
+if [[ "${OXIDEPATH_ANDROID_PACKAGES:-1}" == 1 ]]; then
+    package_check=(--android-packages)
+fi
+reference="$directory/mihomo"
+if [[ "$PACKAGE" == android-aarch64 && "$IMAGE" == x86_64 ]]; then
+    # 固定版 mihomo 的 ARM64 Go 程序在官方 Berberis ARM64 翻译层下触发 SIGSEGV，
+    # 在同一 Android 14 模拟器内改用同版本 android-x86_64 固定版作为行为对照。
+    echo "note: using android-x86_64 mihomo as same-emulator behavioral reference for android-aarch64"
+    mkdir -p "$directory/ref-x64"
+    python3 -B compat/platform_reference.py android-x86_64 "$directory/ref-x64"
+    cp "$directory/android-probe" "$directory/ref-x64/android-probe"
+    reference="$directory/ref-x64/mihomo"
+fi
+python3 -B compat/platform_smoke.py "$directory/oxidepath" --reference "$reference" --adb --tun --route-recovery \
+    --version "$(cat "$directory/VERSION")" --json "$directory/result.json" "${package_check[@]}"

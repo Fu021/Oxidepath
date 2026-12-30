@@ -126,7 +126,21 @@ static void *shell_worker(void *opaque) {
     return NULL;
 }
 
+static int become_shell(void) {
+    if (getuid() == 0 && (setgid(2000) || setuid(2000)))
+        return fail("drop to Android shell UID");
+    if (getuid() != 2000 || geteuid() != 2000 || getgid() != 2000 || getegid() != 2000)
+        return 2;
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    /* 按包名选路使用真实 UID。保留原有的进程名，降权后才创建套接字。 */
+    if (argc == 6 && !strcmp(argv[1], "http-shell")) {
+        if (become_shell())
+            return 1;
+        argv[1] = "http";
+    }
     if (argc != 7 || (strcmp(argv[1], "socks") && strcmp(argv[1], "socks-shell")))
         return request(argc, argv);
     /* 让 argv[0] 与 /proc/<pid>/exe 不同，模拟应用进程和它的可执行文件。 */
@@ -140,10 +154,8 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "socks"))
         return request(argc, argv);
     /* 只让这次连接的客户端降权。另起一个名称不同的线程，验证返回的是进程的启动名。 */
-    if (getuid() == 0 && (setgid(2000) || setuid(2000)))
-        return fail("drop to Android shell UID");
-    if (getuid() != 2000 || geteuid() != 2000 || getgid() != 2000 || getegid() != 2000)
-        return 2;
+    if (become_shell())
+        return 1;
     argv[1] = "socks";
     pthread_t thread;
     struct shell_probe probe = {argv, 2};

@@ -16,7 +16,10 @@ use smoltcp::{
     socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState},
     storage::RingBuffer,
     time::{Duration, Instant},
-    wire::{HardwareAddress, IpAddress, IpCidr, IpProtocol, Ipv4Address, Ipv6Address, TcpPacket},
+    wire::{
+        HardwareAddress, IpAddress, IpCidr, IpProtocol, Ipv4Address, Ipv6Address, TcpPacket,
+        TcpSeqNumber,
+    },
 };
 use spin::Mutex as SpinMutex;
 use tokio::{
@@ -75,6 +78,33 @@ impl TcpSocketControl {
             && !matches!(state, TcpState::Listen | TcpState::SynReceived)
     }
 
+    // A new SYN is taking over a closed tuple. Only on this rare collision
+    // must the old stream drain without its socket, even if its ring is full.
+    fn detach(&mut self, socket: &mut TcpSocket<'_>) {
+        if self.recv_state == TcpSocketState::Normal && socket.can_recv() {
+            let len = self.recv_buffer.len() + socket.recv_queue();
+            let mut ring = RingBuffer::new(vec![0; len]);
+            let bytes = ring.enqueue_many(len);
+            let used = self.recv_buffer.dequeue_slice(bytes);
+            // No other task can touch this socket. Its queue is nonempty
+            // and recv_slice drains both slices of a wrapped receive ring.
+            let count = socket
+                .recv_slice(&mut bytes[used..])
+                .expect("queued TCP data");
+            debug_assert_eq!(used + count, len);
+            self.recv_buffer = ring;
+        }
+        self.recv_state = TcpSocketState::Closed;
+        self.send_state = TcpSocketState::Closed;
+        self.send_buffer = RingBuffer::new(Vec::new());
+        if let Some(waker) = self.recv_waker.take() {
+            waker.wake();
+        }
+        if let Some(waker) = self.send_waker.take() {
+            waker.wake();
+        }
+    }
+
     // Require two consecutive idle checks a second apart. A write in
     // between clears the mark even if the new data has already been ACKed.
     fn check_idle_send(
@@ -104,13 +134,13 @@ impl TcpSocketControl {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum SocketKey {
-    Connection(SocketAddr, SocketAddr),
-    // A closed stream can still have unread data when a new SYN reuses its addresses.
-    Draining(SocketHandle),
+struct Connection {
+    handle: SocketHandle,
+    initial_seq: TcpSeqNumber,
+    control: SharedControl,
 }
 
+type IncomingSyn = (SocketAddr, SocketAddr, TcpSeqNumber);
 type SharedNotify = Arc<Notify>;
 type SharedControl = Arc<SpinMutex<TcpSocketControl>>;
 
@@ -146,9 +176,8 @@ impl TcpListenerRunner {
         iface_ingress_tx: UnboundedSender<Vec<u8>>,
         iface_ingress_tx_avail: Arc<AtomicBool>,
         mut tcp_rx: Receiver<AnyIpPktFrame>,
-        socket_tx: UnboundedSender<(SocketAddr, SocketAddr)>,
+        socket_tx: UnboundedSender<IncomingSyn>,
     ) -> std::io::Result<()> {
-        let mut reset_pending = false;
         while let Some(frame) = tcp_rx.recv().await {
             let packet = match IpPacket::new_checked(frame.as_slice()) {
                 Ok(p) => p,
@@ -181,23 +210,20 @@ impl TcpListenerRunner {
             };
             // Forward retransmitted SYNs to TCP too. Only the socket owner
             // can tell whether this pair of endpoints needs a new stream.
-            if packet.syn() && !packet.ack() {
+            if packet.syn() && !packet.ack() && !packet.rst() && !packet.fin() {
                 let src = SocketAddr::new(src_ip, packet.src_port());
                 let dst = SocketAddr::new(dst_ip, packet.dst_port());
-                // A handshake RST reverts the old socket to LISTEN. Give
-                // handle_socket a chance to retire it before passing a new
-                // SYN to that same listener, even in a single input batch.
-                if reset_pending {
-                    while iface_ingress_tx_avail.load(Ordering::Acquire) {
-                        tokio::task::yield_now().await;
-                    }
-                    reset_pending = false;
+                // smoltcp binds a passive socket to its peer only after it
+                // consumes the SYN. Let it process all earlier packets first
+                // (including a previous SYN, RST, FIN, or final ACK closing
+                // LAST-ACK) before deciding whether to replace the tuple.
+                while iface_ingress_tx_avail.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
                 }
                 socket_tx
-                    .send((src, dst))
+                    .send((src, dst, packet.seq_number()))
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
             }
-            reset_pending |= packet.rst();
 
             // Pipeline tcp stream packet
             iface_ingress_tx
@@ -215,23 +241,30 @@ impl TcpListenerRunner {
         mut device: VirtualDevice,
         mut iface: Interface,
         iface_ingress_tx_avail: Arc<AtomicBool>,
-        mut socket_rx: UnboundedReceiver<(SocketAddr, SocketAddr)>,
+        mut socket_rx: UnboundedReceiver<IncomingSyn>,
         stream_tx: UnboundedSender<TcpStream>,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
     ) -> std::io::Result<()> {
-        let mut sockets: HashMap<SocketKey, (SocketHandle, SharedControl)> = HashMap::new();
+        let mut sockets: HashMap<(SocketAddr, SocketAddr), Connection> = HashMap::new();
         let mut socket_set = SocketSet::new(vec![]);
         let mut next_check = None;
         loop {
-            while let Ok((src_addr, dst_addr)) = socket_rx.try_recv() {
-                let key = SocketKey::Connection(src_addr, dst_addr);
-                if let Some(&(handle, _)) = sockets.get(&key) {
-                    if socket_set.get::<TcpSocket>(handle).state() != TcpState::Closed {
+            while let Ok((src_addr, dst_addr, initial_seq)) = socket_rx.try_recv() {
+                let key = (src_addr, dst_addr);
+                if let Some(old) = sockets.get(&key) {
+                    let socket = socket_set.get_mut::<TcpSocket>(old.handle);
+                    // After we close first, the peer can immediately reuse
+                    // its source port. Leave retransmissions for smoltcp.
+                    if socket.state() != TcpState::Closed
+                        && !(socket.state() == TcpState::TimeWait && old.initial_seq != initial_seq)
+                    {
                         continue;
                     }
-                    let old = sockets.remove(&key).unwrap();
-                    sockets.insert(SocketKey::Draining(handle), old);
+                    old.control.lock().detach(socket);
+                    // abort() would send a RST into the new connection.
+                    socket_set.remove(old.handle);
+                    sockets.remove(&key);
                 }
 
                 let mut socket = TcpSocket::new(
@@ -264,7 +297,14 @@ impl TcpListenerRunner {
                         control: control.clone(),
                     })
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
-                sockets.insert(key, (socket_set.add(socket), control));
+                sockets.insert(
+                    key,
+                    Connection {
+                        handle: socket_set.add(socket),
+                        initial_seq,
+                        control,
+                    },
+                );
             }
 
             let before_poll = Instant::now();
@@ -286,15 +326,15 @@ impl TcpListenerRunner {
             }
 
             let input_drained = !iface_ingress_tx_avail.load(Ordering::Acquire);
-            for (&key, (handle, control)) in &sockets {
-                let socket = socket_set.get_mut::<TcpSocket>(*handle);
+            for (&key, connection) in &sockets {
+                let socket = socket_set.get_mut::<TcpSocket>(connection.handle);
                 // A handshake RST returns a passive socket to LISTEN. Our
                 // listeners are single-use. Never discard a new listener
                 // while backpressure could still be holding its first SYN.
                 if input_drained && socket.state() == TcpState::Listen {
                     socket.close();
                 }
-                let mut control = control.lock();
+                let mut control = connection.control.lock();
 
                 let closed = socket.state() == TcpState::Closed;
 
@@ -421,8 +461,8 @@ impl TcpListenerRunner {
             }
 
             for key in sockets_to_remove {
-                let (handle, _) = sockets.remove(&key).unwrap();
-                socket_set.remove(handle);
+                let connection = sockets.remove(&key).unwrap();
+                socket_set.remove(connection.handle);
             }
 
             // Ensure every loop iteration yields to the runtime. When egress
