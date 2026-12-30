@@ -193,7 +193,10 @@ timeout 30 adb shell -T '
     if [ -c /dev/tun ]; then ls -l /dev/tun; else echo "/dev/tun missing"; fi
 '
 package_check=()
-if [[ "${OXIDEPATH_ANDROID_PACKAGES:-1}" == 1 ]]; then
+# 按包名/UID 的 TUN 策略路由依赖内核的 FRA_UID_RANGE（uidrange）规则。
+# API 24 模拟器运行 Linux 3.18，不支持该规则；API 30/34 默认启用包名分流验证。
+if [[ "${OXIDEPATH_ANDROID_PACKAGES:-auto}" == 1 ]] ||
+   [[ "${OXIDEPATH_ANDROID_PACKAGES:-auto}" == auto && "$API" -ge 28 ]]; then
     package_check=(--android-packages)
 fi
 reference="$directory/mihomo"

@@ -109,7 +109,7 @@ Windows、macOS、Linux、OpenWrt 的隔离环境和 Android 模拟器还会开�
 
 Windows 的隔离测试还用独立的 Wintun 句柄保留一张随机命名的网卡。尝试创建同名 TUN 后，核对原网卡的名称、GUID、地址、DNS、MTU、优先级和路由。热重载测试修改本次 TUN 的 MTU，核对网卡身份和实际转发。
 
-Android 的完整测试需要支持 root 调试的隔离设备。删除路由和包名分流测试只允许在模拟器执行。脚本用两个不同身份的探针建立连接，检查控制器返回的 UID、进程启动名和共享 UID 名；第二个探针只将本次客户端切换到 shell 用户（UID 2000），再从独立线程发起请求。`--android-packages` 另用已安装的系统包 `com.android.shell`（UID 2000）与 root 对比 `include-package` 和 `exclude-package` 的 TUN 分流路径，并在切换后核对网络残留。只跑 `-v` 和 `-t` 不需要安装探针。
+Android 的完整测试需要支持 root 调试的隔离设备。删除路由和包名分流测试只允许在模拟器执行。脚本用两个不同身份的探针建立连接，检查控制器返回的 UID、进程启动名和共享 UID 名；第二个探针只将本次客户端切换到 shell 用户（UID 2000），再从独立线程发起请求。`--android-packages` 另用已安装的系统包 `com.android.shell`（UID 2000）与 root 对比 `include-package` 和 `exclude-package` 的 TUN 分流路径，并在切换后核对网络残留；该能力依赖内核支持 `uidrange` 策略路由规则，API 24 模拟器为 Linux 3.18，因此工作流在 API 30 和 API 34 模拟器上启用此项。只跑 `-v` 和 `-t` 不需要安装探针。
 
 ARMv7 使用 Android 7.0（API 24）的 `armeabi-v7a` 系统镜像，在已配置 Android SDK 许可的 x86-64 运行器上用支持 ARM 软件模拟的 [官方模拟器 35.1.21](https://developer.android.com/studio/emulator_archive)（核对归档摘要后解压到临时目录）启动；API 24 的链接器可能输出 `unsupported flags DT_FLAGS_1=0x8000001` 警告，冒烟脚本保留这条诊断并单独检查标准输出中的版本号。ARM64 在 35.1.21 软件模拟下触发系统 `zygote` 段错误且 API 27 以上无对应 QEMU2 后端，工作流改用带官方 `arm64-v8a` 翻译层的 Android 14（API 34，`google_apis;x86_64`）模拟器在 KVM 下直接运行安装包的真实 `android-aarch64` 程序，并将设备探针按模拟器原生架构编译；由于固定版 `mihomo` 的 ARM64 Go 程序在该翻译层下段错误退出，同一模拟器内的行为对照改用同版本 `android-x86_64` 固定版（翻译层下的 RSS 包含翻译器开销，不可与原生内存直接对比）。32 位和 64 位 x86 程序分别在 API 30 和 API 34 的 `default` 镜像上测试。四个目标仍需 Android 真机验证。
 
