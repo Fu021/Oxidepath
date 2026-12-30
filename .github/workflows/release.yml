@@ -31,6 +31,7 @@ jobs:
             exit 1
           fi
           test -s "docs/releases/$GITHUB_REF_NAME.md"
+          python3 -B packaging/platforms/release_notes.py --check "docs/releases/$GITHUB_REF_NAME.md" "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           cargo +1.95.0 publish --dry-run --no-verify --manifest-path "$RUNNER_TEMP/crate/Cargo.toml"
 
@@ -104,8 +105,10 @@ jobs:
             if [[ "$GITHUB_REF_NAME" == *-* ]]; then
               prerelease=(--prerelease)
             fi
+            notes="$RUNNER_TEMP/release-notes.md"
+            python3 -B packaging/platforms/release_notes.py --render "docs/releases/$GITHUB_REF_NAME.md" "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > "$notes"
             gh release create "$GITHUB_REF_NAME" --verify-tag --title "Oxidepath $GITHUB_REF_NAME" \
-              --notes-file "docs/releases/$GITHUB_REF_NAME.md" "${prerelease[@]}" "${files[@]}"
+              --notes-file "$notes" "${prerelease[@]}" "${files[@]}"
             gh api "$endpoint" > "$release"
           fi
           jq -e '.draft == false and .tag_name == env.GITHUB_REF_NAME' "$release" > /dev/null

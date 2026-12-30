@@ -25,7 +25,7 @@ cargo install --git https://github.com/Fu021/Oxidepath --tag v0.1.0-alpha.14 --l
 发布由推送标签触发，GitHub Release 和 crates.io 使用同一版本。
 
 1. 更新 `Cargo.toml` 和 `Cargo.lock` 的版本号，以及中英文 README 和本页的安装版本。
-2. 在 `docs/releases/v版本号.md` 写发布说明。
+2. 按[发布文案模板](releases/TEMPLATE.md)编写 `docs/releases/v版本号.md`（先中文、后逐条英文，下载区由发布工作流自动生成）。
 3. 合入 `main` 并通过兼容性 CI 后，推送 `v版本号` 标签。
 
 [发布工作流](../.github/workflows/release.yml)核对版本和发布说明，打包并完成一小时长测，再依次发布 GitHub Release 和 crates.io。crates.io 使用可信发布，需要包的所有者先在 crates.io 的 `oxidepath` 设置中登记仓库 `Fu021/Oxidepath` 和工作流 `release.yml`。
