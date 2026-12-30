@@ -14,7 +14,7 @@
 Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo 的配置文件，占用的内存约为 mihomo 的一半，吞吐与它相当。
 
 <p align="center">
-  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.13">试用下载</a> ·
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.14">试用下载</a> ·
   <a href="docs/usage.md">使用指南</a> ·
   <a href="compat/README.md">兼容性矩阵</a> ·
   <a href="docs/benchmark.md">性能基准</a> ·
@@ -22,7 +22,7 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 </p>
 
 > [!NOTE]
-> 已发布的 Alpha 预览版提供 Linux x86-64 和 ARM64 程序。`main` 另有 [26 个开发包](packaging/platforms/README.md)，覆盖 Windows、macOS、FreeBSD、Android 命令行和 Linux / OpenWrt 等环境。换用前请先用自己的配置试运行，并保留原来的内核。
+> Alpha 预览版提供 28 个平台的预编译包，包括 Linux glibc x86-64 / ARM64 优化包，以及覆盖 Windows、macOS、FreeBSD、Android 命令行和 Linux / OpenWrt 软路由架构的 [26 个多平台包](packaging/platforms/README.md)。换用前请先用自己的配置试运行，并保留原来的内核。
 
 ## 为什么用它
 
@@ -73,14 +73,14 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 
 目前的主要限制：
 
-- 开发版新增 Windows、macOS 和 Android TUN，FreeBSD 不提供 TUN。TPROXY 仅适用于 Linux 和 Android。各平台的权限要求和差异见[使用指南](docs/usage.md#其他平台的系统接入)。
+- Windows、macOS、Linux 和 Android 均提供 TUN（FreeBSD 不提供 TUN）；TPROXY 仅适用于 Linux 和 Android。各平台的权限要求、内核要求和差异见[使用指南](docs/usage.md#其他平台的系统接入)。
 - 部分协议的少见选项和传输组合尚未覆盖。
 
 各协议验证过的组合与剩余差异见[兼容性矩阵](compat/README.md)，配置写法见[使用指南](docs/usage.md)。
 
 ## 安装和试用
 
-从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.13) 下载与 `uname -m` 一致的 Linux 预览包和 `.sha256` 文件，按[预览包说明](packaging/linux/README.md)校验、解压并安装。
+从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.14) 下载与系统和架构一致的预览包及 `.sha256` 文件。Linux glibc 主机可按[Linux 预览包说明](packaging/linux/README.md)校验、解压并安装；Windows、macOS、FreeBSD、Android 和 Linux / OpenWrt 静态包见[多平台安装包说明](packaging/platforms/README.md)。
 
 已有 mihomo 配置时，先检查能否加载，再启动：
 

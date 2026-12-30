@@ -14,7 +14,7 @@
 Oxidepath is an open-source proxy core written in Rust. It reads mihomo configuration files as they are, uses about half the memory, and delivers comparable throughput.
 
 <p align="center">
-  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.13">Download the preview</a> ·
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.14">Download the preview</a> ·
   <a href="docs/usage.md">Usage guide</a> ·
   <a href="compat/README.md">Compatibility matrix</a> ·
   <a href="docs/benchmark.md">Benchmarks</a> ·
@@ -22,7 +22,7 @@ Oxidepath is an open-source proxy core written in Rust. It reads mihomo configur
 </p>
 
 > [!NOTE]
-> The published alpha preview includes Linux binaries for x86-64 and ARM64. The `main` branch adds [26 development packages](packaging/platforms/README.md) for Windows, macOS, FreeBSD, the Android command line, and Linux systems including OpenWrt. Try your own configuration before switching and keep your current core at hand.
+> The alpha preview ships 28 prebuilt packages, including optimized Linux glibc builds for x86-64 and ARM64 plus [26 cross-platform packages](packaging/platforms/README.md) covering Windows, macOS, FreeBSD, the Android command line, and Linux / OpenWrt targets. Try your own configuration before switching and keep your current core at hand.
 
 ## Why Oxidepath
 
@@ -73,14 +73,14 @@ Across 48 tests covering 12 protocols, the geometric mean of Oxidepath's through
 
 Main limitations today:
 
-- The development build adds TUN for Windows, macOS, and Android. FreeBSD has no TUN support. TPROXY requires Linux or Android. See the [platform notes](docs/usage.md#其他平台的系统接入) for permissions and limitations.
+- TUN is supported on Linux, Windows, macOS, and Android, while FreeBSD has no TUN support. TPROXY requires Linux or Android. See the [platform notes](docs/usage.md#其他平台的系统接入) for permissions and limitations.
 - Some less common protocol options and transport combinations are not covered yet.
 
 The [compatibility matrix](compat/README.md) lists tested combinations and remaining differences for each protocol. The [usage guide](docs/usage.md) shows how to configure them. Both are in Chinese.
 
 ## Install and Try
 
-Download the Linux preview package matching `uname -m` and its `.sha256` file from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.13). Follow the [package instructions](packaging/linux/README.md) to verify, extract, and install it.
+Download the preview package matching your OS and architecture together with its `.sha256` file from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.14). Follow the [Linux package instructions](packaging/linux/README.md) for Linux glibc hosts, or the [multi-platform package guide](packaging/platforms/README.md) for Windows, macOS, FreeBSD, Android, and Linux / OpenWrt musl builds.
 
 If you already have a mihomo configuration, check that it loads, then start:
 

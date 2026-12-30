@@ -4,7 +4,7 @@ An experimental proxy core written in Rust. It reads mihomo configuration files 
 
 This crate points to the releases on [GitHub](https://github.com/Fu021/Oxidepath). It does not contain the sources, because crates.io does not accept some of the dependencies, so plain `cargo install oxidepath` stops with these instructions.
 
-Install the released binary for glibc Linux on x86-64 or ARM64 with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall):
+Install the released binary for Linux, macOS, Windows, or FreeBSD with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall):
 
 ```sh
 cargo binstall oxidepath@@VERSION@

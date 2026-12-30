@@ -1,10 +1,10 @@
-# Oxidepath 多平台开发包
+# Oxidepath 多平台安装包
 
-**`main` 新增的 26 个构建目标尚未发布。** 下表列出构建和测试计划，实际结果请看对应提交的 [Platform Tests](https://github.com/Fu021/Oxidepath/actions/workflows/platform-tests.yml)。已发布的 [v0.1.0-alpha.13](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.13) 只提供 Linux x86-64 和 ARM64 的 glibc 包。
+从 [v0.1.0-alpha.14](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.14) 起，GitHub Release 同步提供下表 26 个多平台包以及 `linux-x86_64`、`linux-aarch64` 两个 Linux glibc 优化包（共 28 个包）。每次推送和发布的验证记录见 [Platform Tests](https://github.com/Fu021/Oxidepath/actions/workflows/platform-tests.yml)。
 
 ## 选择安装包
 
-在 Actions 中打开所需提交的运行记录，下载名为 `package-<包名>` 的产物。先解开 Actions 的外层压缩包，里面应有 `oxidepath-<版本>-<包名>.tar.gz` 和同名的 `.sha256` 文件。Windows 用 `.zip`。多个开发构建可能共用版本号，解压后可通过 `REVISION` 核对源码提交。
+从对应版本的 GitHub Release 直接下载 `oxidepath-<版本>-<包名>.tar.gz`（Windows 为 `.zip`）及同名的 `.sha256` 文件。若试用 `main` 分支尚未发版的构建，可在 Actions 的运行记录中下载名为 `package-<包名>` 的产物并先解开外层压缩包。解压后可通过 `REVISION` 核对源码提交。
 
 | 系统及处理器 | 包名 | 选择时注意 |
 | --- | --- | --- |
