@@ -23,6 +23,8 @@ pub(super) struct Notes {
     pub alias: Option<String>,
     /// Raw collection offsets in the source document, shared by aliases of one anchor.
     pub anchor_path: Option<Rc<[usize]>>,
+    // Position among the original header lines, with the original line ending.
+    pub document_start: Option<(usize, &'static str)>,
     pub head: Vec<String>,
     pub line: Option<String>,
     pub foot: Vec<String>,

@@ -115,7 +115,12 @@ impl Property {
             .collect::<Vec<_>>();
         let notes = node.notes_mut();
         match self {
-            Self::Head => notes.head = lines,
+            Self::Head => {
+                notes.head = lines;
+                if let Some((index, _)) = &mut notes.document_start {
+                    *index = 0;
+                }
+            }
             Self::Foot => {
                 notes.foot = lines;
                 notes.foot_edited = true;

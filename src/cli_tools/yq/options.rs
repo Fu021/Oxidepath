@@ -47,7 +47,17 @@ impl Format {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum FrontMatter {
+    #[default]
+    Off,
+    Extract,
+    Process,
+}
+
 pub(super) struct Options {
+    pub(super) front: FrontMatter,
+    pub(super) header_preprocess: bool,
     pub(super) expression: String,
     pub(super) files: Vec<String>,
     pub(super) all: bool,
@@ -83,6 +93,8 @@ fn toggle(value: Option<&str>) -> Result<bool> {
 impl Options {
     pub(super) fn parse(args: &[String]) -> Result<Self> {
         let mut opts = Self {
+            front: FrontMatter::Off,
+            header_preprocess: true,
             expression: String::new(),
             files: Vec::new(),
             all: false,
@@ -110,6 +122,7 @@ impl Options {
         let mut command = false;
         let mut expression = None;
         let mut from_file = None;
+        let mut front_mode = None;
         while let Some(arg) = args.next() {
             if arg == "--" {
                 opts.files.extend(args.map(str::to_string));
@@ -139,6 +152,8 @@ impl Options {
                 let needs_value = matches!(
                     name,
                     "p" | "input-format"
+                        | "f"
+                        | "front-matter"
                         | "o"
                         | "output-format"
                         | "I"
@@ -192,6 +207,8 @@ impl Options {
                             .map_err(|_| "invalid indent")?
                             .min(64);
                     }
+                    "f" | "front-matter" => front_mode = value,
+                    "header-preprocess" => opts.header_preprocess = enabled()?,
                     "expression" => expression = value,
                     "from-file" => from_file = value,
                     "shell-key-separator" => opts.separator = value.unwrap().to_string(),
@@ -206,6 +223,17 @@ impl Options {
         if opts.help || opts.version {
             return Ok(opts);
         }
+        opts.front = match front_mode {
+            None | Some("") => FrontMatter::Off,
+            Some("process") => FrontMatter::Process,
+            Some("extract") => FrontMatter::Extract,
+            // The reference treats other strings as extract. Refuse to
+            // truncate a file because of a typo in the write-back mode.
+            Some(_) if opts.in_place => {
+                return Err("front matter mode must be extract or process".into());
+            }
+            Some(_) => FrontMatter::Extract,
+        };
         if let Some(path) = from_file {
             opts.expression = read_file(path)?;
         } else if let Some(text) = expression {

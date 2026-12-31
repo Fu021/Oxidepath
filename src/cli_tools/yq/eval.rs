@@ -1,5 +1,6 @@
 //! Evaluation keeps each match tied to its source document and path. Updates
 //! use those paths on a copy-on-write tree after selection has finished.
+mod paths;
 mod traversal;
 use std::collections::HashMap;
 
@@ -31,8 +32,12 @@ impl Step {
 pub(super) struct Row {
     pub node: Node,
     pub doc: usize,
-    path: Option<Vec<Step>>,
+    // Computed collections have keys and paths too, but editing them
+    // cannot write through to the input.
+    path: Vec<Step>,
+    attached: bool,
     root: Option<Node>,
+    is_key: bool,
 }
 
 impl Row {
@@ -40,8 +45,17 @@ impl Row {
         Self {
             node,
             doc,
-            path: Some(Vec::new()),
+            path: Vec::new(),
+            attached: true,
             root: None,
+            is_key: false,
+        }
+    }
+
+    fn standalone(node: Node) -> Self {
+        Self {
+            attached: false,
+            ..Self::input(0, node)
         }
     }
 
@@ -49,19 +63,36 @@ impl Row {
         Self {
             node,
             doc: self.doc,
-            path: None,
+            path: Vec::new(),
+            attached: false,
             root: None,
+            is_key: false,
         }
+    }
+
+    /// Operators that replace a value inherit the field's position for
+    /// metadata lookups. At the root the result starts a new document.
+    fn derived(&self, node: Node) -> Self {
+        let mut result = self.value(node);
+        result.path = self.path.clone();
+        result.root = self.root.clone();
+        if result.root.is_none() {
+            result.doc = 0;
+        }
+        result
     }
 
     fn child(&self, step: Step, node: Node) -> Self {
         let mut child = self.value(node);
+        child.attached = self.attached;
         child.path = self.path.clone();
-        if let Some(path) = &mut child.path {
-            child.root = Some(self.root.as_ref().unwrap_or(&self.node).clone());
-            path.push(step);
-        }
+        child.path.push(step);
+        child.root = Some(self.root.as_ref().unwrap_or(&self.node).clone());
         child
+    }
+
+    fn source_path(&self) -> Option<&[Step]> {
+        self.attached.then_some(self.path.as_slice())
     }
 
     fn key(&self, key: &str, create: bool) -> Option<Self> {
@@ -115,8 +146,9 @@ impl Row {
         if depth == 0 {
             return Some(self.clone());
         }
-        let path = self.path.as_deref()?;
+        let path = &self.path;
         let mut row = Self::input(self.doc, self.root.clone()?);
+        row.attached = self.attached;
         for step in &path[..path.len().checked_sub(depth)?] {
             row = match step {
                 Step::Key(key) => row.key(key, false)?,
@@ -144,7 +176,7 @@ impl Row {
         }
     }
 
-    fn walk(self, out: &mut Vec<Self>) -> Result<()> {
+    fn walk(self, include_keys: bool, out: &mut Vec<Self>) -> Result<()> {
         if out.len() >= MAX_ITEMS {
             return Err("too many matching nodes".into());
         }
@@ -153,9 +185,15 @@ impl Row {
             return Ok(());
         }
         let children = self.children()?;
-        out.push(self);
-        for child in children {
-            child.walk(out)?;
+        out.push(self.clone());
+        for (index, child) in children.into_iter().enumerate() {
+            if include_keys && let Kind::Map(entries) = &self.node.kind {
+                let mut key = child.clone();
+                key.node = entries[index].0.clone();
+                key.is_key = true;
+                out.push(key);
+            }
+            child.walk(include_keys, out)?;
         }
         Ok(())
     }
@@ -240,7 +278,6 @@ impl Context<'_> {
                 return Ok(result);
             }
             Expr::Collect(body) => {
-                let doc = rows[0].doc;
                 let items = if let Some(body) = body {
                     self.eval(body, rows)?
                         .into_iter()
@@ -257,12 +294,7 @@ impl Context<'_> {
                 } else {
                     Vec::new()
                 };
-                return Ok(vec![Row {
-                    node: Node::seq(items),
-                    doc,
-                    path: None,
-                    root: None,
-                }]);
+                return Ok(vec![Row::standalone(Node::seq(items))]);
             }
             Expr::Binary(op @ ("*" | "+" | "*+" | "*?" | "*n" | "*d"), left, right)
                 if self.options.all && rows.len() > 1 =>
@@ -273,7 +305,7 @@ impl Context<'_> {
                 let mut result = Vec::new();
                 for a in lhs {
                     for b in &rhs {
-                        result.push(a.value(ops::binary(op, &a.node, &b.node)?));
+                        result.push(a.derived(a.binary(op, b)?));
                     }
                 }
                 return Ok(result);
@@ -291,9 +323,9 @@ impl Context<'_> {
                         .ok_or_else(|| format!("unknown variable ${name}"))?;
                     result.push(row.value(value.clone()));
                 }
-                Expr::Literal(node) => result.push(row.value(node.clone())),
+                Expr::Literal(node) => result.push(Row::standalone(node.clone())),
                 Expr::String(text) => {
-                    result.push(row.value(Node::string(self.interpolate(text, &row)?)))
+                    result.push(Row::standalone(Node::string(self.interpolate(text, &row)?)))
                 }
                 Expr::Key(key) => {
                     result.extend(row.lookup(&Node::string(key), !self.read_only, self.options)?);
@@ -339,7 +371,7 @@ impl Context<'_> {
                     }
                 }
                 Expr::Each => result.extend(row.values(self.options)?),
-                Expr::Descendants => row.walk(&mut result)?,
+                Expr::Descendants { include_keys } => row.walk(*include_keys, &mut result)?,
                 Expr::Object(entries) => {
                     let mut map = Vec::new();
                     for (key, value) in entries {
@@ -386,6 +418,11 @@ impl Context<'_> {
                             rhs.push(row.value(Node::null()));
                         }
                     }
+                    if *op == "+" && rhs.is_empty() {
+                        check_count(result.len().saturating_add(lhs.len()))?;
+                        result.extend(lhs);
+                        continue;
+                    }
                     check_count(
                         result
                             .len()
@@ -393,7 +430,7 @@ impl Context<'_> {
                     )?;
                     for a in lhs {
                         for b in &rhs {
-                            result.push(a.value(ops::binary(op, &a.node, &b.node)?));
+                            result.push(a.derived(a.binary(op, b)?));
                         }
                     }
                 }
@@ -424,7 +461,7 @@ impl Context<'_> {
         if args.is_empty()
             && let Some(property) = Property::named(name)
         {
-            out.push(row.value(property.get(&row.node)));
+            out.push(row.derived(property.get(&row.node)));
             return Ok(());
         }
         let doc = &self.docs[row.doc];
@@ -458,12 +495,24 @@ impl Context<'_> {
                 out.extend(row.parent(depth));
                 return Ok(());
             }
-            ("path", []) => Node::seq(row.path.iter().flatten().map(Step::value).collect()),
-            ("key", []) => row
-                .path
-                .as_ref()
-                .and_then(|p| p.last())
-                .map_or_else(Node::null, Step::value),
+            ("path", []) => Node::seq(row.path.iter().map(Step::value).collect()),
+            ("is_key", []) => Node::bool(row.is_key),
+            ("key", []) => {
+                out.extend(row.key_node());
+                return Ok(());
+            }
+            ("min" | "max", []) => {
+                out.extend(row.extreme(name == "max")?);
+                return Ok(());
+            }
+            ("setpath", [path, value]) => {
+                out.push(self.set_path(row, path, value)?);
+                return Ok(());
+            }
+            ("with", [select, body]) => {
+                out.push(self.with(row, select, body)?);
+                return Ok(());
+            }
             ("select", [expr]) => {
                 if self
                     .eval(expr, vec![row.clone()])?
@@ -575,12 +624,12 @@ impl Context<'_> {
                 let mut node = row.node.clone();
                 let outer = Row::input(row.doc, node.clone());
                 for target in self.eval(expr, vec![outer])? {
-                    let mut value = target.node;
+                    let mut value = target.node.clone();
                     if let Kind::Map(map) = &mut value.kind {
                         map.sort_by(|(a, _), (b, _)| ops::order(a, b));
                         edit(
                             &mut node,
-                            target.path.as_deref().ok_or("expected a path")?,
+                            target.source_path().ok_or("expected a path")?,
                             Some(value),
                         )?;
                     }
@@ -698,7 +747,7 @@ impl Context<'_> {
                 }
             }
             ("pick" | "omit", [_]) if matches!(row.node.kind, Kind::Scalar(..)) => {
-                let key = row.path.as_deref().and_then(|p| p.last()).map(Step::value);
+                let key = row.path.last().map(Step::value);
                 return Err(format!(
                     "cannot {name} indices from type {} ({})",
                     row.node.tag(),
@@ -713,7 +762,15 @@ impl Context<'_> {
                 ops::function(name, &row.node, &values)?
             }
         };
-        out.push(row.value(value));
+        let result = match name {
+            "keys" => Row::standalone(value),
+            "length" | "tag" | "kind" | "type" | "path" | "is_key" | "di" | "documentIndex"
+            | "fi" | "fileIndex" | "filename" | "sort" | "reverse" | "upcase" | "downcase" => {
+                row.derived(value)
+            }
+            _ => row.value(value),
+        };
+        out.push(result);
         Ok(())
     }
 
@@ -724,31 +781,48 @@ impl Context<'_> {
             // Delete higher indices before lower ones, even if the selector
             // visited the sequence out of order. Keep repeated selectors.
             targets.sort_by(|a, b| b.path.cmp(&a.path));
+        } else if targets.iter().any(|row| row.is_key) {
+            // Rename descendants while their ancestors still have the names
+            // used to select them.
+            targets.sort_by_key(|row| std::cmp::Reverse(row.path.len()));
         }
         let assigned = match rhs {
-            Some(("=", expr)) if !targets.is_empty() => Some(self.one(expr, &outer)?),
+            Some(("=", expr)) if !targets.is_empty() => Some(self.one(expr, &row)?),
             _ => None,
         };
         for target in targets {
-            if target.path.is_none() && matches!(lhs, Expr::Slice { .. }) {
-                // Slices produce a detached sequence. Updating it leaves the input untouched.
+            let Some(path) = target.source_path() else {
+                // A computed value has its own indices, but no writable
+                // position in the original input.
                 continue;
-            }
-            let path = target
-                .path
-                .as_ref()
-                .ok_or("expression is not an update target")?;
+            };
             let value = match rhs {
                 None => None,
                 Some(("=", _)) => assigned.clone(),
                 Some(("|=", expr)) => Some(self.one(expr, &target)?),
-                Some((op, expr)) => Some(ops::binary(
-                    &op[..1],
-                    &target.node,
-                    &self.one(expr, &outer)?,
-                )?),
+                Some((op, expr)) => {
+                    let operand = self.eval(expr, vec![row.clone()])?.into_iter().next();
+                    Some(match operand {
+                        Some(right) => target.binary(&op[..1], &right)?,
+                        None if op == "+=" => target.node.clone(),
+                        None => ops::binary(&op[..1], &target.node, &Node::null())?,
+                    })
+                }
             };
-            edit(&mut row.node, path, value)?;
+            if target.is_key
+                && let Some(key) = &value
+            {
+                // Sequence indices are computed keys. A map key is part of
+                // the input document and can be renamed in place.
+                if matches!(path.last(), Some(Step::Key(_))) {
+                    if key.text().is_none() {
+                        return Err("mapping keys must be scalars".into());
+                    }
+                    target_mut(&mut row.node, &target)?.replace(key.clone());
+                }
+            } else {
+                edit(&mut row.node, path, value)?;
+            }
         }
         super::anchors::after_edit(&mut row.node)?;
         Ok(row)
@@ -762,13 +836,24 @@ fn check_count(count: usize) -> Result<()> {
     Ok(())
 }
 
-fn target_mut<'a>(mut node: &'a mut Node, item: &Row) -> Result<&'a mut Node> {
-    for step in item.path.as_deref().ok_or("expected an update path")? {
+fn target_mut<'a>(node: &'a mut Node, item: &Row) -> Result<&'a mut Node> {
+    let path = item.source_path().ok_or("expected an update path")?;
+    at_path(node, path, item.is_key)
+}
+
+fn at_path<'a>(mut node: &'a mut Node, path: &[Step], is_key: bool) -> Result<&'a mut Node> {
+    for (index, step) in path.iter().enumerate() {
         node = match (step, &mut node.kind) {
             (Step::Key(key), Kind::Map(entries)) => entries
                 .iter_mut()
                 .find(|(k, _)| k.text() == Some(key))
-                .map(|(_, v)| v),
+                .map(|(k, v)| {
+                    if is_key && index + 1 == path.len() {
+                        k
+                    } else {
+                        v
+                    }
+                }),
             (Step::Index(index), Kind::Seq(items)) => items.get_mut(*index),
             _ => None,
         }

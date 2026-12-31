@@ -409,15 +409,19 @@ pub(super) fn render(
     let mut output = String::new();
     let mut previous = None;
     for row in rows {
-        let node = &row.node;
+        let mut node = row.node.clone();
         let doc = &docs[row.doc];
-        if format == Format::Yaml
-            && !options.no_doc
-            && previous != Some(row.doc)
-            && (previous.is_some() || doc.explicit && options.expression == ".")
-        {
-            output.push_str("---\n");
+        if format == Format::Yaml && !options.no_doc && previous != Some(row.doc) {
+            if previous.is_some() {
+                output.push_str("---\n");
+            } else if doc.explicit
+                && let Some((index, separator)) = node.notes.as_ref().and_then(|n| n.document_start)
+            {
+                let head = &mut node.notes_mut().head;
+                head.insert(index.min(head.len()), separator.to_owned());
+            }
         }
+        let node = &node;
         previous = Some(row.doc);
         let unwrap = options.unwrap.unwrap_or(format == Format::Yaml);
         let end = if options.nul { '\0' } else { '\n' };
@@ -429,8 +433,25 @@ pub(super) fn render(
                 if options.nul && text.contains('\0') {
                     return Err("cannot print scalar containing NUL".into());
                 }
-                output.push_str(text);
-                output.push(end);
+                if format == Format::Yaml
+                    && let Some(notes) = &node.notes
+                {
+                    for line in &notes.head {
+                        output.push_str(line);
+                        output.push('\n');
+                    }
+                }
+                let header_only = format == Format::Yaml
+                    && text.is_empty()
+                    && node.is_null()
+                    && node
+                        .notes
+                        .as_ref()
+                        .is_some_and(|n| n.document_start.is_some() || !n.head.is_empty());
+                if !header_only {
+                    output.push_str(text);
+                    output.push(end);
+                }
             }
             Format::Json => {
                 output.push_str(&json(

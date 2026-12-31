@@ -29,7 +29,93 @@ impl Document<'_> {
     }
 }
 
+/// Normal eval can emit completed documents before a later document error.
+/// In-place writes and expressions that load whole files require a complete input.
+#[derive(Default)]
+pub(super) struct Parsed {
+    pub values: Vec<(Node, bool)>,
+    pub trailing_error: Option<String>,
+}
+
+impl Parsed {
+    pub(super) fn complete(self) -> Result<Vec<(Node, bool)>> {
+        match self.trailing_error {
+            Some(error) => Err(error),
+            None => Ok(self.values),
+        }
+    }
+}
+
+/// Only the first file can have a body following YAML front matter. A
+/// delimiter at the very beginning opens the header. The following one and
+/// all subsequent bytes belong to the body, including its line endings.
+pub(super) fn front_matter(text: &str) -> &str {
+    let end = text.find("\n---").map_or(text.len(), |pos| pos + 1);
+    &text[..end]
+}
+
+/// Preserve the leading comment lines on the document node. The YAML parser
+/// discards blank lines and cannot distinguish comments before and after the
+/// first document marker. A query selecting a child must not inherit them.
+pub(super) fn source(
+    text: &str,
+    format: Format,
+    writing: bool,
+    preprocess: bool,
+) -> Result<Parsed> {
+    let mut docs = parse(text, format, writing)?;
+    if format != Format::Yaml {
+        return Ok(docs);
+    }
+    let Some((node, explicit)) = docs.values.first_mut() else {
+        return Ok(docs);
+    };
+    let mut head = Vec::new();
+    let mut marker = None;
+    for line in text.split_terminator('\n') {
+        if line.starts_with('#') || line.trim().is_empty() {
+            if head.len() >= super::MAX_ITEMS {
+                return Err("too many header lines".into());
+            }
+            head.push(line.to_owned());
+        } else if marker.is_none() && *explicit && line.trim_end() == "---" {
+            marker = Some((
+                head.len(),
+                if line.ends_with('\r') { "---\r" } else { "---" },
+            ));
+        } else {
+            break;
+        }
+    }
+    if !preprocess {
+        // The plain YAML reader keeps gaps between comment lines, but not
+        // blank lines around a document marker or the marker itself.
+        if let Some(first) = head.iter().position(|line| line.starts_with('#')) {
+            head.drain(..first);
+            while head.last().is_some_and(|line| line.trim().is_empty()) {
+                head.pop();
+            }
+        } else {
+            head.clear();
+        }
+    } else if *explicit {
+        node.notes_mut().document_start = marker.or(Some((0, "---")));
+    }
+    if !head.is_empty() {
+        // Do not discard comments outside the recognized leading block.
+        let notes = node.notes_mut();
+        let count = head.iter().filter(|line| line.starts_with('#')).count();
+        head.extend(notes.head.drain(..).skip(count));
+        notes.head = head;
+    }
+    Ok(docs)
+}
+
 pub(super) fn documents(text: &str, format: Format, writing: bool) -> Result<Vec<(Node, bool)>> {
+    parse(text, format, writing)?.complete()
+}
+
+fn parse(text: &str, format: Format, writing: bool) -> Result<Parsed> {
     if text.len() > super::MAX_BYTES {
         return Err("input is too large".into());
     }
@@ -51,19 +137,24 @@ pub(super) fn documents(text: &str, format: Format, writing: bool) -> Result<Vec
         ),
         _ => None,
     };
-    if let Some(value) = decoded {
-        return Ok(vec![(Node::string(value), false)]);
-    }
-    let documents = if format == Format::Json {
-        json_documents(text)?
+    let parsed = if let Some(value) = decoded {
+        Parsed {
+            values: vec![(Node::string(value), false)],
+            ..Parsed::default()
+        }
+    } else if format == Format::Json {
+        Parsed {
+            values: json_documents(text)?,
+            ..Parsed::default()
+        }
     } else {
         yaml_documents(text, writing)?
     };
     let mut budget = Budget::default();
-    for (value, _) in &documents {
+    for (value, _) in &parsed.values {
         budget.visit(value, 0)?;
     }
-    Ok(documents)
+    Ok(parsed)
 }
 
 // Deserialize in input order. serde_json::Value would sort object keys.
@@ -134,7 +225,8 @@ struct Collection {
     anchor: usize,
 }
 
-fn yaml_documents(text: &str, writing: bool) -> Result<Vec<(Node, bool)>> {
+fn yaml_documents(text: &str, writing: bool) -> Result<Parsed> {
+    let mut trailing_error = None;
     let mut stack = Vec::new();
     let mut current = Collection::default();
     let mut docs = Vec::new();
@@ -167,6 +259,19 @@ fn yaml_documents(text: &str, writing: bool) -> Result<Vec<(Node, bool)>> {
         let (mut node, anchor) = match event {
             Event::StreamStart | Event::StreamEnd => continue,
             Event::DocumentStart(marked, _) => {
+                // After an explicit end marker (...) a following document
+                // needs its own start marker. Never consume free text as YAML.
+                if !docs.is_empty() && !marked {
+                    let offset = span.start.byte_offset().unwrap_or(0);
+                    let line = text.as_bytes()[..offset]
+                        .iter()
+                        .filter(|&&c| c == b'\n')
+                        .count();
+                    trailing_error = Some(format!(
+                        "yaml: line {line}: did not find expected <document start>"
+                    ));
+                    break;
+                }
                 explicit = marked;
                 anchors.clear();
                 continue;
@@ -311,5 +416,8 @@ fn yaml_documents(text: &str, writing: bool) -> Result<Vec<(Node, bool)>> {
     if docs.is_empty() {
         docs.push((Node::scalar("!!null", ""), false));
     }
-    Ok(docs)
+    Ok(Parsed {
+        values: docs,
+        trailing_error,
+    })
 }

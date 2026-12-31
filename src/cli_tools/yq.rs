@@ -18,7 +18,7 @@ use std::{
     path::Path,
 };
 
-use options::{Format, Options};
+use options::{Format, FrontMatter, Options};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -31,6 +31,8 @@ Read YAML or JSON from files or standard input. Use - for standard input.
 
   -p, --input-format   auto, yaml, json, base64, base64url, uri
   -o, --output-format  auto, yaml, json, base64, base64url, uri, shell
+  -f, --front-matter   Extract YAML (extract) or preserve the following body (process)
+      --header-preprocess  Keep leading comments, blank lines and document markers
   -I, --indent         Indentation width (default 2)
   -P, --prettyPrint    Write block-style YAML
   -r, --unwrapScalar   Write scalar values without quotes (default for YAML)
@@ -85,16 +87,30 @@ fn execute(args: &[String]) -> Result<()> {
     }
     let expr = expression::parse(&options.expression)?;
     let mut docs = Vec::new();
-    let mut first = None;
+    let mut original = String::new();
+    let mut body_at = 0;
+    let mut trailing_error = None;
     if options.null_input {
         docs.push(input::Document::empty());
     } else {
         for (file_index, path) in options.files.iter().enumerate() {
             let text = read_file(path)?;
             let format = options.input.for_path(&options.files[0]);
-            let values = input::documents(&text, format, options.in_place)
+            let input = if file_index == 0 && options.front != FrontMatter::Off {
+                input::front_matter(&text)
+            } else {
+                &text
+            };
+            let parsed = input::source(input, format, options.in_place, options.header_preprocess)
                 .map_err(|error| format!("bad file '{path}': {error}"))?;
-            for (index, (value, explicit)) in values.into_iter().enumerate() {
+            if let Some(error) = parsed.trailing_error {
+                let message = format!("bad file '{path}': {error}");
+                if options.in_place || options.all {
+                    return Err(message);
+                }
+                trailing_error = Some(message);
+            }
+            for (index, (value, explicit)) in parsed.values.into_iter().enumerate() {
                 docs.push(input::Document {
                     value,
                     explicit,
@@ -103,8 +119,18 @@ fn execute(args: &[String]) -> Result<()> {
                     name: path,
                 });
             }
-            if options.in_place && file_index == 0 {
-                first = Some(text);
+            if file_index == 0 && (options.in_place || options.front == FrontMatter::Process) {
+                // Keep the original bytes for the stale-write check and
+                // borrow any Markdown body directly from the first file.
+                body_at = if options.front == FrontMatter::Process {
+                    input.len()
+                } else {
+                    text.len()
+                };
+                original = text;
+            }
+            if trailing_error.is_some() {
+                break;
             }
         }
     }
@@ -116,13 +142,19 @@ fn execute(args: &[String]) -> Result<()> {
     let output = options.output.for_path(&options.files[0]);
     let text = output::render(&results, &docs, &options, output)?;
     let missing = options.exit_status && !results.iter().any(|row| row.node.truthy());
-    if let Some(original) = first {
+    let body = if results.is_empty() {
+        ""
+    } else {
+        &original[body_at..]
+    };
+    if options.in_place {
         if !missing {
             if results.is_empty() {
                 return Err("refusing to overwrite the input with an empty result".into());
             }
             if matches!(output, Format::Yaml | Format::Json) {
-                let check = input::documents(&text, output, false)?;
+                let check =
+                    input::source(&text, output, false, options.header_preprocess)?.complete()?;
                 if check.len() != results.len()
                     || check.iter().zip(&results).any(|((value, _), row)| {
                         !value.equal(&row.node)
@@ -135,28 +167,32 @@ fn execute(args: &[String]) -> Result<()> {
                     );
                 }
             }
-            replace(&options.files[0], &original, &text)?;
+            replace(&options.files[0], &original, &text, body)?;
         }
     } else {
-        io::stdout()
-            .lock()
+        let mut stdout = io::stdout().lock();
+        stdout
             .write_all(text.as_bytes())
+            .and_then(|()| stdout.write_all(body.as_bytes()))
             .map_err(|e| e.to_string())?;
     }
-    if missing {
+    if let Some(error) = trailing_error {
+        Err(error)
+    } else if missing {
         Err("no matches found".into())
     } else {
         Ok(())
     }
 }
 
-fn replace(path: &str, original: &str, output: &str) -> Result<()> {
+fn replace(path: &str, original: &str, output: &str, body: &str) -> Result<()> {
     let path = Path::new(path).canonicalize().map_err(|e| e.to_string())?;
     if !fs::metadata(&path).map_err(|e| e.to_string())?.is_file() {
         return Err("can only update a regular file".into());
     }
     let mut file = crate::files::temporary_for(&path, 0o600).map_err(|e| e.to_string())?;
     file.write_all(output.as_bytes())
+        .and_then(|()| file.write_all(body.as_bytes()))
         .map_err(|e| e.to_string())?;
     file.as_file().sync_all().map_err(|e| e.to_string())?;
     if fs::read_to_string(&path).map_err(|e| e.to_string())? != original {

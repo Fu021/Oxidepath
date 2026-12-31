@@ -10,6 +10,7 @@ impl Row {
         notes.alias.as_ref()?;
         let path = notes.anchor_path.as_ref()?;
         let mut row = Self::input(self.doc, self.root.clone()?);
+        row.attached = self.attached;
         for &offset in path.iter() {
             row = match &row.node.kind {
                 Kind::Map(entries) => {

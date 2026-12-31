@@ -192,7 +192,10 @@ pub(super) fn binary(op: &str, left: &Node, right: &Node) -> Result<Node> {
         ">" => return Ok(Node::bool(order(left, right).is_gt())),
         ">=" => return Ok(Node::bool(order(left, right).is_ge())),
         "+" | "*" if left.is_null() => return Ok(right.clone()),
-        "+" | "*" if right.is_null() => return Ok(left.clone()),
+        "*" if right.is_null() => return Ok(left.clone()),
+        "+" if right.is_null() && matches!(left.tag(), "!!str" | "!!seq") => {
+            return Ok(left.clone());
+        }
         _ => {}
     }
     match (op, &left.kind, &right.kind) {
@@ -233,7 +236,18 @@ pub(super) fn binary(op: &str, left: &Node, right: &Node) -> Result<Node> {
             }
             return Ok(result);
         }
-        ("+", Kind::Scalar("!!str", a), Kind::Scalar(_, b)) => {
+        ("+", Kind::Seq(items), _) => {
+            if items.len() >= super::MAX_ITEMS {
+                return Err("sequence result is too large".into());
+            }
+            let mut result = left.clone();
+            if let Kind::Seq(values) = &mut result.kind {
+                values.push(right.clone());
+            }
+            return Ok(result);
+        }
+        ("+", Kind::Scalar("!!str", a), Kind::Scalar(_, b))
+        | ("+", Kind::Scalar(_, a), Kind::Scalar("!!str", b)) => {
             if a.len().saturating_add(b.len()) > super::MAX_BYTES {
                 return Err("string result is too large".into());
             }
@@ -268,6 +282,9 @@ pub(super) fn binary(op: &str, left: &Node, right: &Node) -> Result<Node> {
                 return Ok(Node::scalar("!!float", number.to_string()));
             }
         }
+    }
+    if op == "+" {
+        return Err(format!("{} cannot be added to {}", left.tag(), right.tag()));
     }
     Err(format!(
         "cannot apply {op} to {} and {}",
@@ -469,6 +486,12 @@ pub(super) fn function(name: &str, node: &Node, args: &[Node]) -> Result<Node> {
                     .collect::<Result<Vec<_>>>()?
                     .join(text(separator)?),
             )
+        }
+        ("upcase" | "downcase", []) if node.tag() != "!!str" => {
+            return Err(format!(
+                "cannot change case with {}, can only operate on strings. ",
+                node.tag()
+            ));
         }
         ("upcase", []) => Node::string(text(node)?.to_uppercase()),
         ("downcase", []) => Node::string(text(node)?.to_lowercase()),

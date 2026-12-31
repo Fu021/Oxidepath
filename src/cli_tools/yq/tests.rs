@@ -135,7 +135,7 @@ fn stale_edits_do_not_overwrite_a_concurrent_change() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.yaml");
     fs::write(&file, "v: 2\n").unwrap();
-    assert!(replace(file.to_str().unwrap(), "v: 1\n", "v: 3\n").is_err());
+    assert!(replace(file.to_str().unwrap(), "v: 1\n", "v: 3\n", "").is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "v: 2\n");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
@@ -304,5 +304,119 @@ fn json_expands_the_current_value_and_recursive_descent_stops_at_aliases() {
     assert_eq!(
         query(&[".copy.name | path"], source).unwrap(),
         "- base\n- name\n"
+    );
+}
+
+#[test]
+fn with_keeps_edits_when_the_last_step_is_a_projection() {
+    let source = "proxies:\n  - {name: a}\n  - {name: b}\n";
+    let expr = r#"with(.proxies[]; .name += "!" | .pos=key | .name)"#;
+    assert_eq!(
+        query(&[expr], source).unwrap(),
+        "proxies:\n  - {name: a!, pos: 0}\n  - {name: b!, pos: 1}\n"
+    );
+    assert_eq!(
+        query(&["with(.dns; .port | . += 1 | key)"], "dns: {port: 53}\n").unwrap(),
+        "dns: {port: 54}\n"
+    );
+}
+
+#[test]
+fn renaming_keys_preserves_descendants_and_value_paths() {
+    let source = "a:\n  b: [1, 2]\nc: true\n";
+    assert_eq!(
+        query(&["(... | select(is_key)) |= upcase"], source).unwrap(),
+        "A:\n  B: [1, 2]\nC: true\n"
+    );
+    assert_eq!(
+        query(&[".a.b | key | parent | keys"], source).unwrap(),
+        "- b\n"
+    );
+}
+
+#[test]
+fn computed_arrays_keep_their_own_indices_without_writing_to_the_input() {
+    let source = "a: [2, 7]\n";
+    assert_eq!(
+        query(&[r#"(["x","y"] | .[0]) = 3"#], source).unwrap(),
+        source
+    );
+    assert_eq!(query(&["[10, 5, 5] | min | key"], source).unwrap(), "1\n");
+    assert_eq!(query(&[".a | max | path"], source).unwrap(), "- a\n- 1\n");
+}
+
+#[test]
+fn setpath_creates_missing_containers_and_limits_sparse_arrays() {
+    assert_eq!(
+        query(&[r#"setpath(["proxies",1,"name"]; .id)"#], "id: b\n").unwrap(),
+        "id: b\nproxies:\n  - null\n  - name: b\n"
+    );
+    assert_eq!(
+        query(&[r#"setpath(["a",-1]; 10)"#], "a: [2, 7]\n").unwrap(),
+        "a: [2, 10]\n"
+    );
+    assert!(
+        query(&[r#"setpath(["x", 600000, 600000]; 1)"#], "{}\n")
+            .unwrap_err()
+            .contains("array index")
+    );
+    assert!(query(&[r#"setpath(["x", true]; "x")"#], "{}\n").is_err());
+    let path = vec!["0"; MAX_DEPTH + 1].join(",");
+    assert!(query(&[&format!("setpath([{path}]; 1)")], "null\n").is_err());
+}
+
+#[test]
+fn process_front_matter_preserves_the_exact_body_and_checks_only_the_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("profile.md");
+    let header = "---\n# profile\nname: old\n";
+    let body = "---\r\n# 标题\r\n\r\nThis is not: [YAML\r\n---\r\nlast";
+    let original = format!("{header}{body}");
+    fs::write(&file, &original).unwrap();
+    let mut args = arguments(&[
+        "-i",
+        "-f",
+        "process",
+        r#".name="new""#,
+        file.to_str().unwrap(),
+    ]);
+    execute(&args).unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        original.replacen("old", "new", 1)
+    );
+    args[2] = "extract".into();
+    execute(&args).unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        header.replace("old", "new")
+    );
+}
+
+#[test]
+fn invalid_front_matter_edits_do_not_truncate_a_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("profile.md");
+    for (mode, source, expr) in [
+        ("process", "---\nx: [broken\n---\nbody\n", ".x = 42"),
+        ("process", "x: 1\n...\nnot YAML\n", ".x = 42"),
+        ("process", "x: 1\n---\nbody", "select(false)"),
+        ("proces", "x: 1\n---\nbody", ".x = 42"),
+        ("process", "x: 1\n---\nbody", r#"setpath(["x", true]; .)"#),
+    ] {
+        fs::write(&file, source).unwrap();
+        let args = arguments(&["-i", "-f", mode, expr, file.to_str().unwrap()]);
+        assert!(execute(&args).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    }
+}
+
+#[test]
+fn with_copies_a_snapshot_when_referencing_an_ancestor() {
+    let source = "nodes: [{name: a}, {name: b}]\n";
+    let expr = "with(.nodes[]; .copy = parent)";
+    assert_eq!(
+        query(&[expr], source).unwrap(),
+        "nodes: [{name: a, copy: [{name: a}, {name: b}]}, {name: b, copy: [{name: a}, {name: b}]}]\n"
     );
 }

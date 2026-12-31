@@ -145,6 +145,10 @@ oxidepath yq -e '.dns.enable' config.yaml
 KEY=mode oxidepath yq '.[strenv(KEY)]' config.yaml
 oxidepath yq '.proxies[-2:] | .[].name' config.yaml
 oxidepath yq '.proxies | group_by(.type)' config.yaml
+oxidepath yq 'with(.proxies[] | select(.type == "ss"); .udp = true | .port = 443)' config.yaml
+oxidepath yq 'setpath(["dns", "nameserver", 0]; "1.1.1.1")' config.yaml
+oxidepath yq '(.proxies[].old_port | key) = "port"' example.yaml
+oxidepath yq -f process '.name = "edge"' profile.md
 oxidepath yq --yaml-fix-merge-anchor-to-spec 'explode(.) | .proxies' config.yaml
 oxidepath yq '.mode line_comment="current mode"' config.yaml
 oxidepath yq ea '. as $item ireduce ({}; . * $item)' base.yaml local.yaml
@@ -153,6 +157,9 @@ oxidepath yq -i '.mixed-port = 7890 | .dns.enable = true' config.yaml
 
 - `-n` 从空值开始，`-N` 隐藏文档分隔符，`-P` 展开行内集合，`-e` 在结果为空或所有值均为 `false` 或 `null` 时返回 1。
 - 查询支持动态键、多个下标、切片、父节点、筛选、分组、数组映射、正则捕获、排序和去重。使用 `del(.proxies[1,0])` 可一次删除前两项。`*` 递归合并映射，`*+` 追加数组，`*d` 按下标递归合并数组，`*n` 只补缺失项，`*?` 只更新已有项。`--from-file` 从文件读取表达式。
+- `with(选区; 修改)` 对选中的每个节点执行一组修改，返回完整输入。需要将父节点的长度写入字段时用 `.count = (parent | length)`，括号限定赋值范围。`setpath` 接受由键名和整数下标组成的数组，路径不存在时自动补全，中间跳过的数组项填为 `null`。
+- `..` 遍历值，`...` 同时遍历映射的键和值。`is_key` 识别键，`key` 可读取或修改字段名。要找最大端口号，可以用 `.proxies | map(.port) | max`，最小值用 `min`。
+- 默认保留 YAML 文件开头的注释、空行和文档分隔符。`--header-preprocess=false` 关闭头部预处理。对带 YAML 前置配置的 Markdown，`-f process` 修改头部并原样保留分隔符及其后的正文，`-f extract` 仅输出头部。**`-i -f extract` 会移除正文。** 预览结果后再用 `-i` 写回。
 - `env` 按 YAML 值解析环境变量，`strenv` 保留字符串。`envsubst` 替换字符串中的环境变量，可用 `nu`、`ne`、`ff` 分别检查未设置、空值和在首次错误时停止。请使用单层默认值，如 `${MODE:-rule}`。`load` 和 `load_str` 读取本地文件。处理来自他人的表达式时可同时传入 `--security-disable-env-ops` 和 `--security-disable-file-ops` 禁用这些操作。
 - `anchor` 和 `alias` 读取或设置锚点和别名。查询可以沿别名和 `<<` 读取继承的字段。`explode(.)` 展开当前节点，输出 JSON 时会自动展开。默认沿用 mihomo v1.19.36 的合并顺序，写在显式字段后面的 `<<` 可能覆盖它。需要显式字段优先、合并列表中靠前的模板优先时，传入 `--yaml-fix-merge-anchor-to-spec`。要完整展开多层模板，先在根节点执行 `explode(.)`，再选择子树。
 - `style` 读取或设置引号和集合样式。`head_comment`、`line_comment` 和 `foot_comment` 分别编辑前置、行内和尾部注释。块状集合的注释位置及环境替换的差异见[兼容性矩阵](../compat/README.md)。

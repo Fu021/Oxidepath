@@ -21,7 +21,9 @@ pub(super) enum Expr {
         end: Option<Box<Expr>>,
     },
     Each,
-    Descendants,
+    Descendants {
+        include_keys: bool,
+    },
     Collect(Option<Box<Expr>>),
     Object(Vec<(Expr, Expr)>),
     Call(String, Vec<Expr>),
@@ -222,7 +224,9 @@ impl Parser<'_> {
             return Ok(Expr::Variable(self.word()?));
         }
         if self.eat("..") {
-            return Ok(Expr::Descendants);
+            return Ok(Expr::Descendants {
+                include_keys: self.eat("."),
+            });
         }
         if self.eat(".") {
             return self.field();
@@ -298,6 +302,11 @@ impl Parser<'_> {
                     | "documentIndex"
                     | "filename"
                     | "key"
+                    | "is_key"
+                    | "min"
+                    | "max"
+                    | "with"
+                    | "setpath"
                     | "path"
                     | "parent"
                     | "explode"

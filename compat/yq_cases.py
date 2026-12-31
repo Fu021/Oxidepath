@@ -33,6 +33,10 @@ MULTI = "v: 1\n---\nv: 2\n"
 # type errors and keep nested substitutions literal. Check the whole document.
 _OUTPUT = CONFIG.replace("rule  # current", "rule # current")
 YQ_DEVIATIONS = {
+    # A copy of an ancestor must not recursively include the field being assigned.
+    "yq-path-copy-parent": [
+        0, "nodes: [{name: a, copy: [{name: a}, {name: b}]}, {name: b, copy: [{name: a}, {name: b}]}]\n", "",
+    ],
     "yq-comment-map": [0, _OUTPUT.replace("\ndns:", "\ndns: # dns data"), ""],
     "yq-comment-map-foot": [0, _OUTPUT.replace("\nproxies:", "\n\n# dns data\nproxies:"), ""],
     "yq-yaml-last": [0, _OUTPUT.replace("\nrules:", "\nrules: # last!"), ""],
@@ -664,6 +668,313 @@ copy: *b
 """
 
 
+PATH_CONFIG = """alias: edge
+dns: {enable: true, port: 53}
+proxies:
+  - name: edge
+    type: ss
+    port: 22
+  - name: next
+    type: socks5
+    port: 1080
+rules: [a,b,c]
+"""
+PATH_QUERIES = {
+    "with-increment": 'with(.proxies[]; .port += 1)',
+    "with-change": 'with(.proxies[]; .udp = true | .name += "_new")',
+    "with-select": 'with(.proxies[] | select(.type == "ss"); .port = 443 | .udp = true)',
+    "with-missing-filter": 'with(.proxies[] | select(.type == "none"); .udp = true)',
+    "with-copy": 'with(.proxies[0]; .port = 80 | .extra = .name)',
+    "with-delete": 'with(.dns; del(.enable))',
+    "with-project": 'with(.dns; .port)',
+    "with-object": 'with(.dns; {"new": 1})',
+    "with-replace": 'with(.dns; . = 1)',
+    "with-add": 'with(.dns.port; . += 1)',
+    "with-update": 'with(.rules[]; . |= upcase)',
+    "with-ignore-value": 'with(.rules[]; upcase)',
+    "with-append": 'with(.rules; . += ["d"])',
+    "with-new": 'with(.new; .name="app")',
+    "with-nested": 'with(.new.nest; .x=1)',
+    "with-index": 'with(.proxies[]; .n=key | .loc=path)',
+    "with-renamed": 'with(.proxies[]; .name = .name + "!" | .copy = .name)',
+    "with-variable": '.alias as $a | with(.proxies[]; .alt = $a)',
+    "with-reorder": 'with(.proxies[1,0]; .n=1)',
+    "with-inner": 'with(.proxies; with(.[]; .udp=true))',
+    "with-continue": 'with(.dns; .port=54 | .enable=false) | .dns',
+    "with-replace-index": 'with(.rules[0]; . = "Z")',
+    "with-multiply": 'with(.proxies[]; .port *= 2)',
+    "with-style": 'with(.proxies[]; .type style="double")',
+    "with-del-add": 'with(.proxies[]; del(.port) | .udp=true)',
+    "with-union": 'with(.proxies[0], .proxies[1]; .udp=true)',
+    "with-keep-value": 'with(.dns; .port=1 | .port)',
+    "with-final-filter": 'with(.proxies[]; .tag = .name | select(false))',
+    "with-repeat": 'with(.proxies[]; .x = 1 | .x = 2 | .x += 1)',
+    "with-key": 'with(.proxies[]; .n = key)',
+    "with-position": 'with(.rules[]; . = key)',
+    "with-path": 'with(.proxies[]; .loc = path)',
+    "with-sequence": 'with(.dns; .port = 10) | with(.dns; .port += 20)',
+    "setpath-map": 'setpath(["dns","port"]; 853)',
+    "setpath-append": 'setpath(["dns","nameserver"]; ["a","b"])',
+    "setpath-nested": 'setpath(["proxies",1,"port"]; .dns.port)',
+    "setpath-dynamic": 'setpath(["proxies",1,"server"]; .alias)',
+    "setpath-new-element": 'setpath(["proxies",2,"port"]; 80)',
+    "setpath-negative": 'setpath(["proxies",-1,"port"]; 81)',
+    "setpath-bool": 'setpath(["dns","flag"]; true)',
+    "setpath-create": 'setpath(["a",0,"b"]; {"x":1})',
+    "setpath-holes": 'setpath(["new",2]; "z")',
+    "setpath-numeric-string": 'setpath(["new","0"]; "z")',
+    "setpath-number-key": 'setpath([0]; "z")',
+    "setpath-int-key": 'setpath(["dns",1]; "z")',
+    "setpath-str-index": 'setpath(["rules","1"]; "z")',
+    "setpath-scalar": 'setpath(["alias","x"]; 3)',
+    "setpath-null": 'setpath(["rules",0]; null)',
+    "setpath-root": 'setpath([]; "all")',
+    "setpath-rhs-many": 'setpath(["new"]; .proxies[].name)',
+    "setpath-rhs-error": 'setpath(["dns","port"]; . + 1)',
+    "setpath-expression": 'setpath(.rules; .alias)',
+    "setpath-variable": '["dns","port"] as $p | setpath($p; 5353)',
+    "setpath-many-paths": 'setpath((.proxies[].port | path); 443)',
+    "setpath-from-path": 'setpath((.proxies[0].port | path); 443)',
+    "setpath-bad-string": 'setpath("alias"; "z")',
+    "setpath-bad-int": 'setpath(1; 3)',
+    "setpath-bad-null": 'setpath(null; 3)',
+    "setpath-null-key": 'setpath([null]; 3)',
+    "setpath-bool-key": 'setpath([true]; 3)',
+    "setpath-negative-short": 'setpath(["rules",-8]; "a")',
+    "setpath-chain": 'setpath(["a","x"]; 1) | setpath(["a","y"]; 2)',
+    "setpath-name": 'setpath(["proxies",0,"name"]; .alias + "-test") | .proxies[0]',
+    "setpath-relative": '.proxies | setpath([0,"name"]; "new")',
+    "setpath-dotted": 'setpath(["a.b"]; "literal")',
+    "setpath-hyphen": 'setpath(["dns", "x-y"]; .rules[1])',
+    "key-recursive": '... | key',
+    "key-paths": '... | path',
+    "key-flags": '... | is_key',
+    "key-values": '.. | is_key',
+    "key-root": 'is_key',
+    "key-select": '.dns | ... | select(is_key)',
+    "key-paths-filter": '... | select(is_key) | path',
+    "key-tag": '... | select(is_key) | tag',
+    "key-kind": '... | select(is_key) | kind',
+    "key-style": '... | select(is_key) | style',
+    "key-parent": '.dns | ... | select(is_key) | parent | keys',
+    "key-keys": '.proxies | ... | select(is_key) | key',
+    "key-none": '.proxies | .. | select(is_key) | key',
+    "key-where": '... | select(is_key and . == "port") | path',
+    "key-filter": '... | select(is_key | not) | key',
+    "key-twice": '... | select(is_key) | key | is_key',
+    "key-array": '.rules[] | is_key',
+    "key-array-index": '.rules[] | key | is_key',
+    "key-key-query": '.dns[] | key | is_key',
+    "key-map": '.dns | key | is_key',
+    "key-absolute": '.dns | key | path',
+    "key-owner": '.dns | key | parent | length',
+    "key-rename": '(.dns.port | key) = "server-port"',
+    "key-upper": '(.dns[] | key) |= upcase',
+    "key-nested": '(.proxies[].name | key) = "label"',
+    "key-recursive-upper": '(... | select(is_key)) |= upcase',
+    "key-recursive-rename": '(... | select(is_key and . == "port")) = "server-port"',
+    "key-quote": '(... | select(is_key)) style="double"',
+    "key-parents": '.dns | ... | select(is_key) | parent',
+    "key-scalars": '.. | select(tag == "!!str") | is_key',
+    "limits-min": '.rules | min',
+    "limits-max": '.rules | max',
+    "limits-int-max": '.proxies | map(.port) | max',
+    "limits-int-min": '.proxies | map(.port) | min',
+    "limits-map": '.dns | min',
+    "limits-empty-max": '[] | max',
+    "limits-empty-min": '[] | min',
+    "limits-numbers": '[1,20,3] | max',
+    "limits-mixed-max": '[3,"2",null] | max',
+    "limits-mixed-min": '[3,"2",null] | min',
+    "limits-null": '[3, null, -1] | min',
+    "limits-bool-max": '[true,false] | max',
+    "limits-bool-min": '[true,false] | min',
+    "limits-maps": '[{},{}] | max',
+    "limits-arrays": '[["a"],["b"]] | min',
+    "limits-mixed": '[1,"10",-1,6] | max',
+    "limits-scalar": '.dns.port | max',
+    "limits-null-input": 'null | min',
+    "limits-tie-min": '[3,3.0] | min',
+    "limits-tie-max": '[3,3.0] | max',
+    "limits-path": '[.proxies[].port] | max | path',
+    "limits-key": '.proxies | map(.name) | max | key',
+    "limits-parent": '.proxies | map(.port) | min | parent | length',
+    "limits-float": '[-2,3,7,4.25] | max',
+    "limits-all-null": '[null,null] | max',
+    "with-create": 'with(.none; .)',
+    "with-lookup": 'with(.none; .nested)',
+    "with-create-project": 'with(.none; "foo")',
+    "with-nested-path": 'with(.proxies; with(.[]; .loc=path)) | .proxies[0].loc',
+    "with-nested-key": 'with(.proxies; .[] | .n=key) | .proxies[].n',
+    "with-relative": '.dns | with(.port; . = path)',
+    "with-projection": '.proxies | .[] | .loc=path | .loc',
+    "with-description": 'with(.proxies[]; .label =(.name + "-" + (key|to_string))) | .proxies[].label',
+    "with-count": 'with(.proxies[]; .count=(parent|length)) | .proxies[].count',
+    "with-each": 'with(.proxies; .[] | .udp=true) | .proxies',
+    "with-key-only": 'with(.dns; .enable | key) | .dns',
+    "with-chain": 'with(.dns; .port | . += 1) | .dns',
+    "with-block": 'with(.dns; .port | . *= 2 | . += 1) | .dns',
+    "with-condition": 'with(.dns; .enable | select(. == true) | . = false)',
+    "with-update-filter": 'with(.dns; .port = 1 | .enable = (.port == 1)) | .dns',
+    "with-label": 'with(.proxies[]; .id = key | .addr = .name + ":" + (.port | tostring))',
+    "with-copy-length": 'with(.proxies[]; .num = .name | length)',
+    "with-ignore-case": 'with(.proxies[]; .type = .type | upcase)',
+    "with-assign": 'with(.dns; .port=1 | . = {"a": .port}) | .dns',
+    "with-parent": 'with(.dns; .port | parent | .enable=false) | .dns',
+    "with-nested-new": 'with(.proxies[0]; .a.b.c = "found")|.proxies',
+    "with-setpath": 'with(.proxies[0]; setpath(["dns"]; 1)) | .proxies[0]',
+    "with-index-add": 'with(.proxies[]; .port += key) | .proxies[].port',
+    "key-top": 'key',
+    "key-twice-map": '.dns | key | key',
+    "key-delete": 'del(.dns.port|key)',
+    "key-index-write": '(.rules[]|key) = 9 | .rules',
+    "key-index-delete": 'del(.rules[1]|key) | .rules',
+    "key-duplicate": '(.dns[]|key)="same" | .dns',
+    "key-upper-all": '.dns | (... | select(is_key)) |= upcase',
+    "key-quoted": '.dns | (.[] | key) style="single"',
+    "key-parent-path": '.dns | ... | select(is_key) | parent | path',
+    "key-top-style": '(.dns | key) style="double"',
+    "key-collected-index": '[.rules[] | key]',
+    "key-collected-name": '[.dns[] | key]',
+    "key-entries": '.dns | to_entries | .[] | key',
+    "key-computed-index": '["a", "b"] | .[] | key',
+    "key-computed-path": '["a", "b"] | .[] | path',
+    "key-suffix": '(.proxies[0].name | key) |= . + "_"',
+    "key-add-key": '(... | select(is_key)) |= . + "_key"',
+    "key-length": '(.dns | key) |= . + (. | length | tostring)',
+    "key-then-query": '(.dns | key) = "custom" | .custom | keys',
+    "key-delete-nested": 'del(... | select(is_key and . == "port"))',
+    "key-type": '(.dns.port | key) | tag',
+    "limit-first-null": '[null,1] | max | key',
+    "limit-middle-null": '[1,null,2] | max | key',
+    "limit-map-child": '[1,{}] | min',
+    "limit-array-child": '[1,[]] | min',
+    "limit-tie-index": '[2,2.0] | min | key',
+    "limit-reverse-tie": '[3.0,3] | max | key',
+    "limit-absolute": '.rules | min | path',
+    "limit-bool-one": '[true] | min',
+    "limit-parent-count": '.rules | max | parent | length',
+    "limit-string-index": '.rules | min | key',
+    "limit-large": '[2, 10,1,1000000000000] | max',
+    "limit-negative": '[1,-1,4,-3] | min',
+    "limit-first-equal": '["a","b", "a"] | min | key',
+    "limit-zero": '[0] | min',
+    "limit-no-tag": '[] | min | tag',
+    "limit-no-key": '[] | max | key',
+    "set-collect": 'setpath(["x"]; [.proxies[].name])',
+    "set-multi-index": 'setpath(["a",1,0]; null)',
+    "set-after-end": 'setpath(["rules",3]; "d")|.rules',
+    "set-skip-index": 'setpath(["rules",5]; "y") | .rules',
+    "set-max-port": 'setpath(["proxies",1,"port"]; 65535)|.proxies[].port',
+    "set-dotted-child": 'setpath(["dns","a.b"]; 1) | .dns',
+    "set-empty-name": 'setpath(["dns",""]; 1)|.dns',
+    "set-float-key": 'setpath(["dns",1.5]; 1)',
+    "set-seq-key": 'setpath(["dns",[]]; 1)',
+    "set-map-key": 'setpath(["dns",{}]; 1)',
+    "set-str-error": 'setpath(["rules","str"]; "append")',
+    "set-str-negative": 'setpath(["rules","-1"]; "last")',
+    "set-first": 'setpath(["rules",-3]; "first")',
+    "set-bad-new": 'setpath(["new",-1]; "last")',
+    "set-join": 'setpath(["flat"]; (.rules|join("/")))',
+    "set-nested-array": 'setpath(["proxies",0,"aliases"]; [.alias])',
+    "set-zero-path": 'setpath((select(false)|path); .alias)',
+    "set-zero-value": 'setpath(["alias"]; select(false))',
+    "set-copy": 'setpath(["proxies",0,"name"]; .proxies[1].name) | .proxies[0].name',
+    "set-computed": 'setpath(["dns", "port"]; (.dns.port + 1))|.dns',
+    "set-concat": 'setpath(["alias"]; .alias + "-new") | .alias',
+    "temporary-array": '(["x","y"] | .[0]) = 3',
+    "temporary-map": '(.rules | map(.)) |= reverse',
+    "temporary-delete": 'del(["x","y"] | .[0])',
+}
+
+
+def check_paths(check):
+    check("path-copy-parent", "with(.nodes[]; .copy = parent)", data="nodes: [{name: a}, {name: b}]\n")
+    for name, expression in PATH_QUERIES.items():
+        check("path-" + name, expression, data=PATH_CONFIG)
+    for name, expr in {
+        "setpath": 'setpath(["dns","listen"]; "127.0.0.1:5353")',
+        "with": 'with(.proxies[] | select(.type=="ss"); .port = 1234 | .udp = true)',
+        "key": '(.dns.enable | key) = "enabled"',
+    }.items():
+        check("path-inplace-" + name, "-i", expr, "in.yaml")
+    math = "x: {y: true}\nv: [1, 2]\nz: null\n"
+    for label, expr in {
+        "append-scalar": ".v + 7", "append-map": ".v + .x", "append-null": ".v + null",
+        "append-array": ".v + [3, 4]", "append-to-field": ".v += 3",
+        "empty-plus-int": "null + 7", "missing": "1 + .missing", "zero-matches": "1 + (select(false))",
+        "missing-map": ".x + .missing", "string-int": '"a" + 1', "int-string": '1 + "s"',
+        "bool-string": 'true + "s"', "string-bool": '"a" + false', "string-null": '"a" + null',
+        "int-null": "1 + null", "bool-null": "true + null", "int-bool": "1 + true",
+        "bool-bool": "true + false", "bool-int": "false + 1", "float-bool": "1.0 + true",
+        "map-int": ".x + 1", "map-array": ".x + .v", "map-field": ".x + .x.y",
+        "map-null": ".x + .z", "int-field": ".v[0] + .x", "str-array": '"a" + [1]',
+        "map-update": ".x += 1", "bool-update": ".x.y += 1",
+        "array-index": "(.v[] | select(. == 1)) += .x",
+        "upper-int": "1 | upcase", "upper-null": "null | upcase", "upper-map": ".x | upcase",
+        "lower-array": ".v | downcase", "lower-flag": "true | downcase",
+        "field-key": ".v | length | key", "nested-path": ".x.y | tag | path",
+        "keys-path": ".x | keys | path", "sorted-path": ".v | sort | path",
+        "union": "with(.x; .y=2, .z=3)", "union-read": "with(.x; .y=2, .z=.y)",
+    }.items():
+        check("path-add-" + label, expr, data=math)
+    for label, expr in {
+        "index": "di", "index-twice": "di | di", "length": "length", "style": "style",
+        "head": "head_comment", "type": "type", "literal": '"x"', "keys": "keys",
+        "child-length": ".a | length", "child-index": ".a | di", "nested-index": ".a.b | di",
+        "child-keys": ".a | keys | di", "object": '{"b": .a.b}', "array": "[.a]",
+        "field-add": ".a.b + 2", "parent": ".a.b | length | parent",
+    }.items():
+        check("path-doc-" + label, expr, data="a: {b: 1}\n---\na: {b: 2}\n")
+
+
+
+HEADER = "name: test\nextra: 1\n"
+ARTICLE = "---\n" + HEADER + "---\n# Title\n\nUse [a:b](url)\n\n---\nFooter"
+
+
+def check_headers(check):
+    for name, text in {
+        "marker": "---\n" + HEADER,
+        "before": "# first\n# second\n---\n" + HEADER,
+        "after": "---\n# title\n" + HEADER,
+        "both": "# begin\n---\n# item\n" + HEADER,
+        "blank": "# first\n\n# second\n---\n\n" + HEADER,
+        "more": "---\n" + HEADER + "---\n" + HEADER,
+    }.items():
+        for flag, cmd in {
+            "root": ["."], "assign": ['.name="main"'], "field": [".name"], "no-doc": ["-N", "."],
+            "disabled": ["--header-preprocess=false", "."], "enabled": ["--header-preprocess", '.name="main"'],
+            "head": ["head_comment"], "replace": ['. head_comment="new"'],
+            "select": [". | select(.extra == 1)"], "pick": ['. | pick(["name"])'],
+        }.items():
+            check(f"header-{name}-{flag}", *cmd, data=text)
+    for name, text in {
+        "dots": ARTICLE.replace("---\n# Title", "...\n# Title"),
+        "std": ARTICLE, "eof": ARTICLE + "\n", "no-open": ARTICLE[4:],
+        "open": "---\n" + HEADER, "before": "# top\n" + ARTICLE, "blank": "\n" + ARTICLE,
+        "missing": HEADER, "crlf": ARTICLE.replace("\n", "\r\n"),
+        "both": "---\n# profile\n" + HEADER + "---\nbody",
+        "empty": "---\n---\nbody", "eof-marker": "---\n" + HEADER + "---",
+        "inline": "---\n" + HEADER + "--- # close\nbody",
+    }.items():
+        for mode, cmd in {
+            "extract": ["-f", "extract", "."], "field": ["--front-matter=extract", ".name"],
+            "process": ["-f", "process", '.name="main"'], "scalar": ["-f", "process", ".name"],
+            "no-doc": ["-f", "process", "-N", "."],
+            "json": ["-f", "process", "-o=json", "-I0", "."],
+        }.items():
+            check(f"header-front-{name}-{mode}", *cmd, data=text)
+    for name in ("e", "p", "other"):
+        check("header-mode-" + name, "-f", name, ".name", data=ARTICLE)
+    check("header-no-start", ".", data="a: 1\n...\n# marker\n\nb: 2\n")
+    check("header-new-start", ".", data="a: 1\n...\n---\nb: 2\n")
+    check("header-none", "-f", "process", "select(false)", data=ARTICLE)
+    for mode in ("process", "extract"):
+        check("header-inplace-" + mode, "-i", "-f", mode, '.name="main"', "in.yaml", original=ARTICLE)
+    check("header-inplace-marker", "-i", '.name="main"', "in.yaml", original="# top\n---\n" + HEADER)
+
+
 def check_anchors(check):
     for name, expr in MERGE_EXPRESSIONS.items():
         flags = ("-o=json", "-I=0") if name.startswith("json") else ()
@@ -714,8 +1025,8 @@ def exercise_yq(binary):
         (directory / 'other.yaml').write_text('dns:\n  enable: false\nport: 8080\n')
         source = directory / 'in.yaml'
 
-        def check(name, *args, data=CONFIG):
-            source.write_text(CONFIG)
+        def check(name, *args, data=CONFIG, original=CONFIG):
+            source.write_text(original)
             source.chmod(0o640)
             process = subprocess.run(
                 [program, "yq", *args], input=data, cwd=directory,
@@ -734,6 +1045,8 @@ def exercise_yq(binary):
             results["yq-" + name] = observed
 
         check_anchors(check)
+        check_paths(check)
+        check_headers(check)
         for name, expression in QUERIES.items():
             check(name, expression)
         check("merge-reduce", "ea", ". as $item ireduce ({}; . * $item)", "in.yaml", "other.yaml")
