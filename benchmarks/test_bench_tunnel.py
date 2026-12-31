@@ -58,7 +58,8 @@ class TunnelMeasurementTests(unittest.TestCase):
             patch.object(bench.time, "sleep") as pause,
             patch.object(bench.time, "monotonic", side_effect=[1, 4, 5, 9]),
         ):
-            result = bench.measure(run, 123, options, {"lo": []})
+            result = bench.measure(run, 123, options, {"lo": []}, path=Mock(side_effect=["a", "b", "c"]))
+        self.assertEqual((result["path_before"], result["path_after_download"], result["path"]), ("a", "b", "c"))
         pause.assert_called_once_with(5)
         self.assertEqual(result["idle_rss_mib"], 22)
         self.assertEqual(result["peak_rss_mib"], 68)
@@ -68,6 +69,65 @@ class TunnelMeasurementTests(unittest.TestCase):
         self.assertEqual(result["upload_diagnostics"]["netem"], {"lo_bytes": 2})
         self.assertEqual(result["upload_diagnostics"]["top_thread_seconds"], [0.2])
         self.assertEqual(result["upload_diagnostics"]["cpu_seconds"], 3)
+
+
+class TunnelSummaryTests(unittest.TestCase):
+    def setUp(self):
+        self.header = {
+            "programs": {"candidate": "hash", "reference": "hash"}, "rounds": 2,
+            "links": ["50:0", "170:0.5"], "networks": ["tailscale"], "settle_seconds": 28,
+        }
+        self.rows = [
+            {"network": "tailscale", "rtt_ms": rtt, "loss_percent": loss, "round": number,
+             "name": name, "download_mbps": 1.5, "upload_mbps": 2, "idle_rss_mib": 7,
+             "peak_rss_mib": 8, "settled_rss_mib": 6,
+             "path_before": "10.90.1.2", "path_after_download": "10.90.1.2", "path": "10.90.1.2"}
+            for rtt, loss in ((50, 0), (170, 0.5)) for name in self.header["programs"] for number in (1, 2)
+        ]
+
+    def test_every_cell_must_be_present_once(self):
+        bench.check_complete(self.header, self.rows)
+        for incomplete in (self.rows[:4], self.rows[1:], self.rows + self.rows[:1], self.rows[:-1] + self.rows[:1],
+                           [r for r in self.rows if r["name"] == "candidate"]):
+            with self.assertRaises(ValueError):
+                bench.check_complete(self.header, incomplete)
+        with self.assertRaises(ValueError):
+            bench.parse_links(["50:0", "50.0:0"])
+        for spec in ("50", "inf:0", "-1:0", "0:nan", "0:101"):
+            with self.assertRaises(ValueError):
+                bench.parse_links([spec])
+
+    def test_errors_incomplete_metrics_and_relay(self):
+        for change in ({"error": "dial"}, {"settled_rss_mib": None}, {"peak_rss_mib": 1},
+                       {"upload_mbps": float("nan")}, {"round": True}):
+            with self.assertRaises(ValueError):
+                bench.check_complete(self.header, [self.rows[0] | change, *self.rows[1:]])
+        bench.check_complete(self.header, self.rows, direct=True)
+        self.rows[0]["path"] = "[2001:db8::1]"
+        bench.check_complete(self.header, self.rows, direct=True)
+        for path in ("relay", "unknown", "", True, None):
+            self.rows[0]["path_after_download"] = path
+            bench.check_complete(self.header, self.rows)
+            with self.assertRaises(ValueError):
+                bench.check_complete(self.header, self.rows, direct=True)
+
+    def test_legacy_header_and_diagnostics(self):
+        links = self.header.pop("links")
+        with self.assertRaises(ValueError):
+            bench.check_complete(self.header, self.rows)
+        bench.check_complete(self.header, self.rows, links=links)
+        self.header["diagnostics"] = True
+        with self.assertRaises(ValueError):
+            bench.check_complete(self.header, self.rows, links=links)
+        for row in self.rows:
+            for direction in ("download", "upload"):
+                netem = {f"{dev}_{counter}": 3 for dev in ("up0", "down0") for counter in ("bytes", "packets", "drops")}
+                row[direction + "_diagnostics"] = {"seconds": 1, "cpu_seconds": 0, "netem": netem}
+        bench.check_complete(self.header, self.rows, links=links)
+        for value in (-1, None, float("nan")):
+            self.rows[0]["download_diagnostics"]["netem"]["up0_packets"] = value
+            with self.assertRaises(ValueError):
+                bench.check_complete(self.header, self.rows, links=links)
 
 
 if __name__ == "__main__":

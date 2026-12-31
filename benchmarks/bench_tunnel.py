@@ -7,7 +7,9 @@
 
 import argparse
 import hashlib
+from ipaddress import ip_address
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -122,7 +124,8 @@ def counters(pid, interfaces):
     return packets, threads
 
 
-def measure(run, pid, options, interfaces):
+def measure(run, pid, options, interfaces, *, path=None):
+    initial_path = path() if path else None
     before = usage(pid)
     result = {"idle_rss_mib": before["rss_mib"]}
     for mode, label in (("d", "download"), ("u", "upload")):
@@ -143,7 +146,14 @@ def measure(run, pid, options, interfaces):
                 "top_thread_seconds": [round(value / ticks, 3) for value in costs[:6]],
                 "netem": {key: value - wire[key] for key, value in current.items()},
             }
+        # Read the local status outside each timed direction. An idle path may
+        # disappear before the post-transfer RSS sample.
+        if path and mode == "d":
+            result["path_before"] = initial_path
+            result["path_after_download"] = path()
     after = usage(pid)
+    if path:
+        result["path"] = path()
     if options.settle_seconds:
         time.sleep(options.settle_seconds)
         result["settled_rss_mib"] = usage(pid)["rss_mib"]
@@ -204,7 +214,7 @@ def tailscale(binary, rtt, loss, options):
                     children = subprocess.run(["pgrep", "-P", str(proxy.pid)], capture_output=True, text=True).stdout.split()
                     interfaces = {dev: direct.inside("nat") for dev in ("up0", "down0")}
                     pid = int(children[0]) if children else proxy.pid
-                    return measure(run, pid, options, interfaces) | {"path": peer.path()}
+                    return measure(run, pid, options, interfaces, path=peer.path)
 
 
 def zerotier(binary, rtt, loss, options):
@@ -251,9 +261,85 @@ def ready(probe, settled):
 NETWORKS = {"tailscale": tailscale, "zerotier": zerotier}
 
 
-def summarize(path):
+def parse_links(specs):
+    pairs = []
+    for spec in specs:
+        try:
+            rtt, loss = map(float, spec.split(":"))
+        except ValueError as error:
+            raise ValueError(f"expected RTT_MS:LOSS_PERCENT, got {spec!r}") from error
+        if not math.isfinite(rtt) or rtt < 0 or not 0 <= loss <= 100:
+            raise ValueError(f"invalid delay or loss: {spec!r}")
+        if (rtt, loss) in pairs:
+            raise ValueError(f"duplicate link: {spec!r}")
+        pairs.append((rtt, loss))
+    return pairs
+
+
+def check_complete(header, rows, *, networks=None, links=None, direct=False):
+    """Check every scheduled cell, including a whole missing link or program."""
+    networks = networks or header.get("networks")
+    links = links or header.get("links")
+    if not networks or not links:
+        raise ValueError("older files require explicit --networks and --links")
+    if not header["programs"] or len(networks) != len(set(networks)):
+        raise ValueError("empty programs or duplicate networks")
+    if any(network not in NETWORKS for network in networks):
+        raise ValueError(f"unknown network in {networks!r}")
+    rounds = header["rounds"]
+    if type(rounds) is not int or rounds <= 0:
+        raise ValueError(f"invalid round count: {rounds!r}")
+    pairs = parse_links(links)
+    expected = len(networks) * len(pairs) * len(header["programs"]) * rounds
+    if len(rows) != expected:
+        raise ValueError(f"expected {expected} measurements, found {len(rows)}")
+    pending = {
+        (network, rtt, loss, name, number)
+        for network in networks for rtt, loss in pairs
+        for name in header["programs"] for number in range(1, rounds + 1)
+    }
+    for row in rows:
+        key = tuple(row[k] for k in ("network", "rtt_ms", "loss_percent", "name", "round"))
+        if key not in pending or type(row["round"]) is not int:
+            raise ValueError(f"duplicate or unexpected measurement: {key}")
+        pending.remove(key)
+        if "error" in row:
+            raise ValueError(f"{key} failed: {row['error']}")
+        if direct and row["network"] == "tailscale":
+            points = ("path_before", "path_after_download", "path") if "networks" in header else ("path",)
+            for point in points:
+                value = row.get(point)
+                try:
+                    ip_address(value.strip("[]") if isinstance(value, str) else "")
+                except ValueError as error:
+                    raise ValueError(f"{key} missing a direct Tailscale path at {point}") from error
+        fields = ["download_mbps", "upload_mbps", "idle_rss_mib", "peak_rss_mib"]
+        if header.get("settle_seconds"):
+            fields.append("settled_rss_mib")
+        for field in fields:
+            value = row.get(field)
+            if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{key} invalid {field}: {value!r}")
+        if row["idle_rss_mib"] > row["peak_rss_mib"]:
+            raise ValueError(f"{key} peak RSS below idle RSS")
+        if header.get("diagnostics"):
+            for direction in ("download", "upload"):
+                sample = row.get(direction + "_diagnostics") or {}
+                elapsed, used = sample.get("seconds"), sample.get("cpu_seconds")
+                netem = sample.get("netem") or {}
+                devices = ("up0", "down0") if row["network"] == "tailscale" else ("lo",)
+                counters = [netem.get(f"{dev}_{metric}") for dev in devices for metric in ("bytes", "packets", "drops")]
+                if (type(elapsed) not in (float, int) or not math.isfinite(elapsed) or elapsed <= 0
+                        or type(used) not in (float, int) or not math.isfinite(used) or used < 0
+                        or any(type(count) is not int or count < 0 for count in counters)):
+                    raise ValueError(f"{key} invalid {direction} diagnostics")
+
+
+def summarize(path, *, require=False, direct=False, networks=None, links=None):
     groups = {}
     header, *rows = (json.loads(line) for line in path.read_text().splitlines())
+    if require or direct:
+        check_complete(header, rows, networks=networks, links=links, direct=direct)
     for row in rows:
         groups.setdefault((row["network"], row["rtt_ms"], row["loss_percent"]), {}).setdefault(row["name"], []).append(row)
     names = list(header["programs"])
@@ -273,18 +359,21 @@ def summarize(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("programs", nargs="*", metavar="NAME=PATH")
-    parser.add_argument("--networks", nargs="+", choices=NETWORKS, default=list(NETWORKS))
-    parser.add_argument("--links", nargs="+", metavar="RTT_MS:LOSS_PERCENT", default=["0:0", "50:0", "170:0", "170:0.5"])
+    parser.add_argument("--networks", nargs="+", choices=NETWORKS)
+    parser.add_argument("--links", nargs="+", metavar="RTT_MS:LOSS_PERCENT")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=8)
     parser.add_argument("--body", choices=("zero", "random"), default="zero", help="固定全零块或可复现的伪随机块")
     parser.add_argument("--diagnostics", action="store_true", help="分方向记录 CPU、活跃线程与 netem 队列计数")
     parser.add_argument("--settle-seconds", type=float, default=0, help="传输结束后等待指定秒数再读 RSS")
     parser.add_argument("--summarize", type=Path, metavar="FILE", help="print medians: download / upload Mbit/s / peak RSS MiB")
+    parser.add_argument("--require-complete", action="store_true", help="汇总时检查每种程序、网络、链路和轮次")
+    parser.add_argument("--require-direct", action="store_true", help="要求完整汇总且 Tailscale 路径为直连")
     parser.add_argument("--inside", nargs=3, help=argparse.SUPPRESS)
     parser.add_argument("--transfer", nargs=4, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.seconds <= 0 or args.rounds <= 0 or args.settle_seconds < 0:
+    if (not math.isfinite(args.seconds) or args.seconds <= 0 or args.rounds <= 0
+            or not math.isfinite(args.settle_seconds) or args.settle_seconds < 0):
         parser.error("seconds and rounds must be positive and settle-seconds must be nonnegative")
     if args.transfer:
         mode, port, host, seconds = args.transfer
@@ -296,16 +385,33 @@ def main():
         print(json.dumps(NETWORKS[network](Path(binary), rtt, loss, args)))
         return
     if args.summarize:
-        summarize(args.summarize)
+        try:
+            summarize(args.summarize, require=args.require_complete, direct=args.require_direct,
+                      networks=args.networks, links=args.links)
+        except (ValueError, KeyError) as error:
+            parser.error(str(error))
         return
+    if args.require_complete or args.require_direct:
+        parser.error("coverage checks require --summarize")
+    args.networks = args.networks or list(NETWORKS)
+    args.links = args.links or ["0:0", "50:0", "170:0", "170:0.5"]
+    if len(args.networks) != len(set(args.networks)):
+        parser.error("each network must appear only once")
+    try:
+        parse_links(args.links)
+    except ValueError as error:
+        parser.error(str(error))
     if not args.programs:
         parser.error("at least one NAME=PATH is required")
     programs = {}
     for item in args.programs:
-        name, path = item.split("=", 1)
+        name, _, path = item.partition("=")
+        if not name or not path or name in programs:
+            parser.error(f"invalid or duplicate program: {item!r}")
         programs[name] = Path(path).resolve(strict=True)
     print(json.dumps({
         "machine": platform.machine(), "rounds": args.rounds, "seconds": args.seconds,
+        "networks": args.networks, "links": args.links,
         "body": args.body, "diagnostics": args.diagnostics, "settle_seconds": args.settle_seconds,
         "programs": {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in programs.items()},
     }), flush=True)

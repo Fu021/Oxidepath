@@ -832,8 +832,10 @@ VMess 的 IPv4 内存测试中，alpha.9 和候选客户端各重测了一组，
 ```sh
 python3 -B benchmarks/bench_tunnel.py mihomo=/path/to/mihomo previous=/path/to/previous \
     candidate=target/release/oxidepath --links 0:0 50:0 --rounds 3 --seconds 8 > tunnel.jsonl
-python3 -B benchmarks/bench_tunnel.py --summarize tunnel.jsonl
+python3 -B benchmarks/bench_tunnel.py --summarize tunnel.jsonl --require-direct
 ```
+
+汇总时用 `--require-complete` 核对全部程序、网络、链路和轮次。漏测、重复、失败或缺少约定的内存与 CPU 样本都会返回错误。`--require-direct` 还会检查 Tailscale 在下载前、下载后和上传后的路径快照均为直连，无法排除两次快照之间出现过短时切换。旧结果只检查原先记录的末次路径。若没有记录计划中的网络或链路，严格汇总时须传入原始 `--networks` 与 `--links`。省略严格检查时仍可查看未完成的测量。
 
 排查单向吞吐时可附加 `--diagnostics --body random --settle-seconds 28`。默认载荷是 64 KiB 全零块，`random` 使用固定种子的等长伪随机块。上传必须收到完整的字节数确认且与写入量一致。诊断模式分别记录下载和上传的进程 CPU 秒数、结束时仍存活的最忙六个线程的 CPU 秒数，以及 netem 队列累计字节、包和丢包数的增量。Tailscale 的两端队列分开统计，ZeroTier 的回环队列包含双向 UDP。队列计数包含控制报文和传输开销。空闲 RSS 在预热结束后读取，进程峰值取传输结束时的 `VmHWM`，回落 RSS 在指定静置时间后读取 `VmRSS`。
 
