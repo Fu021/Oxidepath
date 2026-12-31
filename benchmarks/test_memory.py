@@ -221,6 +221,34 @@ class UdpCloseTests(unittest.TestCase):
 
 
 class TransferTests(unittest.TestCase):
+    def test_tun_upload_checks_content_and_preserves_the_next_request(self):
+        for corrupt in (False, True):
+            client, peer = socket.socketpair()
+            with self.subTest(corrupt=corrupt), ThreadPoolExecutor(1) as pool, client:
+                client.settimeout(5)
+                peer.settimeout(5)
+                worker = pool.submit(tun.serve, peer)
+                client.sendall(b"\x05\x01\x00")
+                self.assertEqual(tun.receive(client, 2), b"\x05\x00")
+                client.sendall(b"\x05\x01\x00\x01\xcb\x00\x71\x01\x00\x50")
+                self.assertEqual(tun.receive(client, 10), b"\x05\x00\x00\x01" + bytes(6))
+                tun.upload(client, 65537)
+                tun.checked_download(client, 37)
+                if corrupt:
+                    client.sendall(bytes(7) + b"\x04xxxy")
+                    self.assertEqual(client.recv(1), b"")
+                else:
+                    tun.upload(client, 37)
+            worker.result()
+
+    def test_tun_upload_rejects_cut_off_transfers(self):
+        client, peer = socket.socketpair()
+        with client, peer:
+            peer.sendall(b"xxx")
+            peer.shutdown(socket.SHUT_WR)
+            with self.assertRaises(ConnectionError):
+                tun.checked_payload(client, 4)
+
     def test_tun_reuse_rejects_truncated_and_incorrect_responses(self):
         for response in (b"xxx", b"xxxy", b"xxxx"):
             client, peer = socket.socketpair()
