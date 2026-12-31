@@ -82,6 +82,8 @@ python3 benchmarks/bench_memory.py --suite full --meow <meow 路径> --geosite <
     main=<基线路径> candidate=<候选路径> > memory-full.json
 python3 benchmarks/bench_memory.py --suite mapping --meow <meow 路径> \
     main=<基线路径> candidate=<候选路径> > memory-mapping.json
+python3 benchmarks/bench_ssh.py --meow <meow 路径> --before <基线路径> \
+    --candidate <候选路径> --fixture target/debug/examples/ssh_fixture --rounds 3 > memory-ssh.json
 python3 benchmarks/bench_memory_tun.py --meow <meow 路径> \
     main=<基线路径> candidate=<候选路径> > memory-tun.json
 ```
@@ -89,6 +91,8 @@ python3 benchmarks/bench_memory_tun.py --meow <meow 路径> \
 [`bench_memory.py`](../benchmarks/bench_memory.py) 记录五种配置的空闲内存。最简配置与完整配置另测 1,000 条连接、下载后、断开后和连续重载后的内存，并按协议计算 500 条空闲连接的单条开销。
 
 `bench_memory.py --suite mapping` 为所有程序复用同一份 `redir-host` 配置，DNS 应答缓存设为 256 项。回环上游为 8,192 个域名分别返回不同的 IPv4 地址，TTL 均为 1 秒。每个应答都核对类型与地址，同时检查上游收齐所有名称。启动 2 秒后、每 1,024 次查询后和负载结束后 10、70 秒采集 RSS、匿名内存与历史峰值。规则命中和反查淘汰顺序由[独立的黑盒对照](../compat/fake_ip_mapping_cases.py)检查。
+
+[`bench_ssh.py`](../benchmarks/bench_ssh.py) 使用 [SSH 回环夹具](../examples/ssh_fixture.rs)，分别生成 Ed25519 和 `ssh-mldsa44-ed25519` 临时主机与用户密钥。每种算法复用同一份配置，先测空闲进程及预热后的共享 SSH 会话，再建立 500 条通道。每条先核对 1 KiB，再分批并发回显 64 KiB。载荷带各通道的源端口，截断或串线会使测试失败。记录连接、负载、静置 3 秒和全部关闭 28 秒后的进程 RSS、匿名内存与历史峰值，不计回显端。用 `--nodes` 增加同配置的节点数，仅第一个承载流量。每轮轮换顺序。旧版本不接受复合密钥、meow-rs 明确拒绝 SSH 时保留跳过记录。固定版与候选必须通过两种配置。
 
 [`bench_memory_tun.py`](../benchmarks/bench_memory_tun.py) 在独立网络命名空间中分别测 `system` 和 `gvisor`。保持 300 条连接，每批 50 条，每条依次下载 20,000 和 1,000,000 字节。每批开始前后和传输中每隔约 50 毫秒采样一次，记录观测到的 RSS 峰值。每轮下载结束 1 秒后、断开连接 28 秒后再各测一次。任一下载中断都会使本次测量失败。[多平台接入后的 ARM64 原始记录](../benchmarks/results/2026-12-29-linux-aarch64-platforms/README.md) 区分了加入峰值采样前后的数据。
 
