@@ -35,6 +35,7 @@ use crate::{
 mod android;
 #[cfg(any(target_os = "android", target_os = "macos", target_os = "linux"))]
 mod descriptor;
+mod icmp;
 mod loopback;
 mod networks;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -406,6 +407,9 @@ pub(crate) struct RawNamedTun {
     exclude_uid_range: Vec<String>,
     #[serde(deserialize_with = "one_or_many")]
     loopback_address: Vec<IpAddr>,
+    udp_timeout: i64,
+    icmp_timeout: i64,
+    disable_icmp_forwarding: bool,
     #[serde(deserialize_with = "one_or_many")]
     exclude_src_port: Vec<u16>,
     #[serde(deserialize_with = "one_or_many")]
@@ -1108,6 +1112,9 @@ impl RawNamedTun {
             uid_exclusions,
             routes,
             extra: Extra {
+                udp_timeout: self.udp_timeout,
+                icmp_timeout: self.icmp_timeout,
+                disable_icmp_forwarding: self.disable_icmp_forwarding,
                 selectors: RouteSelectors {
                     loopback_address: self.loopback_address,
                     exclude_src_port: self.exclude_src_port,
@@ -1154,6 +1161,7 @@ pub(crate) struct Bound {
     mtu: usize,
     drop_empty_udp: bool,
     loopback_addresses: Box<[IpAddr]>,
+    icmp: icmp::Handler,
     dns_targets: Arc<[SocketAddr]>,
     address: String,
 }
@@ -1307,6 +1315,7 @@ pub(crate) fn bind(
         tcp: tcp.ok_or_else(|| io::Error::other("missing TUN TCP listener"))?,
         mtu: usize::from(mtu),
         drop_empty_udp: config.stack == StackMode::System,
+        icmp: icmp::Handler::new(config),
         loopback_addresses: config
             .extra
             .selectors
@@ -1365,6 +1374,8 @@ pub(crate) async fn serve(
     let (mut input, mut output) = bound.stack.split();
     let mut tasks = JoinSet::new();
     let device = Arc::clone(&bound.device);
+    let observer = Arc::clone(&runtime);
+    let mut icmp = bound.icmp;
     tasks.spawn(async move {
         let mut buffer = vec![0; bound.mtu];
         loop {
@@ -1373,6 +1384,9 @@ pub(crate) async fn serve(
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             let packet = &mut buffer[..size];
+            if icmp.handle(packet, &device, &observer) {
+                continue;
+            }
             if !bound.loopback_addresses.is_empty()
                 && loopback::reflect(packet, &bound.loopback_addresses)
             {

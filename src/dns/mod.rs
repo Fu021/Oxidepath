@@ -1152,6 +1152,18 @@ impl Resolver {
         config.upstreams.clear_cache();
     }
 
+    /// ICMP uses the entire fake-IP pool, including unallocated addresses. A ping must
+    /// not refresh the reverse-lookup entry or require a prior DNS query.
+    pub(crate) fn is_fake_ip(&self, ip: IpAddr) -> bool {
+        let pool = if ip.is_ipv4() {
+            &self.fake_ipv4
+        } else {
+            &self.fake_ipv6
+        };
+        pool.as_ref()
+            .is_some_and(|pool| pool.lock().unwrap().contains(ip))
+    }
+
     pub fn recover_host(&self, ip: IpAddr) -> io::Result<Option<MappedHost>> {
         let pool = if ip.is_ipv4() {
             self.fake_ipv4.as_ref()

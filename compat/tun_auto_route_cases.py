@@ -857,6 +857,91 @@ def forwarded_echo(namespace, target, port, protocol):
     ], timeout=8, text=True).strip()
 
 
+def ping(target):
+    """Use the kernel's ping socket to check identifier, sequence and payload in both IP families."""
+    import errno
+    import struct
+
+    ipv6 = ":" in target
+    family = socket.AF_INET6 if ipv6 else socket.AF_INET
+    protocol = socket.IPPROTO_ICMPV6 if ipv6 else socket.IPPROTO_ICMP
+    with socket.socket(family, socket.SOCK_DGRAM, protocol) as client:
+        client.settimeout(1.5)
+        client.connect((target, 0))
+        for seq, size in ((1, 87), (2, 1024)):
+            payload = bytes((i + seq) % 256 for i in range(size))
+            message = struct.pack("!BBHHH", 128 if ipv6 else 8, 0, 0, 0, seq) + payload
+            try:
+                client.send(message)
+                answer = client.recv(1500)
+            except OSError as error:
+                if isinstance(error, TimeoutError) or error.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ECONNREFUSED):
+                    return False
+                raise
+            reply, code, _, identifier, number = struct.unpack("!BBHHH", answer[:8])
+            assert (reply, code, identifier, number) == (129 if ipv6 else 0, 0, client.getsockname()[1], seq)
+            assert answer[8:] == payload
+        return True
+
+
+def icmp_cases(binary, settings, mixed, controller):
+    import run
+
+    result = {}
+    command("sysctl", "-w", "net.ipv4.ping_group_range=0 0")
+    with network() as (port, _), forwarded_client() as namespace:
+        command(*namespace, "sysctl", "-w", "net.ipv4.ping_group_range=0 0")
+        for variant in ("gvisor", "system", "mixed", "mips", "disabled", "named"):
+            local = variant in ("named", "disabled")
+            tun = settings["tun"] | {
+                "auto-route": True, "auto-detect-interface": True, "udp-timeout": 1, "icmp-timeout": 2,
+                "stack": "gvisor" if local else variant, "disable-icmp-forwarding": local,
+            }
+            config = settings | {
+                "tun": tun, "dns": settings["dns"] | {
+                    "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16", "fake-ip-range6": "fd01:db8::1/112",
+                },
+            }
+            if variant == "named":
+                config = config | {"tun": {"enable": False}, "listeners": [tun | {
+                    "name": "PingTun", "type": "tun", "inet4-address": ["198.18.0.1/30"],
+                    "inet6-address": ["fdfe:dcba:9876::1/126"],
+                }]}
+            with run.running_service(binary, json.dumps(config), mixed):
+                wait_for_controller(controller)
+                wait_for_routes(2022, 9000)
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                    udp.settimeout(3)
+                    udp.connect((IPV4, port))
+
+                    def session():
+                        udp.send(b"echo")
+                        assert udp.recv(128) == f"{EGRESS4} echo".encode()
+                        state = wait_snapshot(controller, lambda snapshot: bool(snapshot["connections"]))
+                        return next(row["id"] for row in state["connections"]
+                                    if row["metadata"]["sourcePort"] == str(udp.getsockname()[1]))
+
+                    initial = session()
+                    key = f"icmp-{variant}-"
+                    start = time.monotonic()
+                    for label, target in [
+                        ("v4", IPV4), ("v6", IPV6), ("tun-v4", "198.18.0.2"),
+                        ("tun-v6", "fdfe:dcba:9876::2"), ("pool", "198.18.2.4"), ("pool-v6", "fd01:db8::23"),
+                    ]:
+                        result[key + label] = ping(target)
+                    if variant == "gvisor":
+                        for family, target in ((4, IPV4), (6, IPV6)):
+                            result[key + f"forward-v{family}"] = json.loads(subprocess.check_output([
+                                *namespace, sys.executable, "-B", str(Path(__file__).resolve()), "--ping", target,
+                            ], timeout=6, text=True))
+                    if variant in ("gvisor", "disabled", "named"):
+                        result[key + "missing-v4"] = ping("192.0.2.200")
+                        result[key + "missing-v6"] = ping("2001:db8::200")
+                    time.sleep(max(0, start + 2.1 - time.monotonic()))
+                    result[key + "udp-session-retained"] = initial == session()
+    return result
+
+
 def loopback_tcp(target):
     """The caller and listener live on the same host. Both must see the configured address."""
     family = socket.AF_INET6 if ":" in target else socket.AF_INET
@@ -1325,6 +1410,7 @@ def run_cases(binary, *, restore=False):
     result.update(killed_cases(binary, settings, mixed, controller))
     result.update(occupied_cases(binary, settings, mixed, controller))
     result.update(rejected_cases(binary, settings, mixed, controller))
+    result.update(icmp_cases(binary, settings, mixed, controller))
     return result
 
 
@@ -1333,6 +1419,8 @@ if __name__ == "__main__":
         origin()
     elif sys.argv[1] == "--redirect-client":
         redirect_tcp_client(sys.argv[2], int(sys.argv[3]))
+    elif sys.argv[1] == "--ping":
+        print(json.dumps(ping(sys.argv[2])))
     elif sys.argv[1] == "--loopback":
         print(json.dumps(loopback_tcp(sys.argv[2])))
     elif sys.argv[1] == "--echo":
