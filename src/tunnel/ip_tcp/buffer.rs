@@ -121,6 +121,14 @@ impl ReceiveBuffer {
         self.ready_bytes
     }
 
+    /// The closest out-of-order segment starts at most max_gap bytes
+    /// from the next expected byte.
+    pub(super) fn gap_within(&self, next: u64, max_gap: u64) -> bool {
+        self.waiting
+            .first_key_value()
+            .is_some_and(|(&left, _)| left.saturating_sub(next) <= max_gap)
+    }
+
     pub(super) fn has_gap(&self) -> bool {
         !self.waiting.is_empty()
     }

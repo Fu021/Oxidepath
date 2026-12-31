@@ -184,6 +184,8 @@ pub(super) struct Connection {
     finished: bool,
     unacknowledged: u32,
     acknowledge: bool,
+    /// Immediate duplicate ACKs already sent for the current hole.
+    gap_acks: u8,
     /// Consumed at the start of the current measurement, when it began, and
     /// the previous result.
     tuning: (u64, Instant, u64),
@@ -274,6 +276,7 @@ impl Connection {
             peer_fin: None,
             finished: false,
             unacknowledged: 0,
+            gap_acks: 0,
             acknowledge: false,
             tuning: (0, now, 0),
             last_received: now,
@@ -679,12 +682,37 @@ impl Connection {
         self.arm_retransmit(now);
     }
 
-    pub(super) fn on_segment(&mut self, segment: &Segment, packet: Vec<u8>, now: Instant) {
+    /// Batch normal ACKs, but keep the first three indications of a short
+    /// gap separate so the peer can fast retransmit a missing segment.
+    /// Larger gaps often span an entire offloaded batch.
+    pub(super) fn on_segment(&mut self, segment: &Segment, packet: Vec<u8>, now: Instant) -> bool {
+        let next = self.receive_next;
         match self.state {
             State::Connecting => self.on_handshake(segment, now),
             State::Open => self.on_open_segment(segment, packet, now),
             State::Closed => {}
         }
+        if self.receive_next != next {
+            self.gap_acks = 0;
+        }
+        self.state == State::Open
+            && self.acknowledge
+            && !segment.payload.is_empty()
+            && self.gap_acks < 3
+            && self
+                .received
+                .gap_within(self.receive_next, 2 * self.mss as u64)
+    }
+
+    /// Called only after reserving output space. If the queue is full,
+    /// transmit() will still send the cumulative ACK and latest SACK blocks.
+    pub(super) fn gap_ack(&mut self) -> Vec<u8> {
+        if self.received.has_gap() {
+            self.gap_acks += 1;
+        }
+        let packet = self.transmit_ack(self.next);
+        self.finish();
+        packet
     }
 
     fn on_handshake(&mut self, segment: &Segment, now: Instant) {

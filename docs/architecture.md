@@ -105,6 +105,8 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 隧道内的 TCP 不经过 smoltcp。smoltcp 的收发窗口固定，没有拥塞控制，丢包后重发整个窗口，时延较高时吞吐很低。`tunnel/ip_tcp/` 只处理主动发起的连接，每个地址由一个任务管理定时器，隧道能接收下一个包时才向连接取一段数据，中间不排队。`connection.rs` 负责序号、SACK、RACK-TLP 判丢、虚假超时恢复和接收窗口调节，`congestion.rs` 与 `bbr3.rs` 实现 CUBIC、Reno 和 BBRv3，`bbr` 与 QUIC 协议共用 `tunnel/bbr.rs`。按序确认时，RACK 优先检查队首，有部分确认时按报文末端判断未确认的剩余范围。收到的数据留在原来的报文中，直到程序读走，缓冲区随实际数据增减。
 
+同一轮收到多段乱序数据时，若最近的缺口不超过两倍 MSS，先单独发出最多三次确认，便于对端快速重传。连续接收位置前移后重新计数。更大的缺口仍合并确认。输出队列已满时保留累计确认和最新的 SACK 范围，待队列可写时发送。
+
 `vendor/boringtun/` 来自 `boringtun 0.7.1`，上游提交为 `051c9d47dc9c5cb36e461b7d36dcd673820dc98b`，crate 的 SHA-256 为 `15dd6a8a89cbe8997f37ca0cf035e6ea4d64cd2ecea4aed83ffb9f99f7126939`。仓库通过 Cargo 路径补丁构建 Rust 库，保留上游许可证。新增的 `Tunn::defer_handshake_confirmation` 让调用方在分配计数器前选择确认内容，默认仍由 BoringTun 自动封装空包。发布到 crates.io 前需使用提供该接口的可发布依赖。
 
 `vendor/shaped-rustls/` 来自 `shaped-rustls 0.23.4600`，上游提交为 `474a31b7cb158a681970d048734abc7d7b4d1adc`，crate 的 SHA-256 为 `bca996193e4d5b1769d8518203ab6b77d3d28599b42779a38778595dc2ab33cf`。Cargo 路径补丁为客户端新增 `ech_outer_alpn_protocols`。默认空列表沿用上游行为。出站 WebSocket 同时使用客户端指纹和 ECH 时，内层单独编码真实 ALPN，外层在 ECH 封装前使用指纹的 ALPN 列表。协议协商仍按内层列表校验。另有四处改动：证书校验器返回一般错误时发送 `bad_certificate` 告警，与 Go 一致；没有待处理字节的连接把读缓冲还给所在线程，供其他连接借用；ClientHello 编码后的最后一步除会话标识外还可改写随机数，并能观察 ServerHello 原文，供 JLS 认证使用；允许以原始字节附加 NPN 与 Channel ID 扩展，供 `360` 指纹使用。发布到 crates.io 前需改用包含该能力的可发布依赖。

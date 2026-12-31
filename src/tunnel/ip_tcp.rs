@@ -432,7 +432,11 @@ impl Engine {
                             self.reply(source, destination, &segment, farewell);
                             return None;
                         }
-                        connection.on_segment(&segment, packet, Instant::now());
+                        if connection.on_segment(&segment, packet, Instant::now())
+                            && let Ok(permit) = self.output.try_reserve()
+                        {
+                            permit.send(connection.gap_ack());
+                        }
                         drop(connection);
                         self.enqueue(socket);
                     }

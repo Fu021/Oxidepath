@@ -169,9 +169,13 @@ const PEER: &str = "10.0.0.1:80";
 
 impl Script {
     fn new() -> Self {
+        Self::with_capacity(256)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
         let (input, incoming) = mpsc::channel(256);
         let (others, _) = mpsc::channel(1);
-        let (output, sent) = mpsc::channel(256);
+        let (output, sent) = mpsc::channel(capacity);
         Self {
             net: Net::start(
                 LOCAL.parse().unwrap(),
@@ -232,6 +236,75 @@ impl Script {
         let (_, ack, _) = self.next().await;
         assert_eq!((ack.flags, ack.seq, ack.ack), (ACK, ours, theirs));
         (connect.await.unwrap(), port, ours, theirs)
+    }
+}
+
+#[tokio::test]
+async fn fast_retransmit_acks_are_preserved_within_a_batch() {
+    let mut script = Script::new();
+    let (_stream, port, ours, theirs) = script.open().await;
+    let at = |offset: u32| theirs.wrapping_add(offset);
+    for start in [0, 7000] {
+        // Queue an entire burst without yielding to the receiver. Keep
+        // three distinct SACKs and coalesce the rest of this same gap.
+        for offset in (1000..=6000).step_by(1000) {
+            script
+                .send(port, at(start + offset), ours, ACK, &[], &[1; 1000])
+                .await;
+        }
+        for end in [2000, 3000, 4000, 7000] {
+            let (_, ack, _) = script.next().await;
+            assert_eq!(ack.ack, at(start));
+            assert_eq!(ack.sack_blocks, 1);
+            assert_eq!(ack.sack[0], (at(start + 1000), at(start + end)));
+        }
+        script
+            .send(port, at(start), ours, ACK, &[], &[2; 1000])
+            .await;
+        let (_, ack, _) = script.next().await;
+        assert_eq!((ack.ack, ack.sack_blocks), (at(start + 7000), 0));
+    }
+}
+
+#[tokio::test]
+async fn a_large_gap_coalesces_until_the_missing_range_shrinks() {
+    let mut script = Script::new();
+    let (_stream, port, ours, theirs) = script.open().await;
+    let at = |offset: u32| theirs.wrapping_add(offset);
+    for offset in (6000..=9000).step_by(1000) {
+        script
+            .send(port, at(offset), ours, ACK, &[], &[1; 1000])
+            .await;
+    }
+    let (_, ack, _) = script.next().await;
+    assert_eq!(ack.ack, theirs);
+    assert_eq!(ack.sack[0], (at(6000), at(10000)));
+    for offset in [1000, 2000, 3000] {
+        script
+            .send(port, at(offset), ours, ACK, &[], &[1; 1000])
+            .await;
+    }
+    for end in [2000, 3000, 4000] {
+        let (_, ack, _) = script.next().await;
+        assert_eq!(ack.ack, theirs);
+        assert_eq!(ack.sack[0], (at(1000), at(end)));
+    }
+}
+
+#[tokio::test]
+async fn a_full_queue_still_delivers_the_latest_gap_ack() {
+    let mut script = Script::with_capacity(1);
+    let (_stream, port, ours, theirs) = script.open().await;
+    let at = |offset: u32| theirs.wrapping_add(offset);
+    for offset in [1000, 2000, 3000] {
+        script
+            .send(port, at(offset), ours, ACK, &[], &[1; 1000])
+            .await;
+    }
+    for end in [2000, 4000] {
+        let (_, ack, _) = script.next().await;
+        assert_eq!(ack.ack, theirs);
+        assert_eq!(ack.sack[0], (at(1000), at(end)));
     }
 }
 

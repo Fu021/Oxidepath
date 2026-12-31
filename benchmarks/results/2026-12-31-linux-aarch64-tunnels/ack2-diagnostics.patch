@@ -1,0 +1,233 @@
+--- a/src/tunnel/ip_tcp/connection.rs
++++ b/src/tunnel/ip_tcp/connection.rs
+@@ -186,0 +187,14 @@
++    mode_for_test: u8,
++    rx_count: u64,
++    rx_acks: u64,
++    rx_early: u64,
++    gap_acks: u32,
++    rx_holes: u64,
++    rx_ooo: u64,
++    rx_dup: u64,
++    rx_fill: u64,
++    rx_blocked: u64,
++    rx_slow: u64,
++    rx_clock: Instant,
++    rx_sample: Instant,
++    rx_last: Instant,
+@@ -277,0 +292,33 @@
++            mode_for_test: match std::env::var("OXIDEPATH_TEST_TCP").as_deref() {
++                Ok("base") => 0,
++                Ok("gap") => 1,
++                Ok("ack2") => 2,
++                Ok("quick") => 3,
++                Ok("every") => 4,
++                Ok("first3") => 5,
++                Ok("active") => 6,
++                Ok("initial") => 7,
++                Ok("delay2") => 8,
++                Ok("ack8") => 9,
++                Ok("near") => 10,
++                Ok("first2") => 11,
++                Ok("near1") => 12,
++                Ok("split") => 13,
++                Ok("near4") => 14,
++                Ok("fresh") => 15,
++                Ok("once") => 16,
++                _ => 0,
++            },
++            rx_count: 0,
++            rx_acks: 0,
++            rx_early: 0,
++            gap_acks: 0,
++            rx_holes: 0,
++            rx_ooo: 0,
++            rx_dup: 0,
++            rx_fill: 0,
++            rx_blocked: 0,
++            rx_slow: 0,
++            rx_clock: now,
++            rx_sample: now,
++            rx_last: now,
+@@ -739,0 +787,9 @@
++        if !segment.payload.is_empty() {
++            self.rx_count += 1;
++            self.rx_ooo += u64::from(start > next);
++            self.rx_dup += u64::from(start < next);
++            self.rx_holes += u64::from(start > next && !self.received.has_gap());
++            self.rx_slow += u64::from(
++                now.saturating_duration_since(self.rx_last) >= Duration::from_millis(200),
++            );
++        }
+@@ -847 +903,8 @@
+-                self.timers.ack = Some(self.last_received + DELAYED_ACK);
++                self.timers.ack = Some(
++                    self.last_received
++                        + if self.mode_for_test == 8 {
++                            MS * 2
++                        } else {
++                            DELAYED_ACK
++                        },
++                );
+@@ -1339,0 +1403,92 @@
++    pub(super) fn test_rx(&self) -> (bool, u64) {
++        (self.received.has_gap(), self.receive_next)
++    }
++
++    pub(super) fn test_emit(
++        &mut self,
++        output: &tokio::sync::mpsc::Sender<Vec<u8>>,
++        before: (bool, u64),
++        now: Instant,
++    ) {
++        if self.state != State::Open {
++            return;
++        }
++        let gap = self.received.has_gap();
++        let changed = before.1 != self.receive_next;
++        if changed {
++            self.gap_acks = 0;
++        }
++        self.rx_fill += u64::from(before.0 && changed);
++        let gap_event = (gap || before.0 || self.duplicate.is_some()) && self.acknowledge;
++        let early_gap = gap_event && self.gap_acks < 3;
++        let in_order = self.unacknowledged > 0;
++        let after_pause = now.saturating_duration_since(self.rx_last) > Duration::from_millis(3);
++        let want = match self.mode_for_test {
++            1 => gap_event,
++            2 => self.acknowledge,
++            3 => early_gap || in_order && (self.rx_count <= 32 || after_pause),
++            4 => self.acknowledge || in_order,
++            5 => early_gap,
++            6 => early_gap || in_order && (self.unacknowledged >= 2 || after_pause),
++            7 => in_order && self.rx_count <= 32,
++            8 => early_gap,
++            9 => early_gap || self.unacknowledged >= 8,
++            10 => {
++                early_gap
++                    && self
++                        .received
++                        .gap_within(self.receive_next, 2 * self.mss as u64)
++            }
++            11 => gap_event && self.gap_acks < 2,
++            12 => early_gap && self.received.gap_within(self.receive_next, self.mss as u64),
++            13 => {
++                early_gap
++                    && (changed
++                        || self
++                            .received
++                            .gap_within(self.receive_next, 2 * self.mss as u64))
++            }
++            14 => {
++                early_gap
++                    && self
++                        .received
++                        .gap_within(self.receive_next, 4 * self.mss as u64)
++            }
++            15 => early_gap && gap,
++            16 => gap_event && self.gap_acks == 0,
++            _ => false,
++        };
++        if want {
++            if let Ok(permit) = output.try_reserve() {
++                if gap {
++                    self.gap_acks = self.gap_acks.saturating_add(1);
++                }
++                permit.send(self.transmit_ack(self.next));
++                self.rx_early += 1;
++            } else {
++                self.rx_blocked += 1;
++            }
++        }
++        if now.saturating_duration_since(self.rx_sample) >= Duration::from_millis(250) {
++            self.rx_sample = now;
++            eprintln!(
++                "rx_sample {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
++                self.mode_for_test,
++                now.saturating_duration_since(self.rx_clock).as_millis(),
++                self.rx_count,
++                self.receive_next,
++                self.rx_acks,
++                self.rx_early,
++                self.rx_ooo,
++                self.rx_dup,
++                self.rx_holes,
++                self.rx_fill,
++                self.rx_blocked,
++                self.rx_slow,
++                self.receive_window,
++                self.min_rtt.as_micros()
++            );
++        }
++        self.rx_last = now;
++    }
++
+@@ -1340,0 +1496 @@
++        self.rx_acks += 1;
+--- a/src/tunnel/ip_tcp.rs
++++ b/src/tunnel/ip_tcp.rs
+@@ -435 +435,6 @@
+-                        connection.on_segment(&segment, packet, Instant::now());
++                        let now = Instant::now();
++                        let before = connection.test_rx();
++                        connection.on_segment(&segment, packet, now);
++                        if !segment.payload.is_empty() {
++                            connection.test_emit(&self.output, before, now);
++                        }
+--- a/src/tunnel/ip_tcp/buffer.rs
++++ b/src/tunnel/ip_tcp/buffer.rs
+@@ -123,0 +124,5 @@
++    pub(super) fn gap_within(&self, next: u64, size: u64) -> bool {
++        self.waiting
++            .first_key_value()
++            .is_some_and(|(&left, _)| left <= next + size)
++    }
+--- a/benchmarks/bench_tunnel.py
++++ b/benchmarks/bench_tunnel.py
+@@ -5 +5 @@
+-链路就绪后先下载再上传，各持续固定秒数。需要 `ip`、`tc`、`nft` 和 compat 中锁定的 Tailscale、Headscale、ZeroTier。
++此诊断补丁只记录 Tailscale 下载，不能用作双向基准。需要 `ip`、`tc`、`nft` 和 compat 中锁定的 Tailscale、Headscale、ZeroTier。
+@@ -151 +151 @@
+-        for direction, offset in (("download", 0), ("upload", 2))
++        for direction, offset in (("download", 0),)
+@@ -184 +184 @@
+-    for mode, label in (("d", "download"), ("u", "upload")):
++    for mode, label in (("d", "download"),):
+@@ -296 +296,19 @@
+-                    return measure(run, pid, options, interfaces, path=peer.path, peer_pid=server.pid, link=(rtt, loss))
++                    offset = (directory / "proxy.log").stat().st_size
++                    result = measure(run, pid, options, interfaces, path=peer.path, peer_pid=server.pid, link=(rtt, loss))
++                    fields = "mode ms packets next acks early ooo dup holes fill blocked slow rwnd min_us".split()
++                    samples = []
++                    with (directory / "proxy.log").open("rb") as log:
++                        log.seek(offset)
++                        for line in log:
++                            items = line.split()
++                            if len(items) != 15 or items[0] != b"rx_sample":
++                                continue
++                            row = dict(zip(fields, map(int, items[1:]), strict=True))
++                            if samples and (row["ms"] < samples[-1]["ms"] or row["next"] < samples[-1]["next"]):
++                                samples = []
++                            samples.append(row)
++                    if os.environ["OXIDEPATH_TEST_TCP"] != "mihomo":
++                        if not samples:
++                            raise ValueError("missing RX statistics")
++                        result["rx"] = samples
++                    return result
+@@ -402 +420 @@
+-        fields = ["download_mbps", "upload_mbps", "idle_rss_mib", "peak_rss_mib"]
++        fields = ["download_mbps", "idle_rss_mib", "peak_rss_mib"]
+@@ -414 +432 @@
+-            for direction in ("download", "upload"):
++            for direction in ("download",):
+@@ -451 +469 @@
+-                               for key in ("download_mbps", "upload_mbps", "peak_rss_mib")) if rows else "—"
++                               for key in ("download_mbps", "peak_rss_mib")) if rows else "—"
+@@ -469 +487 @@
+-    parser.add_argument("--summarize", type=Path, metavar="FILE", help="print medians: download / upload Mbit/s / peak RSS MiB")
++    parser.add_argument("--summarize", type=Path, metavar="FILE", help="print medians: download Mbit/s / peak RSS MiB")
+@@ -519 +537 @@
+-        "machine": platform.machine(), "rounds": args.rounds, "seconds": args.seconds,
++        "diagnostic": "rx_download", "machine": platform.machine(), "rounds": args.rounds, "seconds": args.seconds,
+@@ -543,0 +562 @@
++                        env=os.environ | {"OXIDEPATH_TEST_TCP": name},

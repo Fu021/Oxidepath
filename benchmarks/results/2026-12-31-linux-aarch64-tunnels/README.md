@@ -19,6 +19,7 @@
 | Oxidepath | [aceaab9](https://github.com/Fu021/Oxidepath/actions/runs/52986722103) | `9fd13c0d420df2f83a28d0066d996d1dcab3dbdd871af78965261038f198a19d` |
 | Oxidepath | [f8fe8bd](https://github.com/Fu021/Oxidepath/actions/runs/52993548900) | `31c57c99cf1530490ca8d6781b7926d66aba281d09637ddfe0d82abce5189164` |
 | Oxidepath | [346d437](https://github.com/Fu021/Oxidepath/actions/runs/53011186617) | `b5d4d3c323fdcbdea31f44a0daf84a82bf9c8ad4c21bf033cefd7e2db24e9601` |
+| Oxidepath | [5cfd4d8](https://github.com/Fu021/Oxidepath/actions/runs/53022082495) | `adc4b221b9088b408a3dd9a91043143aeda1595a0b5637c66065d5214748fdd4` |
 
 ## Naive 与 Sudoku v2
 
@@ -305,7 +306,6 @@ python3 -B benchmarks/bench.py --scenario udp --udp-origin-process --reference-a
 # --seconds 5 --rounds 4 --udp-payload 1200 --udp-socks5-via socks5 --udp-rate 20000
 ```
 
-
 | 目标包/秒 | 程序 | 发送 Mbit/s | 按时收回 Mbit/s | RTT P50 ms | RTT P99 ms | 丢失 % | 每个按时回包 CPU 微秒 | 峰值 RSS MiB |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 10000 | baseline | 95.6 | 95.5 | 0.426 | 7.29 | 0.147 | 64.61 | 16.1 |
@@ -325,3 +325,32 @@ python3 -B benchmarks/bench.py --scenario udp --udp-origin-process --reference-a
 | 20000 | oxidepath | 174.2 | 148.9 | 6.335 | 19.672 | 14.402 | 46.96 | 18.3 |
 
 单跳目标为 30000 包/秒时，16 包批次的按时回包吞吐提高 30%，每个按时回包的 CPU 降低 18%。双跳目标为 20000 包/秒时吞吐提高 15%。两组各有四轮都快于单包，但仍落后于 meow-rs。在 10000 包/秒下，两种批量的吞吐接近，P99 从 7.29 升至 8.54 毫秒。高负载时发送端也无法维持目标速率，需结合实际发送量看丢失与时延。
+
+## 按缺口大小发送重复确认
+
+[第二次诊断构建](https://github.com/Fu021/Oxidepath/actions/runs/53016092181) 用 `346d437` 和[单向下载补丁](ack2-diagnostics.patch)，用 `git apply --unidiff-zero` 应用。ARM64 musl 可执行文件 SHA-256 为 `90ab0954395b703cc17d9214670a05503e060765c581f0a58baf82e5c06b4059`。各候选由同一程序按参数名选择。保留系统分段卸载的测量与逐包丢失分别使用下面两组命令。
+
+```sh
+python3 -B benchmarks/bench_tunnel.py "mihomo=$mihomo" "base=$diagnostic" "near=$diagnostic" "split=$diagnostic" \
+  --networks tailscale --body random --diagnostics --links 170:0.5 --netem-seed 20261231 --seconds 22 --rounds 5
+python3 -B benchmarks/bench_tunnel.py "mihomo=$mihomo" "base=$diagnostic" "first3=$diagnostic" "near=$diagnostic" \
+  "first2=$diagnostic" "split=$diagnostic" --networks tailscale --body random --diagnostics --links 170:0.5 \
+  --netem-seed 20261231 --seconds 22 --rounds 3 --segment-before-netem
+```
+
+`base` 是原有的批量确认。`first2` 和 `first3` 对每处缺口分别提前发出最多 2 次和 3 次确认。`near` 只在最近缺口不超过两段最大报文长度时提前发出最多 3 次确认。`split` 还在填补缺口、连续接收位置前移时发出确认。下表为各组中位数，配对吞吐取同轮相对 `base` 的几何平均。重复段按起始序号与已收数据重叠统计，停顿为连续两个有载荷报文相隔至少 200 ms。诊断计数取末次采样，mihomo 未加计数器。
+
+| 分段方式 | 程序 | 下载 Mbit/s | 配对吞吐 | 提前确认 | 重复段 | 停顿 | 空闲 / 峰值 MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [系统默认](ack2-gso.jsonl) | mihomo | 10.73 | 116.7% | — | — | — | 49.2 / 91.4 |
+| 系统默认 | base | 8.05 | 100% | 0 | 5 | 1 | 25.3 / 30.7 |
+| 系统默认 | near | 12.97 | 131.2% | 46 | 4 | 1 | 25.3 / 30.2 |
+| 系统默认 | split | 12.95 | 132.4% | 123 | 1 | 3 | 25.2 / 31.7 |
+| [逐包](ack2-loss.jsonl) | mihomo | 1.88 | 83.4% | — | — | — | 49.3 / 54.8 |
+| 逐包 | base | 2.19 | 100% | 0 | 18 | 8 | 25.3 / 28.1 |
+| 逐包 | first3 | 1.43 | 84.2% | 72 | 2 | 1 | 25.3 / 26.2 |
+| 逐包 | near | 2.44 | 111.9% | 69 | 2 | 1 | 25.3 / 27.2 |
+| 逐包 | first2 | 1.25 | 80.0% | 46 | 2 | 2 | 25.3 / 26.0 |
+| 逐包 | split | 2.28 | 109.9% | 78 | 2 | 1 | 25.2 / 27.6 |
+
+选择 `near` 做双向复测。它在逐包三轮及系统默认五轮中的四轮快于 `base`，同时比 `split` 少发额外确认。默认分段最后一轮从 5.82 降到 5.37 Mbit/s。相同种子下，各模式实际产生的包数、聚合长度和丢包位置仍有差别。这一组仅用于筛选方案。
