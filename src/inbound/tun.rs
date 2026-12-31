@@ -35,6 +35,7 @@ use crate::{
 mod android;
 #[cfg(any(target_os = "android", target_os = "macos", target_os = "linux"))]
 mod descriptor;
+mod loopback;
 mod networks;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod notifications;
@@ -175,7 +176,9 @@ pub(crate) struct RawTun {
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-struct PortExclusions {
+struct RouteSelectors {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    loopback_address: Vec<IpAddr>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     exclude_src_port: Vec<u16>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -194,10 +197,8 @@ pub(crate) struct Extra {
     gso: bool,
     #[serde(skip_serializing_if = "is_zero")]
     gso_max_size: u32,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    loopback_address: Vec<IpAddr>,
     #[serde(flatten)]
-    ports: PortExclusions,
+    selectors: RouteSelectors,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     include_android_user: Vec<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -232,8 +233,7 @@ impl Default for Extra {
         Self {
             gso: false,
             gso_max_size: 0,
-            loopback_address: Vec::new(),
-            ports: PortExclusions::default(),
+            selectors: RouteSelectors::default(),
             include_android_user: Vec::new(),
             include_package: Vec::new(),
             exclude_package: Vec::new(),
@@ -273,7 +273,6 @@ impl Extra {
         set!(
             gso,
             gso_max_size,
-            loopback_address,
             include_android_user,
             include_package,
             exclude_package,
@@ -288,6 +287,9 @@ impl Extra {
             sendmsgx,
             processors_per_channel
         );
+        if let Some(addresses) = patch.loopback_address {
+            self.selectors.loopback_address = addresses;
+        }
         *self = std::mem::take(self).sorted();
     }
 }
@@ -403,6 +405,8 @@ pub(crate) struct RawNamedTun {
     #[serde(deserialize_with = "one_or_many")]
     exclude_uid_range: Vec<String>,
     #[serde(deserialize_with = "one_or_many")]
+    loopback_address: Vec<IpAddr>,
+    #[serde(deserialize_with = "one_or_many")]
     exclude_src_port: Vec<u16>,
     #[serde(deserialize_with = "one_or_many")]
     exclude_src_port_range: Vec<String>,
@@ -514,18 +518,18 @@ impl Config {
     }
 
     /// 运行中的顶层 TUN 仅在其他设备参数变化时重建。固定版的设备比较不含
-    /// 端口排除列表，单改它们时内核选路和控制器均沿用设备已经应用的列表。
+    /// 端口排除和回环地址列表，单改它们时内核选路和控制器均沿用设备已应用的列表。
     pub(crate) fn for_reload(&mut self, has_resolver: bool, active: Option<&Self>) -> Self {
         let mut next = self.for_device(has_resolver);
         if let Some(current) = active
             && self.enable
-            && self.extra.ports != current.extra.ports
+            && self.extra.selectors != current.extra.selectors
         {
-            next.extra.ports.clone_from(&current.extra.ports);
+            next.extra.selectors.clone_from(&current.extra.selectors);
             if next == *current {
-                self.extra.ports.clone_from(&current.extra.ports);
+                self.extra.selectors.clone_from(&current.extra.selectors);
             } else {
-                next.extra.ports.clone_from(&self.extra.ports);
+                next.extra.selectors.clone_from(&self.extra.selectors);
             }
         }
         next
@@ -1018,8 +1022,8 @@ impl RawTun {
             extra: Extra {
                 gso: self.gso,
                 gso_max_size: self.gso_max_size,
-                loopback_address: self.loopback_address,
-                ports: PortExclusions {
+                selectors: RouteSelectors {
+                    loopback_address: self.loopback_address,
                     exclude_src_port: self.exclude_src_port,
                     exclude_src_port_range: self.exclude_src_port_range,
                     exclude_dst_port: self.exclude_dst_port,
@@ -1104,7 +1108,8 @@ impl RawNamedTun {
             uid_exclusions,
             routes,
             extra: Extra {
-                ports: PortExclusions {
+                selectors: RouteSelectors {
+                    loopback_address: self.loopback_address,
                     exclude_src_port: self.exclude_src_port,
                     exclude_src_port_range: self.exclude_src_port_range,
                     exclude_dst_port: self.exclude_dst_port,
@@ -1148,6 +1153,7 @@ pub(crate) struct Bound {
     tcp: TcpListener,
     mtu: usize,
     drop_empty_udp: bool,
+    loopback_addresses: Box<[IpAddr]>,
     dns_targets: Arc<[SocketAddr]>,
     address: String,
 }
@@ -1301,6 +1307,12 @@ pub(crate) fn bind(
         tcp: tcp.ok_or_else(|| io::Error::other("missing TUN TCP listener"))?,
         mtu: usize::from(mtu),
         drop_empty_udp: config.stack == StackMode::System,
+        loopback_addresses: config
+            .extra
+            .selectors
+            .loopback_address
+            .clone()
+            .into_boxed_slice(),
         dns_targets,
         address,
     })
@@ -1324,6 +1336,25 @@ fn without_unsupported_sets(config: &Config, backend: Option<redirect::Backend>)
 
 impl RelayStream for TcpStream {}
 
+async fn write_device(device: &AsyncDevice, packet: &[u8]) -> io::Result<()> {
+    match device.send(packet).await {
+        Ok(size) if size == packet.len() => Ok(()),
+        Ok(_) => Err(io::ErrorKind::WriteZero.into()),
+        // Wintun has no room while the system does not fetch the packets. Dropping one is
+        // what a slow network does as well.
+        Err(error)
+            if cfg!(windows)
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) async fn serve(
     bound: Bound,
     runtime: Arc<Runtime>,
@@ -1341,26 +1372,21 @@ pub(crate) async fn serve(
             if size == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            input.send(buffer[..size].to_vec()).await?;
+            let packet = &mut buffer[..size];
+            if !bound.loopback_addresses.is_empty()
+                && loopback::reflect(packet, &bound.loopback_addresses)
+            {
+                write_device(&device, packet).await?;
+            } else {
+                input.send(packet.to_vec()).await?;
+            }
         }
     });
     let device = Arc::clone(&bound.device);
     tasks.spawn(async move {
         while let Some(packet) = output.next().await {
             let packet = packet?;
-            match device.send(&packet).await {
-                Ok(size) if size == packet.len() => {}
-                Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
-                // Wintun has no room while the system does not fetch the packets. Dropping one is
-                // what a slow network does as well.
-                Err(error)
-                    if cfg!(windows)
-                        && matches!(
-                            error.kind(),
-                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                        ) => {}
-                Err(error) => return Err(error),
-            }
+            write_device(&device, &packet).await?;
         }
         Err(io::ErrorKind::BrokenPipe.into())
     });

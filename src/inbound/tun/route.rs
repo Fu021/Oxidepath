@@ -36,7 +36,7 @@ fn parse_port_range(text: &str) -> io::Result<(u16, u16)> {
 }
 
 pub(super) fn validate_port_ranges(config: &Config) -> io::Result<()> {
-    let ports = &config.extra.ports;
+    let ports = &config.extra.selectors;
     for range in ports
         .exclude_src_port_range
         .iter()
@@ -48,7 +48,7 @@ pub(super) fn validate_port_ranges(config: &Config) -> io::Result<()> {
 }
 
 fn port_filters(config: &Config) -> io::Result<Vec<PortRange>> {
-    let ports = &config.extra.ports;
+    let ports = &config.extra.selectors;
     let mut filters = Vec::new();
     for (singles, ranges, source) in [
         (&ports.exclude_src_port, &ports.exclude_src_port_range, true),

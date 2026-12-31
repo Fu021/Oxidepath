@@ -479,6 +479,59 @@ fn route_filters(script: &mut String, config: &Config, table: &str, family: &str
     }
 }
 
+/// Packets for loopback addresses must reach the TUN, even with automatic redirection enabled.
+/// In mark mode TCP needs a route mark as well as an exception to the listener redirection.
+fn tcp_redirects(script: &mut String, config: &Config, name: &str, port: u16) -> Vec<String> {
+    let addresses = &config.extra.selectors.loopback_address;
+    let redirect = format!("meta l4proto tcp redirect to :{port}");
+    if addresses.is_empty() {
+        return vec![redirect];
+    }
+    let marked = config.mark_mode();
+    if marked {
+        writeln!(script, "add chain inet {name} output_route {{ type route hook output priority mangle; policy accept; }}").unwrap();
+        writeln!(script, "add chain inet {name} prerouting_filter {{ type filter hook prerouting priority dstnat + 1; policy accept; }}").unwrap();
+    }
+    let mut rules = Vec::new();
+    for (family, protocol, enabled) in [
+        ("ip", "ipv4", !config.ipv4.is_empty()),
+        ("ip6", "ipv6", !config.ipv6.is_empty()),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let elements = addresses
+            .iter()
+            .filter(|address| address.is_ipv4() == (family == "ip"))
+            .collect::<std::collections::BTreeSet<_>>();
+        if elements.is_empty() {
+            rules.push(format!("meta nfproto {protocol} {redirect}"));
+            continue;
+        }
+        let elements = elements
+            .into_iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let set = format!("loopback_{family}");
+        writeln!(script, "add set inet {name} {set} {{ type {protocol}_addr; flags constant; elements = {{ {elements} }}; }}").unwrap();
+        rules.push(format!("{family} daddr != @{set} {redirect}"));
+        if marked {
+            let mark = config.input_mark();
+            let selector = format!(
+                "meta l4proto tcp meta mark != {mark} {family} daddr @{set} meta mark set {mark}"
+            );
+            writeln!(
+                script,
+                "add rule inet {name} output_route {selector} ct mark set meta mark"
+            )
+            .unwrap();
+            writeln!(script, "add rule inet {name} prerouting_filter {selector}").unwrap();
+        }
+    }
+    rules
+}
+
 fn marked_ruleset(
     config: &Config,
     device: &str,
@@ -498,6 +551,7 @@ fn marked_ruleset(
          add chain inet {name} prerouting_udp_icmp {{ type filter hook prerouting priority dstnat + 2; policy accept; }}\n"
     );
     let ipv6 = !config.ipv6.is_empty();
+    let redirects = tcp_redirects(&mut script, config, name, port);
     for set in sets {
         set.write(&mut script, name, ipv6, &set.sources, true);
     }
@@ -581,7 +635,9 @@ fn marked_ruleset(
         }
         if chain != "output_udp_icmp" {
             writeln!(script, "{rule} tcp option mptcp exists drop").unwrap();
-            writeln!(script, "{rule} meta l4proto tcp redirect to :{port}").unwrap();
+            for redirect in &redirects {
+                writeln!(script, "{rule} {redirect}").unwrap();
+            }
         }
         if chain != "output" {
             writeln!(
@@ -601,9 +657,16 @@ fn ruleset(config: &Config, device: &str, port: u16, name: &str, local: &[IpNet]
         "create table inet {name}\n\
          add chain inet {name} output {{ type nat hook output priority mangle; policy accept; }}\n\
          add chain inet {name} prerouting {{ type nat hook prerouting priority dstnat + 1; policy accept; }}\n\
-         add rule inet {name} output oifname {device} meta l4proto tcp redirect to :{port}\n\
          add rule inet {name} prerouting iifname {device} return\n"
     );
+    let redirects = tcp_redirects(&mut script, config, name, port);
+    for redirect in &redirects {
+        writeln!(
+            script,
+            "add rule inet {name} output oifname {device} {redirect}"
+        )
+        .unwrap();
+    }
     interface_filters(&mut script, name, config);
     let prerouting = format!("add rule inet {name} prerouting");
     if !ipv6 {
@@ -627,7 +690,9 @@ fn ruleset(config: &Config, device: &str, port: u16, name: &str, local: &[IpNet]
         writeln!(script, "{prerouting} {family} daddr @local_{family} return").unwrap();
     }
     writeln!(script, "{prerouting} tcp option mptcp exists drop").unwrap();
-    writeln!(script, "{prerouting} meta l4proto tcp redirect to :{port}").unwrap();
+    for redirect in &redirects {
+        writeln!(script, "{prerouting} {redirect}").unwrap();
+    }
     script
 }
 

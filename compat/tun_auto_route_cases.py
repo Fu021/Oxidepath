@@ -857,6 +857,95 @@ def forwarded_echo(namespace, target, port, protocol):
     ], timeout=8, text=True).strip()
 
 
+def loopback_tcp(target):
+    """The caller and listener live on the same host. Both must see the configured address."""
+    family = socket.AF_INET6 if ":" in target else socket.AF_INET
+    with socket.socket(family) as listener, socket.socket(family) as client:
+        listener.settimeout(3)
+        client.settimeout(3)
+        listener.bind(("::" if family == socket.AF_INET6 else "0.0.0.0", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        client.connect((target, port))
+        conn, peer = listener.accept()
+        with conn:
+            conn.settimeout(3)
+            client.sendall(b"hello")
+            client.shutdown(socket.SHUT_WR)
+            with conn.makefile("rb") as incoming:
+                data = incoming.read()
+            conn.sendall(data + b"-reply")
+            conn.shutdown(socket.SHUT_WR)
+            with client.makefile("rb") as response:
+                return [peer[0], peer[1] == client.getsockname()[1], response.read().decode()]
+
+
+def loopback_cases(binary, settings, mixed, controller):
+    import run
+
+    result = {}
+    with network(lan_return=True) as (port, port6), forwarded_client() as namespace:
+        for variant in ("gvisor", "mixed", "system", "mips", "named", "v4", "v6", "nft", "nft-v4", "mark", "mark-v6", "iptables"):
+            mode, _, partial = variant.partition("-")
+            stack = variant if variant in ("gvisor", "mixed", "system", "mips") else "gvisor"
+            addresses = {"v4": [IPV4], "v6": [IPV6]}.get(partial or mode, [IPV4, IPV6])
+            tun = settings["tun"] | {
+                "stack": stack, "auto-route": True, "auto-detect-interface": True,
+                "loopback-address": addresses, "auto-redirect": mode in ("nft", "mark", "iptables"),
+            }
+            config = settings | {"tun": tun}
+            if variant == "named":
+                config = settings | {"tun": {"enable": False}, "listeners": [tun | {
+                    "name": "Loopback", "type": "tun", "inet4-address": ["198.18.0.1/30"],
+                    "inet6-address": ["fdfe:dcba:9876::1/126"],
+                }]}
+            if mode == "mark":
+                tun["route-address-set"] = ["include"]
+                config["rule-providers"] = {"include": {
+                    "type": "inline", "behavior": "ipcidr", "payload": [f"{IPV4}/32", f"{IPV6}/128"],
+                }}
+            existing = nft_tables()
+            environment = {"DISABLE_NFTABLES": "1"} if variant == "iptables" else {}
+            with run.running_service(binary, json.dumps(config), mixed, environment=environment):
+                wait_for_controller(controller)
+                if variant == "iptables":
+                    wait_for_iptables()
+                elif mode in ("nft", "mark"):
+                    wait_for_redirect_table(existing)
+                else:
+                    wait_for_routes(2022, 9000)
+                for family, target, service in ((4, IPV4, port), (6, IPV6, port6)):
+                    key = f"loopback-{variant}-ipv{family}-"
+                    if target in addresses and variant != "iptables":
+                        result[key + "tcp"] = loopback_tcp(target)
+                        if variant in ("gvisor", "nft", "mark"):
+                            result[key + "forward"] = json.loads(subprocess.check_output([
+                                *namespace, sys.executable, "-B", str(Path(__file__).resolve()), "--loopback", target,
+                            ], timeout=10, text=True))
+                    else:
+                        result[key + "tcp"] = echo(target, service, "tcp")
+                    result[key + "udp"] = echo(target, service, "udp")
+                if variant == "gvisor":
+                    response = request(controller, "/configs", "PATCH", value={"tun": {"enable": True, "loopback-address": []}})
+                    assert response["status"] == 204, response
+                    active = request(controller, "/configs")["body"]["tun"]
+                    result["loopback-patch-config"] = active.get("loopback-address", [])
+                    result["loopback-patch-tcp"] = loopback_tcp(IPV4)
+                    for stage, mtu in (("only", 0), ("rebuild", 1400)):
+                        updated = tun | {"loopback-address": [], "mtu": mtu}
+                        response = update(controller, payload=json.dumps(settings | {"tun": updated}))
+                        assert response["status"] == 204, response
+                        wait_for_routes(2022, 9000)
+                        active = request(controller, "/configs")["body"]["tun"]
+                        result["loopback-" + stage + "-config"] = active.get("loopback-address", [])
+                        result["loopback-" + stage + "-tcp"] = (
+                            loopback_tcp(IPV4) if stage == "only" else echo(IPV4, port, "tcp")
+                        )
+            if mode in ("nft", "mark"):
+                result["loopback-" + variant + "-cleanup"] = nft_tables() == existing
+    return result
+
+
 def descriptor_cases(binary, settings, mixed, controller, *, reopen=False):
     """Host-owned TUN with a different name, addresses, MTU and a policy for forwarded traffic."""
     import fcntl
@@ -1228,6 +1317,7 @@ def run_cases(binary, *, restore=False):
         result["unrelated-routes-preserved"] = routing(100, 100) == unrelated_routes
     result.update(port_filter_cases(binary, settings, mixed, controller))
     result.update(descriptor_cases(binary, settings, mixed, controller))
+    result.update(loopback_cases(binary, settings, mixed, controller))
     result.update(auto_redirect_cases(binary, settings, mixed, controller))
     result.update(auto_redirect_mark_cases(binary, settings, mixed, controller))
     result.update(combined_route_cases(binary, settings, mixed, controller))
@@ -1243,6 +1333,8 @@ if __name__ == "__main__":
         origin()
     elif sys.argv[1] == "--redirect-client":
         redirect_tcp_client(sys.argv[2], int(sys.argv[3]))
+    elif sys.argv[1] == "--loopback":
+        print(json.dumps(loopback_tcp(sys.argv[2])))
     elif sys.argv[1] == "--echo":
         print(echo(sys.argv[2], int(sys.argv[3]), sys.argv[4]))
     elif sys.argv[1] == "--redirect-dns":

@@ -479,7 +479,9 @@ tun:
 
 源端口、目标端口和 UID 排除在同一优先级生效，任意一项匹配就跳过后续的接口筛选。端口排除只影响策略路由。`auto-redirect` 的防火墙规则仍可能接管连接，启用规则集标记路由时也不会安装端口排除规则。旧内核需要支持端口范围选择器。
 
-**仅增删顶层端口列表时，重载后仍沿用原列表。** 这与固定版 mihomo 一致。请先停用 TUN，再加载包含新端口列表的完整配置并启用，或在重建设备时应用。可通过 `GET /configs`、`ip -4 rule` 和 `ip -6 rule` 核对生效结果。
+在顶层或命名 TUN 中指定 `loopback-address: ["192.0.2.2", "2001:db8::2"]`，可以用这些地址访问发起连接的主机上的 TCP 服务。监听端应绑定实际接口地址或通配地址。局域网设备经路由器访问时，服务应开在该设备上，服务看到的对端地址为匹配的回环地址。UDP 保持正常转发。nftables 自动重定向会把这些 TCP 连接留给 TUN，iptables 自动重定向仍会把连接转给本机代理。
+
+**仅增删顶层端口或回环地址列表时，重载后仍沿用原列表。** 这与固定版 mihomo 一致。请先停用 TUN，再加载包含新列表的完整配置并启用，或在重建设备时应用。可通过 `GET /configs`、`ip -4 rule` 和 `ip -6 rule` 核对生效结果。
 
 控制器可以在 TUN 关闭时保存 UID 范围。启用前请确认范围有效，空字符串或倒序区间会阻止启动。分步修改后可用 `GET /configs` 核对当前内容。
 
@@ -493,7 +495,7 @@ tun:
 
 启用自动路由时，Linux 的 `dns-mode` 默认为 `hijack`，把转发来的 DNS 查询改投 TUN。设为 `native` 或 `disabled` 时不安装这些改投规则。除 `disabled` 外，当内置解析器启用且存在 `resolvectl` 时，还会把 systemd-resolved 的默认解析指向 TUN，退出时还原。`disabled` 不会关闭已进入 TUN 的报文所匹配的 `dns-hijack`。
 
-顶层 `tun` 与 mihomo 一致，不读取 `inet4-address`：TUN 的 IPv4 地址取 `dns.fake-ip-range` 首个地址的 `/30`，IPv6 地址使用 `inet6-address`（默认 `fdfe:dcba:9876::1/126`）。关闭顶层 `ipv6` 或系统没有配置全局单播 IPv6 地址时，不分配 TUN IPv6 地址，也不启用 IPv6 fake-IP。检测时计入唯一本地地址（ULA）和已停用网卡保留的地址，排除 IPv4 映射地址、回环和链路本地地址。读取接口列表失败时仍允许 IPv6。环境变量 `SKIP_SYSTEM_IPV6_CHECK=1` 可跳过系统探测。需要自定义 IPv4 地址时使用命名 TUN 监听器。`gso`、`loopback-address`、`include-package`、`udp-timeout`、`congestion-controller`、`recvmsgx` 等选项按 mihomo 的类型校验并在 `GET /configs` 中回显，在 Linux 上不改变转发。
+顶层 `tun` 与 mihomo 一致，不读取 `inet4-address`：TUN 的 IPv4 地址取 `dns.fake-ip-range` 首个地址的 `/30`，IPv6 地址使用 `inet6-address`（默认 `fdfe:dcba:9876::1/126`）。关闭顶层 `ipv6` 或系统没有配置全局单播 IPv6 地址时，不分配 TUN IPv6 地址，也不启用 IPv6 fake-IP。检测时计入唯一本地地址（ULA）和已停用网卡保留的地址，排除 IPv4 映射地址、回环和链路本地地址。读取接口列表失败时仍允许 IPv6。环境变量 `SKIP_SYSTEM_IPV6_CHECK=1` 可跳过系统探测。需要自定义 IPv4 地址时使用命名 TUN 监听器。`gso`、`include-package`、`udp-timeout`、`congestion-controller`、`recvmsgx` 等选项按 mihomo 的类型校验并在 `GET /configs` 中回显，在 Linux 上不改变转发。
 
 出口探测从主路由表选取接口，并在路由变化后更新新建连接的出口。重载、关闭 TUN 和正常退出会清理本进程安装的路由和策略规则。进程被强制终止时规则会遗留，下次以 `auto-route` 启动会先清除规则优先级区间（默认 `9000` 至 `9010`）内 IPv4 和 IPv6 的全部规则，`auto-redirect` 遗留的 nftables 表也会一并删除，再重新安装。与 mihomo 相同，这一区间内由其他程序添加的规则也会被删除，请避免占用。
 
