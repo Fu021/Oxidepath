@@ -288,6 +288,15 @@ async fn a_gap_is_reported_and_filled_once() {
 
 #[tokio::test]
 async fn only_the_missing_segment_is_sent_again() {
+    retransmit_gap(1000).await;
+}
+
+#[tokio::test]
+async fn partial_ack_only_retransmits_the_unacknowledged_tail() {
+    retransmit_gap(1300).await;
+}
+
+async fn retransmit_gap(acknowledged_bytes: usize) {
     let mut script = Script::new();
     let (mut stream, port, ours, theirs) = script.open().await;
     let bytes = data(6, 5000);
@@ -297,18 +306,18 @@ async fn only_the_missing_segment_is_sent_again() {
         assert_eq!(segment.seq, ours.wrapping_add(index * 1000));
         assert_eq!(payload, bytes[index as usize * 1000..][..1000]);
     }
-    // Segments 0, 2, 3 and 4 arrived.
+    // Segments 0, 2, 3 and 4 arrived, optionally with a prefix of segment 1.
     let (from, to) = (ours.wrapping_add(2000), ours.wrapping_add(5000));
     let mut sack = vec![1, 1, 5, 10];
     sack.extend_from_slice(&from.to_be_bytes());
     sack.extend_from_slice(&to.to_be_bytes());
-    let acknowledged = ours.wrapping_add(1000);
+    let acknowledged = ours.wrapping_add(acknowledged_bytes as u32);
     script
         .send(port, theirs, acknowledged, ACK, &sack, &[])
         .await;
     let (_, again, payload) = script.next().await;
     assert_eq!(again.seq, acknowledged);
-    assert_eq!(payload, bytes[1000..2000]);
+    assert_eq!(payload, bytes[acknowledged_bytes..2000]);
     script.send(port, theirs, to, ACK, &[], &[]).await;
     // Nothing else is outstanding, so the next packet is the end.
     stream.shutdown().await.unwrap();

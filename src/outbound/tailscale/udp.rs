@@ -52,7 +52,14 @@ impl Udp {
             });
         }
         let sockets = [false, true].map(|ipv6| {
-            let bind = || egress::udp_single_stack(ipv6, 0, dial.dialing.socket_options());
+            let bind = || {
+                let io = egress::udp_single_stack(ipv6, 0, dial.dialing.socket_options())?;
+                // Leave room for a burst of GRO datagrams while the tunnel drains its queue.
+                // Linux can cap this request or leave the existing size unchanged.
+                #[cfg(target_os = "linux")]
+                let _ = socket2::SockRef::from(&io).set_recv_buffer_size(4 << 20);
+                Ok(io)
+            };
             let socket = Socket::open(bind, ipv6).ok()?;
             let socket = Arc::new(socket);
             let task = tokio::spawn(read(Arc::clone(&socket), inbound.clone()));

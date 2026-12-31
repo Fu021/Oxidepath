@@ -39,7 +39,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `listener/sing_vless/`、`listener/trojan/`、`transport/vless/encryption/` | `inbound/vless.rs`、`inbound/trojan.rs`，VLESS 出入站共用 `tunnel/vless_encryption.rs` 与 `tunnel/vision.rs` |
 | `listener/sing_vmess/`、`listener/sing_shadowsocks/` | `inbound/vmess.rs`（握手在 `tunnel/vmess.rs`）、`inbound/shadowsocks.rs`。VMess 与 VLESS 共用 `inbound/v2ray_mux.rs`。 |
 | `sing-shadowsocks` 与 `sing-shadowsocks2` 的传统方法 | `tunnel/shadowaead.rs` 负责传统 AEAD、流加密和 `none` 的流与数据报，出入站共用。`tunnel/shadowaead/methods.rs` 列出方法并封装各原语，`aez.rs` 和 `lea.rs` 分别实现 AEZ v5 与 LEA。AEAD-2022 由 `vendor/shadowsocks/` 和 `vendor/shadowsocks-crypto/` 处理。 |
-| `adapter/outbound/tailscale.go` | `outbound/tailscale/node.rs` 处理控制面更新、直连与中继选择。每轮最多处理 32 个已排队的包，复用原来的封装缓冲。Linux 直连套接字用 `outbound/tailscale/udp/offload.rs` 处理 UDP 分段与合并，分段发送失败时从队首按原始包边界重试。`outbound/tailscale/doh.rs` 按尾网快照整理已知解析器、HTTPS 优先级和普通 DNS 延迟，同一解析器的不同域名共用 HTTP 会话。控制面更新时，仅在节点密钥、本地地址、尾网路由、解析器及分域选择均未改变时沿用原会话。名称与地址记录始终来自新快照。 |
+| `adapter/outbound/tailscale.go` | `outbound/tailscale/node.rs` 处理控制面更新、直连与中继选择。每轮最多处理 32 个已排队的包，复用原来的封装缓冲。Linux 直连套接字用 `outbound/tailscale/udp/offload.rs` 处理 UDP 分段与合并，分段发送失败时从队首按原始包边界重试。Linux Tailscale 直连 UDP 请求 4 MiB 接收缓冲区，系统可按内核上限缩小。为接住批量到达的包，Linux Tailscale 的每地址输入队列允许 4,096 包，按需分配。其他平台与其他隧道仍为 1,024 包。`outbound/tailscale/doh.rs` 按尾网快照整理已知解析器、HTTPS 优先级和普通 DNS 延迟，同一解析器的不同域名共用 HTTP 会话。控制面更新时，仅在节点密钥、本地地址、尾网路由、解析器及分域选择均未改变时沿用原会话。名称与地址记录始终来自新快照。 |
 | `adapter/outbound/wireguard.go` | `outbound/wireguard.rs` 管理对端、路由和会话，`tunnel/ip_device.rs` 把 IP 包分给 `tunnel/ip_tcp/` 的 TCP 引擎和 smoltcp 的 UDP 套接字 |
 | `adapter/outbound/hysteria.go`、`transport/hysteria/` | `outbound/hysteria.rs`、`tunnel/hysteria.rs` 与 `tunnel/hysteria/` |
 | `listener/tuic/`、`transport/tuic/` | `inbound/tuic.rs`、`tunnel/tuic/`，与 Hysteria2 共用 `inbound/quic.rs` |
@@ -101,7 +101,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 握手完成后可能同时收到整批 UDP 回包。外层直连 UDP 套接字请求 7 MiB 收发缓冲区。WireGuard 为每个内层 UDP 套接字设置 128 个接收槽，接收数据区按 `128 × min(mtu, 1408)` 字节分配，默认每个地址族 176 KiB。共享 `tunnel/ip_device.rs` 的其他协议仍使用原有缓冲区大小。虚拟接口按设备声明的批次上限交给 `tokio-smoltcp`，避免收满一批时额外消费下一批的首包。
 
-隧道内的 TCP 不经过 smoltcp。smoltcp 的收发窗口固定，没有拥塞控制，丢包后重发整个窗口，时延较高时吞吐很低。`tunnel/ip_tcp/` 只处理主动发起的连接，每个地址由一个任务管理定时器，隧道能接收下一个包时才向连接取一段数据，中间不排队。`connection.rs` 负责序号、SACK、RACK-TLP 判丢、虚假超时恢复和接收窗口调节，`congestion.rs` 与 `bbr3.rs` 实现 CUBIC、Reno 和 BBRv3，`bbr` 与 QUIC 协议共用 `tunnel/bbr.rs`。收到的数据留在原来的报文中，直到程序读走，缓冲区随实际数据增减。
+隧道内的 TCP 不经过 smoltcp。smoltcp 的收发窗口固定，没有拥塞控制，丢包后重发整个窗口，时延较高时吞吐很低。`tunnel/ip_tcp/` 只处理主动发起的连接，每个地址由一个任务管理定时器，隧道能接收下一个包时才向连接取一段数据，中间不排队。`connection.rs` 负责序号、SACK、RACK-TLP 判丢、虚假超时恢复和接收窗口调节，`congestion.rs` 与 `bbr3.rs` 实现 CUBIC、Reno 和 BBRv3，`bbr` 与 QUIC 协议共用 `tunnel/bbr.rs`。按序确认时，RACK 优先检查队首，有部分确认时按报文末端判断未确认的剩余范围。收到的数据留在原来的报文中，直到程序读走，缓冲区随实际数据增减。
 
 `vendor/boringtun/` 来自 `boringtun 0.7.1`，上游提交为 `051c9d47dc9c5cb36e461b7d36dcd673820dc98b`，crate 的 SHA-256 为 `15dd6a8a89cbe8997f37ca0cf035e6ea4d64cd2ecea4aed83ffb9f99f7126939`。仓库通过 Cargo 路径补丁构建 Rust 库，保留上游许可证。新增的 `Tunn::defer_handshake_confirmation` 让调用方在分配计数器前选择确认内容，默认仍由 BoringTun 自动封装空包。发布到 crates.io 前需使用提供该接口的可发布依赖。
 

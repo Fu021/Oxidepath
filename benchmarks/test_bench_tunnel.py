@@ -95,6 +95,10 @@ class TunnelMeasurementTests(unittest.TestCase):
         self.assertEqual(result["idle_rss_mib"], 22)
         self.assertEqual(result["peak_rss_mib"], 68)
         self.assertEqual(result["settled_rss_mib"], 31)
+        self.assertEqual(result["download_diagnostics"]["rss_mib"], 25)
+        self.assertEqual(result["download_diagnostics"]["peak_rss_mib"], 63)
+        self.assertEqual(result["upload_diagnostics"]["rss_mib"], 29)
+        self.assertEqual(result["upload_diagnostics"]["peak_rss_mib"], 67)
         self.assertEqual(result["cpu_seconds"], 8)
         self.assertEqual(result["download_diagnostics"]["udp"], {"edge_RcvbufErrors": 4})
         self.assertEqual(result["upload_diagnostics"]["udp"], {"edge_RcvbufErrors": 2})
@@ -165,6 +169,18 @@ class TunnelSummaryTests(unittest.TestCase):
                 row[direction + "_diagnostics"]["udp"] = {
                     f"{ns}_{field}": 0 for ns in ("peer", "edge") for field in bench.UDP_FIELDS}
         bench.check_complete(self.header, self.rows, links=links)
+        self.header["direction_rss"] = True
+        with self.assertRaises(ValueError):
+            bench.check_complete(self.header, self.rows, links=links)
+        for row in self.rows:
+            for direction in ("download", "upload"):
+                row[direction + "_diagnostics"].update(rss_mib=7, peak_rss_mib=8)
+        bench.check_complete(self.header, self.rows, links=links)
+        for rss, peak in ((None, 8), (8, 7), (9, 10), (7, float("nan"))):
+            self.rows[0]["download_diagnostics"].update(rss_mib=rss, peak_rss_mib=peak)
+            with self.assertRaises(ValueError):
+                bench.check_complete(self.header, self.rows, links=links)
+        self.rows[0]["download_diagnostics"].update(rss_mib=7, peak_rss_mib=8)
         for value in (-1, None, float("nan")):
             self.rows[0]["download_diagnostics"]["netem"]["up0_packets"] = value
             with self.assertRaises(ValueError):

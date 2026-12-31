@@ -152,13 +152,15 @@ def measure(run, pid, options, interfaces, *, path=None, peer_pid=None):
         result[label + "_mbps"] = run(mode, options.seconds)
         if options.diagnostics:
             elapsed = time.monotonic() - start
-            used = usage(pid)["cpu_seconds"] - cpu
+            finished = usage(pid)
+            used = finished["cpu_seconds"] - cpu
             current, tasks = counters(pid, interfaces)
             # The process total also includes threads that exited during this transfer.
             ticks = os.sysconf("SC_CLK_TCK")
             costs = sorted((value - threads.get(tid, 0) for tid, value in tasks.items()), reverse=True)
             result[label + "_diagnostics"] = {
                 "seconds": round(elapsed, 3), "cpu_seconds": round(used, 3),
+                "rss_mib": finished["rss_mib"], "peak_rss_mib": finished["peak_rss_mib"],
                 "top_thread_seconds": [round(value / ticks, 3) for value in costs[:6]],
                 "udp": {key: value - udp[key] for key, value in udp_counters(namespaces).items()},
                 "netem": {key: value - wire[key] for key, value in current.items()},
@@ -368,6 +370,11 @@ def check_complete(header, rows, *, networks=None, links=None, direct=False):
                     udp = sample.get("udp") or {}
                     namespaces = ("edge", "peer") if row["network"] == "tailscale" else ("both",)
                     counters.extend(udp.get(f"{ns}_{field}") for ns in namespaces for field in UDP_FIELDS)
+                if header.get("direction_rss"):
+                    rss, peak = sample.get("rss_mib"), sample.get("peak_rss_mib")
+                    if (any(type(v) not in (float, int) or not math.isfinite(v) or v <= 0 for v in (rss, peak))
+                            or rss > peak or peak > row["peak_rss_mib"]):
+                        raise ValueError(f"{key} invalid {direction} RSS")
                 if (type(elapsed) not in (float, int) or not math.isfinite(elapsed) or elapsed <= 0
                         or type(used) not in (float, int) or not math.isfinite(used) or used < 0
                         or any(type(count) is not int or count < 0 for count in counters)):
@@ -403,7 +410,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=8)
     parser.add_argument("--body", choices=("zero", "random"), default="zero", help="固定全零块或可复现的伪随机块")
-    parser.add_argument("--diagnostics", action="store_true", help="分方向记录 CPU、活跃线程与 netem 队列计数")
+    parser.add_argument("--diagnostics", action="store_true", help="分方向记录 CPU、RSS、活跃线程、UDP 和 netem 队列计数")
     parser.add_argument("--segment-before-netem", action="store_true",
                         help="仅 Tailscale，在模拟链路前分开 UDP 分段，需要 ethtool")
     parser.add_argument("--settle-seconds", type=float, default=0, help="传输结束后等待指定秒数再读 RSS")
@@ -457,7 +464,8 @@ def main():
     print(json.dumps({
         "machine": platform.machine(), "rounds": args.rounds, "seconds": args.seconds,
         "networks": args.networks, "links": args.links,
-        "udp_namespace_stats": args.diagnostics, "segment_before_netem": args.segment_before_netem,
+        "udp_namespace_stats": args.diagnostics, "direction_rss": args.diagnostics,
+        "segment_before_netem": args.segment_before_netem,
         "body": args.body, "diagnostics": args.diagnostics, "settle_seconds": args.settle_seconds,
         "programs": {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in programs.items()},
     }), flush=True)

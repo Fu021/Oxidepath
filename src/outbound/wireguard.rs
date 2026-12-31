@@ -85,6 +85,7 @@ impl StackOptions {
                 49_152
             },
             congestion: Algorithm::named(&self.congestion_controller),
+            input_queue: ip_device::InputQueue::Standard,
         }
     }
 
@@ -507,8 +508,14 @@ impl WireGuard {
                 udp_rx_size: STAGED_PACKETS * mtu.min(DEFAULT_MTU),
                 ..Default::default()
             };
-            let (net, input, output) =
-                ip_device::stack(*local, mtu, self.stack.congestion, buffers).await?;
+            let (net, input, output) = ip_device::stack(
+                *local,
+                mtu,
+                self.stack.congestion,
+                buffers,
+                self.stack.input_queue,
+            )
+            .await?;
             *stacks.for_ip_mut(local.addr()) = Some(Stack {
                 address: local.addr(),
                 udp_ports: udp_ports.clone(),

@@ -42,7 +42,8 @@ use crate::{
     config::Config,
     dns::Resolver,
     tunnel::{
-        BoxedProxyStream, Target, check_dialer_cycle, ip_tcp::Algorithm, statistics::make_id,
+        BoxedProxyStream, Target, check_dialer_cycle, ip_device::InputQueue, ip_tcp::Algorithm,
+        statistics::make_id,
     },
 };
 use control::Dial;
@@ -56,6 +57,11 @@ const MTU: usize = 1280;
 const STACK: StackSettings = StackSettings {
     first_udp_port: 16_000,
     congestion: Algorithm::Cubic,
+    input_queue: if cfg!(target_os = "linux") {
+        InputQueue::Gro
+    } else {
+        InputQueue::Standard
+    },
 };
 /// How long a dial waits for the node to reach Running.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);

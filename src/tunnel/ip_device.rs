@@ -9,8 +9,14 @@ use super::ip_tcp::{self, Algorithm, TcpStream};
 mod smoltcp;
 
 const QUEUE_SIZE: usize = 128;
+
 /// Room for what the tunnel delivers while the TCP engine waits for its turn.
-const INPUT_QUEUE: usize = 1024;
+#[derive(Clone, Copy)]
+pub(crate) enum InputQueue {
+    Standard,
+    /// One UDP read can release many datagrams at once.
+    Gro,
+}
 
 /// TCP and UDP on one address of a tunnel.
 pub(crate) struct Net {
@@ -33,8 +39,13 @@ pub(crate) async fn stack(
     mtu: usize,
     congestion: Algorithm,
     buffers: BufferSize,
+    queue: InputQueue,
 ) -> io::Result<(Net, mpsc::Sender<Packet>, mpsc::Receiver<Packet>)> {
-    let (input, incoming) = mpsc::channel(INPUT_QUEUE);
+    // Tokio allocates channel blocks on demand.
+    let (input, incoming) = mpsc::channel(match queue {
+        InputQueue::Standard => 1024,
+        InputQueue::Gro => 4096,
+    });
     let (others, receive) = mpsc::channel(QUEUE_SIZE);
     let (send, outgoing) = mpsc::channel(QUEUE_SIZE);
     let output = send.clone();
@@ -45,11 +56,34 @@ pub(crate) async fn stack(
 
 #[cfg(test)]
 mod tests {
-    use super::stack;
+    use super::{InputQueue, stack};
     use futures_util::FutureExt;
     use std::{pin::pin, time::Duration};
     use tokio::time::timeout;
     use tokio_smoltcp::smoltcp::wire::{Ipv4Packet, TcpPacket};
+
+    #[tokio::test]
+    async fn gro_bursts_only_use_the_larger_queue_on_opted_in_stacks() {
+        for (queue, capacity) in [(InputQueue::Standard, 1024), (InputQueue::Gro, 4096)] {
+            let (_net, input, _output) = stack(
+                "10.88.0.2/32".parse().unwrap(),
+                1280,
+                Default::default(),
+                Default::default(),
+                queue,
+            )
+            .await
+            .unwrap();
+            // On this single-threaded reactor the stack only drains the queue after yielding.
+            for _ in 0..capacity {
+                input.try_send(Vec::new()).unwrap();
+            }
+            assert!(matches!(
+                input.try_send(Vec::new()),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn full_device_batch_preserves_the_next_udp_packet() {
@@ -64,6 +98,7 @@ mod tests {
             1380,
             Default::default(),
             buffers,
+            InputQueue::Standard,
         )
         .await
         .unwrap();
@@ -105,7 +140,8 @@ mod tests {
             "10.88.0.2/32".parse().unwrap(),
             1380,
             Default::default(),
-            Default::default()
+            Default::default(),
+            InputQueue::Standard,
         ));
         // On a single-thread runtime the spawned reactor has not run yet.
         assert!(startup.as_mut().now_or_never().is_none());

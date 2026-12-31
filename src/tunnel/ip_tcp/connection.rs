@@ -1130,9 +1130,19 @@ impl Connection {
         let Some(rack) = self.rack else { return };
         let window = self.reorder_window();
         while let Some(&transmission) = self.order.front() {
-            let index = self
+            // In order, each transmission either left the queue with the
+            // cumulative ACK or is still at the front. A partial ACK can move
+            // the start of that segment, so compare against its end.
+            let index = if self
                 .sent
-                .partition_point(|sent| sent.end() <= transmission.start);
+                .front()
+                .is_none_or(|sent| transmission.start < sent.end())
+            {
+                0
+            } else {
+                self.sent
+                    .partition_point(|sent| sent.end() <= transmission.start)
+            };
             let current = self
                 .sent
                 .get_mut(index)

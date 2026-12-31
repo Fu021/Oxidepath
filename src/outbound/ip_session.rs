@@ -66,11 +66,12 @@ impl Drop for CarrierGuard {
     }
 }
 
-/// What `ip-stack` configures for the stacks of one tunnel.
+/// Settings for the inner stacks of one tunnel.
 #[derive(Clone, Copy)]
 pub(super) struct StackSettings {
     pub(super) first_udp_port: u16,
     pub(super) congestion: Algorithm,
+    pub(super) input_queue: ip_device::InputQueue,
 }
 
 pub(super) struct Session {
@@ -106,8 +107,14 @@ impl Session {
         let mut sources = Vec::with_capacity(networks.len());
         let udp_ports = UdpPorts::new(settings.first_udp_port);
         for local in networks {
-            let (net, to_stack, from_stack) =
-                ip_device::stack(*local, mtu, settings.congestion, Default::default()).await?;
+            let (net, to_stack, from_stack) = ip_device::stack(
+                *local,
+                mtu,
+                settings.congestion,
+                Default::default(),
+                settings.input_queue,
+            )
+            .await?;
             stacks.push(Stack {
                 net,
                 address: local.addr(),
