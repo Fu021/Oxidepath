@@ -1,0 +1,170 @@
+--- a/compat/windows_guard.py
++++ b/compat/windows_guard.py
+@@ -1 +1 @@
+-"""仅在 GitHub 托管的 Windows 测试机上创建一块同名空闲网卡，检查 TUN 没有占用它。"""
++"""Windows 进程工作集采样，以及仅在 GitHub 托管运行器上进行的同名网卡检查。"""
+@@ -10,0 +11,39 @@
++
++
++class ProcessMemoryCounters(ctypes.Structure):
++    _fields_ = [
++        ("cb", ctypes.c_uint32),
++        ("PageFaultCount", ctypes.c_uint32),
++        ("PeakWorkingSetSize", ctypes.c_size_t),
++        ("WorkingSetSize", ctypes.c_size_t),
++        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
++        ("QuotaPagedPoolUsage", ctypes.c_size_t),
++        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
++        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
++        ("PagefileUsage", ctypes.c_size_t),
++        ("PeakPagefileUsage", ctypes.c_size_t),
++    ]
++
++
++def working_set_kib(pid):
++    """直接读取与 Get-Process.WorkingSet64 相同的值，避免采样时启动 PowerShell。"""
++    from ctypes import wintypes as win
++
++    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
++    kernel.OpenProcess.argtypes = (win.DWORD, win.BOOL, win.DWORD)
++    kernel.OpenProcess.restype = win.HANDLE
++    kernel.K32GetProcessMemoryInfo.argtypes = (win.HANDLE, ctypes.POINTER(ProcessMemoryCounters), win.DWORD)
++    kernel.K32GetProcessMemoryInfo.restype = win.BOOL
++    kernel.CloseHandle.argtypes = (win.HANDLE,)
++    kernel.CloseHandle.restype = win.BOOL
++    counters = ProcessMemoryCounters()
++    counters.cb = ctypes.sizeof(counters)
++    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
++    if not handle:
++        raise ctypes.WinError(ctypes.get_last_error())
++    try:
++        if not kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
++            raise ctypes.WinError(ctypes.get_last_error())
++        return counters.WorkingSetSize // 1024
++    finally:
++        kernel.CloseHandle(handle)
+--- a/compat/platform_smoke.py
++++ b/compat/platform_smoke.py
+@@ -141 +141,25 @@
+-        read_head(stream)
++        request = read_head(stream)
++        if host == TUN_LOAD_HOST and request.startswith(b"GET /hold-uploads "):
++            stream.sendall(b"ready")
++            for _ in range(4):
++                if receive(stream, len(TUN_CHUNK)) != TUN_CHUNK:
++                    raise ValueError("wrong upload")
++            for _ in range(4):
++                stream.sendall(TUN_CHUNK)
++            if not self.server.resume.wait(90):
++                raise TimeoutError("held for too long")
++            stream.sendall(b"done")
++            return
++        if host == TUN_LOAD_HOST and request.startswith(b"GET /ring/"):
++            _, direction, chunks = request.split(b" ")[1].split(b"/")[1:]
++            assert int(chunks) in (256, 2048)
++            if direction == b"down":
++                for _ in range(int(chunks)):
++                    stream.sendall(TUN_CHUNK)
++            else:
++                stream.sendall(b"ready")
++                for _ in range(int(chunks)):
++                    if receive(stream, len(TUN_CHUNK)) != TUN_CHUNK:
++                        raise ValueError("unexpected POST content")
++            stream.sendall(b"done")
++            return
+@@ -338,2 +362,2 @@
+-            script = f"(Get-Process -Id {pid}).WorkingSet64"
+-            return int(output(["powershell", "-NoProfile", "-Command", script])[1].strip()) // 1024
++            from windows_guard import working_set_kib
++            return working_set_kib(pid)
+@@ -1174,0 +1199,74 @@
++    def connection_memory(self):
++        node = self.fixtures.node_server
++        count = 128
++        node.ready = threading.Barrier(count + 1, timeout=75)
++        node.resume = threading.Event()
++
++        def pair():
++            with socket.create_connection((TUN_LOAD_HOST, 80), timeout=100) as stream:
++                stream.sendall(b"GET /hold-uploads HTTP/1.0\r\nHost: smoke\r\n\r\n")
++                if receive(stream, 5) != b"ready":
++                    raise ValueError("missing server acknowledgement")
++                for _ in range(4):
++                    stream.sendall(TUN_CHUNK)
++                for _ in range(4):
++                    if receive(stream, len(TUN_CHUNK)) != TUN_CHUNK:
++                        raise ValueError("wrong download")
++                node.ready.wait()
++                if receive(stream, 4) != b"done":
++                    raise ValueError("missing reply")
++
++        with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
++            jobs = [pool.submit(pair) for _ in range(count)]
++            self.sample_load(node, jobs, "128.held")
++            for future in jobs:
++                future.result()
++        time.sleep(28)
++        self.memory["128.settled"] = self.host.rss()
++        print("held-rss", os.environ["OXIDEPATH_TEST_RING"], self.memory, flush=True)
++
++    def ring_rates(self):
++        def host_tcp():
++            import ctypes
++            mib = (ctypes.c_uint32 * 15)()
++            status = ctypes.windll.iphlpapi.GetTcpStatisticsEx(ctypes.byref(mib), socket.AF_INET)
++            if status:
++                raise OSError(status, "GetTcpStatisticsEx")
++            return list(mib[9:12])
++
++        def send(direction, chunks):
++            with socket.create_connection((TUN_LOAD_HOST, 80), timeout=30) as stream:
++                stream.sendall(f"GET /ring/{direction}/{chunks} HTTP/1.0\r\nHost: smoke\r\n\r\n".encode())
++                if direction == "down":
++                    for _ in range(chunks):
++                        if receive(stream, len(TUN_CHUNK)) != TUN_CHUNK:
++                            raise ValueError("bad download")
++                else:
++                    if receive(stream, 5) != b"ready":
++                        raise ValueError("not ready")
++                    for _ in range(chunks):
++                        stream.sendall(TUN_CHUNK)
++                if receive(stream, 4) != b"done":
++                    raise ValueError("no receipt")
++
++        self.bursts = []
++        for index in range(3):
++            for count, chunks in [(1, 2048), (8, 256)]:
++                for direction in ("down", "up"):
++                    with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
++                        before = host_tcp()
++                        t = time.perf_counter()
++                        jobs = [pool.submit(send, direction, chunks) for _ in range(count)]
++                        for job in jobs:
++                            job.result()
++                        elapsed = time.perf_counter() - t
++                        delta = [(b-a) & 0xffffffff for a, b in zip(before, host_tcp())]
++                    size = count * chunks * len(TUN_CHUNK)
++                    self.bursts.append({"index":index, "flows":count, "mode":direction, "bytes":size,
++                                        "tcp_segments_in_out_retrans":delta, "seconds":elapsed, "mbps":size*8e-6/elapsed})
++                    print("ring", os.environ["OXIDEPATH_TEST_RING"], self.bursts[-1], flush=True)
++        self.memory["burst.loaded"] = self.host.rss()
++        time.sleep(28)
++        self.memory["burst.settled"] = self.host.rss()
++        return "ok"
++
+@@ -1286,0 +1385,2 @@
++            self.ring_rates()
++            self.connection_memory()
+@@ -1552,0 +1653,2 @@
++        for label in ("rx64-small", "rx96-small", "rx160-small"):
++            programs[label] = arguments.program
+@@ -1553,0 +1656 @@
++            os.environ["OXIDEPATH_TEST_RING"] = name
+@@ -1557 +1660 @@
+-                          arguments.windows_strict, arguments.route_recovery)
++                          arguments.windows_strict, route_recovery=False)
+@@ -1564,0 +1668 @@
++            report[name]["bursts"] = getattr(smoke, "bursts", [])
+@@ -1566,0 +1671,2 @@
++    for name in ("rx64-small", "rx96-small", "rx160-small"):
++        failures += compare(report[name]["results"], reference["results"])

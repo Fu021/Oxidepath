@@ -1,0 +1,176 @@
+--- a/src/inbound/tun/windows.rs
++++ b/src/inbound/tun/windows.rs
+@@ -225 +225,5 @@
+-            .ring_capacity(0x80_0000)
++            .ring_capacity(match std::env::var("OXIDEPATH_TEST_RING").as_deref() {
++                Ok("ring2") => 0x20_0000,
++                Ok("ring8") => 0x80_0000,
++                _ => 0x40_0000,
++            })
+--- a/src/inbound/tun.rs
++++ b/src/inbound/tun.rs
+@@ -1264 +1264,5 @@
+-        .tcp_recv_buffer_size(TCP_BUFFER_SIZE)
++        .tcp_recv_buffer_size(
++            std::env::var("OXIDEPATH_TEST_RING").ok()
++                .and_then(|mode| mode.strip_prefix("rx").and_then(|v| v.split('-').next()).and_then(|v| v.parse::<u32>().ok()))
++                .filter(|k| (16..=160).contains(k)).map_or(TCP_BUFFER_SIZE, |k| k * 1024)
++        )
+@@ -1529,0 +1534,4 @@
++static UDP_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++static UDP_OUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++static UDP_FULL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++static UDP_ERR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+@@ -1550 +1558,7 @@
+-            let _ = self.device.send(buffer).await;
++            let sent = self.device.send(buffer).await;
++            if source.port() == 34051 {
++                UDP_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                if sent.is_err() {
++                    UDP_ERR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                }
++            }
+@@ -1596,0 +1611,9 @@
++        if target.port() == 34051 {
++            use std::sync::atomic::Ordering::Relaxed;
++            if payload.starts_with(b"counter-report") {
++                eprintln!("udp_batch {} {} {} {}", UDP_IN.load(Relaxed), UDP_FULL.load(Relaxed),
++                    UDP_OUT.load(Relaxed), UDP_ERR.load(Relaxed));
++                continue;
++            }
++            UDP_IN.fetch_add(1, Relaxed);
++        }
+@@ -1604 +1627,5 @@
+-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
++                Ok(()) => continue,
++                Err(mpsc::error::TrySendError::Full(_)) => {
++                    UDP_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                    continue;
++                }
+@@ -1613 +1640,5 @@
+-        let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
++        let size = match std::env::var("OXIDEPATH_TEST_RING").as_deref() {
++            Ok("queue" | "both") => 1024,
++            _ => QUEUE_SIZE,
++        };
++        let (sender, receiver) = mpsc::channel(size);
+--- a/src/egress.rs
++++ b/src/egress.rs
+@@ -394,0 +395,3 @@
++    if matches!(std::env::var("OXIDEPATH_TEST_RING").as_deref(), Ok("buffer" | "both")) {
++        SockRef::from(&socket).set_recv_buffer_size(4 << 20)?;
++    }
+--- a/vendor/netstack-smoltcp/src/tcp.rs
++++ b/vendor/netstack-smoltcp/src/tcp.rs
+@@ -282 +282,4 @@
+-                // socket.set_ack_delay(None);
++                let mode = std::env::var("OXIDEPATH_TEST_RING").unwrap_or_default();
++                if mode.contains("-ack") {
++                    socket.set_ack_delay(None);
++                }
+@@ -292 +295 @@
+-                    tcp_recv_buffer_size,
++                    if mode.contains("-small") { 16 * 1024 } else { tcp_recv_buffer_size },
+--- a/compat/platform_smoke.py
++++ b/compat/platform_smoke.py
+@@ -136,0 +137,21 @@
++        if command == 3:
++            import select
++            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
++                udp.bind(("127.0.0.1", 0))
++                udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024**2)
++                stream.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", udp.getsockname()[1]))
++                while True:
++                    r, _, _ = select.select([stream, udp], [], [], 45)
++                    if not r or stream in r:
++                        break
++                    payload, client = udp.recvfrom(16384)
++                    if client[0] != "127.0.0.1" or not payload.startswith(b"\x00\x00\x00\x01"):
++                        continue
++                    if payload[4:10] != socket.inet_aton(TUN_LOAD_HOST) + struct.pack("!H", 34051):
++                        continue
++                    if payload[10:14] != b"ring":
++                        continue
++                    batch, seq = struct.unpack("!II", payload[14:22])
++                    self.server.arrived.setdefault(batch, set()).add(seq)
++                    udp.sendto(payload, client)
++            return
+@@ -645 +666 @@
+-                {"name": "node", "type": "socks5", "server": "127.0.0.1", "port": self.fixtures.node},
++                {"name": "node", "type": "socks5", "server": "127.0.0.1", "port": self.fixtures.node, "udp": True},
+@@ -1174,0 +1196,62 @@
++    def udp_bursts(self):
++        node = self.fixtures.node_server
++        node.arrived = {}
++        self.bursts = []
++        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stream:
++            stream.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024**2)
++            stream.connect((TUN_LOAD_HOST, 34051))
++            stream.settimeout(5)
++            payload = b"ring" + struct.pack("!II", 0, 0) + b"x" * 116
++            stream.send(payload)
++            if stream.recv(16384) != payload:
++                raise Failure("wrong warmup")
++            batch = 0
++            for count, size, chunk in ((128, 1200, 32), (128, 8192, 32),
++                                       (512, 1200, 512), (512, 8192, 512), (1024, 8192, 1024)):
++                body = b"x" * (size - 12)
++                for i in range(5):
++                    batch += 1
++                    start = time.perf_counter()
++                    received = set()
++                    duplicates = 0
++                    for offset in range(0, count, chunk):
++                        for seq in range(offset, offset + chunk):
++                            stream.send(b"ring" + struct.pack("!II", batch, seq) + body)
++                        deadline = time.perf_counter() + 0.4
++                        want = offset + chunk
++                        while len(received) < want:
++                            budget = deadline - time.perf_counter()
++                            if budget <= 0:
++                                break
++                            stream.settimeout(budget)
++                            try:
++                                result = stream.recv(16384)
++                            except socket.timeout:
++                                break
++                            if result[:4] != b"ring":
++                                raise Failure("UDP echo mismatch")
++                            tag, seq = struct.unpack("!II", result[4:12])
++                            if tag != batch:
++                                continue
++                            if result[12:] != body or seq >= count:
++                                raise Failure("UDP sequence mismatch")
++                            duplicates += int(seq in received)
++                            received.add(seq)
++                    row = {"index":i, "size":size, "sent":count, "burst":chunk,
++                           "arrived":len(node.arrived.get(batch, set())), "received":len(received),
++                           "duplicates":duplicates, "seconds":time.perf_counter()-start}
++                    self.bursts.append(row)
++                    print("udp", os.environ["OXIDEPATH_TEST_RING"], row, flush=True)
++            if os.environ["OXIDEPATH_TEST_RING"] != "mihomo":
++                import re
++                for _ in range(3):
++                    stream.send(b"counter-report")
++                    time.sleep(0.2)
++                    found = re.findall(r"udp_batch ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)", self.host.read_log())
++                    if found:
++                        self.counters = list(map(int, found[-1]))
++                        break
++            self.memory["burst.loaded"] = self.host.rss()
++        time.sleep(28)
++        self.memory["burst.settled"] = self.host.rss()
++
+@@ -1286,0 +1370 @@
++            self.udp_bursts()
+@@ -1552,0 +1637,2 @@
++        for label in ("queue", "buffer", "both", "ring8"):
++            programs[label] = arguments.program
+@@ -1553,0 +1640 @@
++            os.environ["OXIDEPATH_TEST_RING"] = name
+@@ -1564,0 +1652,2 @@
++            report[name]["bursts"] = getattr(smoke, "bursts", [])
++            report[name]["counters"] = getattr(smoke, "counters", [])
+@@ -1566,0 +1656,2 @@
++    for name in ("queue", "buffer", "both", "ring8"):
++        failures += compare(report[name]["results"], reference["results"])

@@ -1,0 +1,94 @@
+--- a/compat/platform_smoke.py
++++ b/compat/platform_smoke.py
+@@ -136,0 +137,21 @@
++        if command == 3:
++            import select
++            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
++                udp.bind(("127.0.0.1", 0))
++                udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024**2)
++                stream.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", udp.getsockname()[1]))
++                while True:
++                    r, _, _ = select.select([stream, udp], [], [], 45)
++                    if not r or stream in r:
++                        break
++                    payload, client = udp.recvfrom(16384)
++                    if client[0] != "127.0.0.1" or not payload.startswith(b"\x00\x00\x00\x01"):
++                        continue
++                    if payload[4:10] != socket.inet_aton(TUN_LOAD_HOST) + struct.pack("!H", 34051):
++                        continue
++                    if payload[10:14] != b"ring":
++                        continue
++                    batch, seq = struct.unpack("!II", payload[14:22])
++                    self.server.arrived.setdefault(batch, set()).add(seq)
++                    udp.sendto(payload, client)
++            return
+@@ -645 +666 @@
+-                {"name": "node", "type": "socks5", "server": "127.0.0.1", "port": self.fixtures.node},
++                {"name": "node", "type": "socks5", "server": "127.0.0.1", "port": self.fixtures.node, "udp": True},
+@@ -1174,0 +1196,53 @@
++    def udp_bursts(self):
++        node = self.fixtures.node_server
++        node.arrived = {}
++        self.bursts = []
++        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stream:
++            stream.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024**2)
++            stream.connect((TUN_LOAD_HOST, 34051))
++            stream.settimeout(5)
++            payload = b"ring" + struct.pack("!II", 0, 0) + b"x" * 116
++            stream.send(payload)
++            if stream.recv(16384) != payload:
++                raise Failure("wrong warmup")
++            batch = 0
++            for count, size, chunk in ((128, 1200, 32), (128, 8192, 32),
++                                       (512, 1200, 512), (512, 8192, 512), (1024, 8192, 1024)):
++                body = b"x" * (size - 12)
++                for i in range(5):
++                    batch += 1
++                    start = time.perf_counter()
++                    received = set()
++                    duplicates = 0
++                    for offset in range(0, count, chunk):
++                        for seq in range(offset, offset + chunk):
++                            stream.send(b"ring" + struct.pack("!II", batch, seq) + body)
++                        deadline = time.perf_counter() + 0.4
++                        want = offset + chunk
++                        while len(received) < want:
++                            budget = deadline - time.perf_counter()
++                            if budget <= 0:
++                                break
++                            stream.settimeout(budget)
++                            try:
++                                result = stream.recv(16384)
++                            except socket.timeout:
++                                break
++                            if result[:4] != b"ring":
++                                raise Failure("UDP echo mismatch")
++                            tag, seq = struct.unpack("!II", result[4:12])
++                            if tag != batch:
++                                continue
++                            if result[12:] != body or seq >= count:
++                                raise Failure("UDP sequence mismatch")
++                            duplicates += int(seq in received)
++                            received.add(seq)
++                    row = {"index":i, "size":size, "sent":count, "burst":chunk,
++                           "arrived":len(node.arrived.get(batch, set())), "received":len(received),
++                           "duplicates":duplicates, "seconds":time.perf_counter()-start}
++                    self.bursts.append(row)
++                    print("udp", os.environ["OXIDEPATH_TEST_RING"], row, flush=True)
++            self.memory["burst.loaded"] = self.host.rss()
++        time.sleep(28)
++        self.memory["burst.settled"] = self.host.rss()
++
+@@ -1286,0 +1361 @@
++            self.udp_bursts()
+@@ -1553 +1628,4 @@
+-        for name, program in programs.items():
++        programs["ring4"] = arguments.program
++        programs["ring2"] = arguments.program
++        for name, program in reversed(programs.items()):
++            os.environ["OXIDEPATH_TEST_RING"] = name
+@@ -1564,0 +1643 @@
++            report[name]["bursts"] = getattr(smoke, "bursts", [])
+@@ -1566,0 +1646,2 @@
++    for name in ("ring4", "ring2"):
++        failures += compare(report[name]["results"], reference["results"])
