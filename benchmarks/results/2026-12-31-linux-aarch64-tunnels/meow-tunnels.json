@@ -1,0 +1,64 @@
+[
+  {
+    "protocol": "tailscale",
+    "config": {
+      "mixed-port": 13001,
+      "external-controller": "127.0.0.1:13002",
+      "dns": {
+        "enable": true,
+        "listen": "127.0.0.1:13003",
+        "ipv6": true,
+        "default-nameserver": [
+          "127.0.0.1:9"
+        ],
+        "nameserver": [
+          "tailscale://ts"
+        ]
+      },
+      "proxies": [
+        {
+          "name": "ts",
+          "type": "tailscale",
+          "hostname": "edge",
+          "udp": true
+        }
+      ],
+      "rules": [
+        "MATCH,ts"
+      ]
+    },
+    "exit": 1,
+    "log": "2026-12-31T10:31:59.904738Z  INFO meow: meow-rs starting...\n2026-12-31T10:31:59.908538Z  WARN meow_config::validation: unknown keys in dns: ipv6 (not recognized; check spelling or see https://github.com/madeye/meow-rs/issues/974)\n2026-12-31T10:31:59.908906Z ERROR meow: meow-rs stopped with an error error=proxies[0] 'ts' (type 'tailscale'): terminal static proxy parse failure: unsupported proxy type: tailscale\nError: proxies[0] 'ts' (type 'tailscale'): terminal static proxy parse failure: unsupported proxy type: tailscale\n"
+  },
+  {
+    "protocol": "zerotier",
+    "config": {
+      "mixed-port": 13001,
+      "external-controller": "127.0.0.1:13002",
+      "dns": {
+        "enable": true,
+        "ipv6": false,
+        "default-nameserver": [
+          "127.0.0.1:9"
+        ],
+        "nameserver": [
+          "127.0.0.1:9"
+        ]
+      },
+      "proxies": [
+        {
+          "name": "zt",
+          "type": "zerotier",
+          "network": "8056c2e21c000001",
+          "planet": "planet.bin",
+          "udp": true
+        }
+      ],
+      "rules": [
+        "MATCH,zt"
+      ]
+    },
+    "exit": 1,
+    "log": "2026-12-31T10:31:59.913600Z  INFO meow: meow-rs starting...\n2026-12-31T10:31:59.917179Z  WARN meow_config::validation: unknown keys in dns: ipv6 (not recognized; check spelling or see https://github.com/madeye/meow-rs/issues/974)\n2026-12-31T10:31:59.917517Z ERROR meow: meow-rs stopped with an error error=proxies[0] 'zt' (type 'zerotier'): terminal static proxy parse failure: unsupported proxy type: zerotier\nError: proxies[0] 'zt' (type 'zerotier'): terminal static proxy parse failure: unsupported proxy type: zerotier\n"
+  }
+]

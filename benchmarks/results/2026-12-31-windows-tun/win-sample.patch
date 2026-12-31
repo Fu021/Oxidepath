@@ -1,0 +1,69 @@
+--- a/compat/windows_guard.py
++++ b/compat/windows_guard.py
+@@ -1 +1 @@
+-"""仅在 GitHub 托管的 Windows 测试机上创建一块同名空闲网卡，检查 TUN 没有占用它。"""
++"""Windows 进程工作集采样，以及仅在 GitHub 托管运行器上进行的同名网卡检查。"""
+@@ -10,0 +11,39 @@
++
++
++class ProcessMemoryCounters(ctypes.Structure):
++    _fields_ = [
++        ("cb", ctypes.c_uint32),
++        ("PageFaultCount", ctypes.c_uint32),
++        ("PeakWorkingSetSize", ctypes.c_size_t),
++        ("WorkingSetSize", ctypes.c_size_t),
++        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
++        ("QuotaPagedPoolUsage", ctypes.c_size_t),
++        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
++        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
++        ("PagefileUsage", ctypes.c_size_t),
++        ("PeakPagefileUsage", ctypes.c_size_t),
++    ]
++
++
++def working_set_kib(pid):
++    """直接读取与 Get-Process.WorkingSet64 相同的值，避免采样时启动 PowerShell。"""
++    from ctypes import wintypes as win
++
++    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
++    kernel.OpenProcess.argtypes = (win.DWORD, win.BOOL, win.DWORD)
++    kernel.OpenProcess.restype = win.HANDLE
++    kernel.K32GetProcessMemoryInfo.argtypes = (win.HANDLE, ctypes.POINTER(ProcessMemoryCounters), win.DWORD)
++    kernel.K32GetProcessMemoryInfo.restype = win.BOOL
++    kernel.CloseHandle.argtypes = (win.HANDLE,)
++    kernel.CloseHandle.restype = win.BOOL
++    counters = ProcessMemoryCounters()
++    counters.cb = ctypes.sizeof(counters)
++    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
++    if not handle:
++        raise ctypes.WinError(ctypes.get_last_error())
++    try:
++        if not kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
++            raise ctypes.WinError(ctypes.get_last_error())
++        return counters.WorkingSetSize // 1024
++    finally:
++        kernel.CloseHandle(handle)
+--- a/compat/platform_smoke.py
++++ b/compat/platform_smoke.py
+@@ -338,2 +338,19 @@
+-            script = f"(Get-Process -Id {pid}).WorkingSet64"
+-            return int(output(["powershell", "-NoProfile", "-Command", script])[1].strip()) // 1024
++            from windows_guard import working_set_kib
++            if not getattr(self, "verified_working_set", False):
++                self.verified_working_set = True
++                start = time.perf_counter()
++                first = working_set_kib(pid)
++                cold = time.perf_counter() - start
++                start = time.perf_counter()
++                for _ in range(100):
++                    working_set_kib(pid)
++                elapsed = time.perf_counter() - start
++                start = time.perf_counter()
++                script = f"(Get-Process -Id {pid}).WorkingSet64"
++                old = int(output(["powershell", "-NoProfile", "-Command", script])[1].strip()) // 1024
++                duration = time.perf_counter() - start
++                new = working_set_kib(pid)
++                print("working-set", first, old, new, cold, elapsed, duration, flush=True)
++                if min(first, old, new) <= 0:
++                    raise Failure("invalid working set")
++            return working_set_kib(pid)

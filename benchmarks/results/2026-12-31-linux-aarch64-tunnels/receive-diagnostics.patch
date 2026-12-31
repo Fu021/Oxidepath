@@ -1,0 +1,374 @@
+--- a/src/outbound/ip_session.rs
++++ b/src/outbound/ip_session.rs
+@@ -78,0 +79,10 @@
++    output: Output,
++    remote: Mutex<IpAddr>,
++}
++
++enum Output {
++    Direct(mpsc::Sender<Vec<u8>>),
++    Switchable(Box<Switchable>),
++}
++
++struct Switchable {
+@@ -84 +93,0 @@
+-    remote: Mutex<IpAddr>,
+@@ -95 +104,4 @@
+-        self.state.running.load(Ordering::Acquire)
++        match &self.output {
++            Output::Direct(sender) => !sender.is_closed(),
++            Output::Switchable(link) => link.state.running.load(Ordering::Acquire),
++        }
+@@ -103,0 +116,24 @@
++        Self::build(networks, mtu, settings, remote, None).await
++    }
++
++    /// For a carrier that lives as long as the node. The stacks can send straight
++    /// to its queue, without tasks relaying each datagram through two extra queues.
++    pub(super) async fn direct(
++        networks: &[IpNet],
++        mtu: usize,
++        settings: StackSettings,
++        remote: IpAddr,
++        output: mpsc::Sender<Vec<u8>>,
++    ) -> io::Result<(Arc<Self>, Vec<IpPacketSender>)> {
++        let session = Self::build(networks, mtu, settings, remote, Some(output)).await?;
++        let inputs = session.inputs.clone();
++        Ok((session, inputs))
++    }
++
++    async fn build(
++        networks: &[IpNet],
++        mtu: usize,
++        settings: StackSettings,
++        remote: IpAddr,
++        output: Option<mpsc::Sender<Vec<u8>>>,
++    ) -> io::Result<Arc<Self>> {
+@@ -109,2 +145,15 @@
+-            let (net, to_stack, from_stack) =
+-                ip_device::stack(*local, mtu, settings.congestion, Default::default()).await?;
++            let (net, to_stack) = if let Some(sender) = &output {
++                ip_device::stack_to(
++                    *local,
++                    mtu,
++                    settings.congestion,
++                    Default::default(),
++                    sender.clone(),
++                )
++                .await?
++            } else {
++                let (net, input, source) =
++                    ip_device::stack(*local, mtu, settings.congestion, Default::default()).await?;
++                sources.push(source);
++                (net, input)
++            };
+@@ -117,33 +166,5 @@
+-            sources.push(from_stack);
+-        }
+-        let (output, packets) = mpsc::channel::<Vec<u8>>(128);
+-        let (alive, alive_rx) = watch::channel(false);
+-        let pump = tokio::spawn(async move {
+-            let mut tasks = JoinSet::new();
+-            for mut source in sources {
+-                let output = output.clone();
+-                let mut alive_rx = alive_rx.clone();
+-                tasks.spawn(async move {
+-                    while let Some(packet) = source.recv().await {
+-                        if !*alive_rx.borrow_and_update() {
+-                            continue;
+-                        }
+-                        tokio::select! {
+-                            biased;
+-                            sent = output.send(packet) => {
+-                                if sent.is_err() {
+-                                    break;
+-                                }
+-                            }
+-                            changed = alive_rx.changed() => {
+-                                if changed.is_err() {
+-                                    break;
+-                                }
+-                            }
+-                        }
+-                    }
+-                });
+-            }
+-            drop(output);
+-            while tasks.join_next().await.is_some() {}
+-        });
++        }
++        let output = match output {
++            Some(sender) => Output::Direct(sender),
++            None => Output::Switchable(Box::new(Switchable::new(sources))),
++        };
+@@ -153,8 +174 @@
+-            outgoing: Arc::new(AsyncMutex::new(packets)),
+-            alive,
+-            state: Arc::new(CarrierState {
+-                running: AtomicBool::new(false),
+-                generation: AtomicU64::new(0),
+-            }),
+-            pump,
+-            carrier: Mutex::new(None),
++            output,
+@@ -170,7 +184,3 @@
+-        if let Some(previous) = self.carrier.lock().unwrap().take() {
+-            previous.abort();
+-        }
+-        let _ = self.alive.send(false);
+-        if let Ok(mut rx) = self.outgoing.try_lock() {
+-            while rx.try_recv().is_ok() {}
+-        }
++        let Output::Switchable(link) = &self.output else {
++            unreachable!("direct carrier cannot be reattached");
++        };
+@@ -178,16 +188 @@
+-        let generation = self.state.generation.fetch_add(1, Ordering::AcqRel) + 1;
+-        self.state.running.store(true, Ordering::Release);
+-        let _ = self.alive.send(true);
+-        let inputs = self.inputs.clone();
+-        let outgoing = Arc::clone(&self.outgoing);
+-        let guard = CarrierGuard {
+-            state: Arc::clone(&self.state),
+-            alive: self.alive.clone(),
+-            generation,
+-        };
+-        let handle = tokio::spawn(async move {
+-            let _guard = guard;
+-            let rx = outgoing.lock_owned().await;
+-            transfer(inputs, IpPacketReceiver(rx)).await
+-        });
+-        *self.carrier.lock().unwrap() = Some(handle);
++        link.attach(self.inputs.clone(), transfer);
+@@ -339 +334,76 @@
+-impl Drop for Session {
++impl Switchable {
++    fn new(sources: Vec<mpsc::Receiver<Vec<u8>>>) -> Self {
++        let (output, packets) = mpsc::channel::<Vec<u8>>(128);
++        let (alive, alive_rx) = watch::channel(false);
++        let pump = tokio::spawn(async move {
++            let mut tasks = JoinSet::new();
++            for mut source in sources {
++                let output = output.clone();
++                let mut alive_rx = alive_rx.clone();
++                tasks.spawn(async move {
++                    while let Some(packet) = source.recv().await {
++                        if !*alive_rx.borrow_and_update() {
++                            continue;
++                        }
++                        tokio::select! {
++                            biased;
++                            sent = output.send(packet) => {
++                                if sent.is_err() {
++                                    break;
++                                }
++                            }
++                            changed = alive_rx.changed() => {
++                                if changed.is_err() {
++                                    break;
++                                }
++                            }
++                        }
++                    }
++                });
++            }
++            drop(output);
++            while tasks.join_next().await.is_some() {}
++        });
++        Self {
++            outgoing: Arc::new(AsyncMutex::new(packets)),
++            alive,
++            state: Arc::new(CarrierState {
++                running: AtomicBool::new(false),
++                generation: AtomicU64::new(0),
++            }),
++            pump,
++            carrier: Mutex::new(None),
++        }
++    }
++
++    fn attach<F, Fut>(&self, inputs: Vec<IpPacketSender>, transfer: F)
++    where
++        F: FnOnce(Vec<IpPacketSender>, IpPacketReceiver) -> Fut + Send + 'static,
++        Fut: Future<Output = io::Result<()>> + Send + 'static,
++    {
++        if let Some(previous) = self.carrier.lock().unwrap().take() {
++            previous.abort();
++        }
++        let _ = self.alive.send(false);
++        if let Ok(mut rx) = self.outgoing.try_lock() {
++            while rx.try_recv().is_ok() {}
++        }
++        let generation = self.state.generation.fetch_add(1, Ordering::AcqRel) + 1;
++        self.state.running.store(true, Ordering::Release);
++        let _ = self.alive.send(true);
++        let outgoing = Arc::clone(&self.outgoing);
++        let guard = CarrierGuard {
++            state: Arc::clone(&self.state),
++            alive: self.alive.clone(),
++            generation,
++        };
++        let handle = tokio::spawn(async move {
++            let _guard = guard;
++            let rx = outgoing.lock_owned().await;
++            transfer(inputs, IpPacketReceiver(rx)).await
++        });
++        *self.carrier.lock().unwrap() = Some(handle);
++    }
++}
++
++impl Drop for Switchable {
+@@ -407 +477,5 @@
+-        let _ = input.try_send(packet);
++        if matches!(input.try_send(packet),Err(mpsc::error::TrySendError::Full(_))) {
++            static LOST: std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
++            let count=LOST.fetch_add(1,Ordering::Relaxed)+1;
++            if count == 1 || count.is_multiple_of(128) { eprintln!("input_loss {count}"); }
++        }
+--- a/src/tunnel/ip_device.rs
++++ b/src/tunnel/ip_device.rs
+@@ -37 +37,16 @@
+-    let (input, incoming) = mpsc::channel(INPUT_QUEUE);
++    let (send, outgoing) = mpsc::channel(QUEUE_SIZE);
++    let (net, input) = stack_to(local, mtu, congestion, buffers, send).await?;
++    Ok((net, input, outgoing))
++}
++
++/// Send both TCP and UDP directly into a single carrier queue.
++pub(crate) async fn stack_to(
++    local: IpNet,
++    mtu: usize,
++    congestion: Algorithm,
++    buffers: BufferSize,
++    send: mpsc::Sender<Packet>,
++) -> io::Result<(Net, mpsc::Sender<Packet>)> {
++    let option = std::env::var("OXIDEPATH_TEST_TCP").unwrap_or_default();
++    let depth = option.split('-').find_map(|t|t.strip_prefix("queue")?.parse::<usize>().ok()).unwrap_or(1);
++    let (input, incoming) = mpsc::channel(INPUT_QUEUE*depth);
+@@ -39,5 +54,3 @@
+-    let (send, outgoing) = mpsc::channel(QUEUE_SIZE);
+-    let output = send.clone();
+-    let udp = smoltcp::start(local, mtu, buffers, receive, send).await?;
+-    let tcp = ip_tcp::Net::start(local.addr(), mtu, congestion, incoming, others, output);
+-    Ok((Net { tcp, udp }, input, outgoing))
++    let udp = smoltcp::start(local, mtu, buffers, receive, send.clone()).await?;
++    let tcp = ip_tcp::Net::start(local.addr(), mtu, congestion, incoming, others, send);
++    Ok((Net { tcp, udp }, input))
+--- a/src/outbound/tailscale/mod.rs
++++ b/src/outbound/tailscale/mod.rs
+@@ -411 +411,10 @@
+-        let session = Session::new(&netmap.addresses, MTU, STACK, remote).await?;
++        let option = std::env::var("OXIDEPATH_TEST_TCP").unwrap_or_default();
++        let stack = StackSettings { congestion: Algorithm::named(option.split('-').next().unwrap()), ..STACK };
++        let session = if option.ends_with("-direct") {
++        let (session, inputs) = Session::direct(
++            &netmap.addresses, MTU, stack, remote, runtime.handle.packets.clone(),
++        ).await?;
++        *runtime.handle.sink.lock().unwrap() = Some(inputs);
++            session
++        } else {
++        let session = Session::new(&netmap.addresses, MTU, stack, remote).await?;
+@@ -422,0 +432,2 @@
++            session
++        };
+--- a/src/tunnel/ip_tcp/connection.rs
++++ b/src/tunnel/ip_tcp/connection.rs
+@@ -112,0 +113,11 @@
++    received_for_test: u64,
++    gaps_for_test: u64,
++    duplicates_for_test: u64,
++    recv_at_for_test: Instant,
++    sent_acks_for_test: u64,
++    started_for_test: Instant,
++    sampled_for_test: Instant,
++    losses_for_test: u64,
++    timeouts_for_test: u64,
++    samples_for_test: u64,
++    algorithm_for_test: Algorithm,
+@@ -212,0 +224,11 @@
++            received_for_test: 0,
++            gaps_for_test: 0,
++            duplicates_for_test: 0,
++            recv_at_for_test: now,
++            sent_acks_for_test: 0,
++            started_for_test: now,
++            sampled_for_test: now,
++            losses_for_test: 0,
++            timeouts_for_test: 0,
++            samples_for_test: 0,
++            algorithm_for_test: algorithm,
+@@ -269 +291,5 @@
+-            receive_window: INITIAL_RECEIVE_WINDOW,
++            receive_window: match std::env::var("OXIDEPATH_TEST_TCP").unwrap_or_default() {
++                mode if mode.contains("wide16") => MAX_RECEIVE_WINDOW,
++                mode if mode.contains("wide4") => 4 << 20,
++                _ => INITIAL_RECEIVE_WINDOW,
++            },
+@@ -739,0 +766,14 @@
++        if !segment.payload.is_empty() {
++            self.received_for_test += 1;
++            self.gaps_for_test += u64::from(start > next);
++            self.duplicates_for_test += u64::from(start < next);
++            if now.saturating_duration_since(self.recv_at_for_test) >= Duration::from_millis(250) {
++                self.recv_at_for_test = now;
++                eprintln!("receive_sample {} {} {} {} {} {} {} {} {} {} {} {}",
++                    now.saturating_duration_since(self.started_for_test).as_millis(),
++                    self.receive_window, self.advertised.saturating_sub(self.receive_next),
++                    self.receive_next, self.consumed, self.received_for_test, self.sent_acks_for_test,
++                    self.gaps_for_test, self.duplicates_for_test, self.smoothed_rtt.unwrap_or_default().as_micros(),
++                    self.min_rtt.as_micros(), self.mss);
++            }
++        }
+@@ -1206,0 +1247,14 @@
++        self.losses_for_test += settled.lost.len() as u64;
++        self.timeouts_for_test += u64::from(timeout);
++        self.samples_for_test += 1;
++        if now.saturating_duration_since(self.sampled_for_test) >= Duration::from_millis(250) {
++            self.sampled_for_test = now;
++            eprintln!("tcp_sample {:?} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
++                self.algorithm_for_test, now.saturating_duration_since(self.started_for_test).as_millis(),
++                self.control.window(), self.in_flight, self.acknowledged, self.next,
++                self.peer_limit.saturating_sub(self.acknowledged),
++                self.losses_for_test, self.timeouts_for_test, self.samples_for_test,
++                settled.smoothed_rtt.as_micros(), settled.min_rtt.as_micros(),
++                u8::from(settled.window_limited), u8::from(settled.recovering),
++                self.packet, self.sacked_segments);
++        }
+@@ -1363,0 +1418 @@
++        self.sent_acks_for_test += 1;
+--- a/src/egress.rs
++++ b/src/egress.rs
+@@ -468 +468,3 @@
+-    let _ = socket.set_recv_buffer_size(BUFFER_SIZE);
++    let option = std::env::var("OXIDEPATH_TEST_TCP").unwrap_or_default();
++    let receive = option.split('-').find_map(|t|t.strip_prefix("rx")?.parse::<usize>().ok()).unwrap_or(1);
++    let _ = socket.set_recv_buffer_size(BUFFER_SIZE*receive);
+--- a/benchmarks/bench_tunnel.py
++++ b/benchmarks/bench_tunnel.py
+@@ -252 +252,21 @@
+-                    return measure(run, pid, options, interfaces, path=peer.path, peer_pid=server.pid)
++                    result = measure(run, pid, options, interfaces, path=peer.path, peer_pid=server.pid)
++                    fields = "ms cwnd inflight acked next peer_window losses timeouts acks srtt_us min_us limited recovering packets sacked".split()
++                    samples = []
++                    receive = []
++                    keys = "ms rwnd offered next consumed packets acks gaps dups srtt_us min_us mss".split()
++                    policy = os.environ["OXIDEPATH_TEST_TCP"].split("-")[0]
++                    for line in (directory/"proxy.log").read_text(errors="replace").splitlines():
++                        parts = line.split()
++                        if len(parts)==2 and parts[0]=="input_loss":
++                            result["input_loss"]=int(parts[1])
++                        if len(parts) == 13 and parts[0]=="receive_sample":
++                            receive.append(dict(zip(keys, map(int,parts[1:]), strict=True)))
++                        if len(parts) == 17 and parts[0]=='tcp_sample':
++                            assert parts[1].lower() == policy
++                            samples.append(dict(zip(fields, map(int,parts[2:]), strict=True)))
++                    if policy in ('cubic','reno','bbr','bbr3'):
++                        assert samples, "missing TCP counters"
++                        result['tcp'] = samples
++                        assert receive, "missing receive statistics"
++                        result["receive"] = receive
++                    return result
+@@ -479,0 +500 @@
++                        env=os.environ|{'OXIDEPATH_TEST_TCP': name},
+@@ -482,0 +504 @@
++                        print(completed.stderr[-1600:],file=sys.stderr)

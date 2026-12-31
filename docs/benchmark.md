@@ -4,6 +4,8 @@
 
 ## 当前重点
 
+[ARM64 隧道、内存与新协议复测](../benchmarks/results/2026-12-31-linux-aarch64-tunnels/)覆盖 Naive、Sudoku v2、TUN、Tailscale、ZeroTier、DNS 和 SSH。逐包丢失和保留系统分段卸载的数据分别比较。[Windows TUN 复测](../benchmarks/results/2026-12-31-windows-tun/)记录不同缓冲区配置对吞吐、UDP 突发收发和工作集的影响。两份报告均区分正式构建与诊断补丁。
+
 **alpha.14 与 mihomo v1.19.36。** 在四核 ARM64 主机上，每个方向传 256 MiB，三轮轮换。48 项吞吐比值的几何平均为 110.14%，每 GiB CPU 时间为 85.20%，峰值 RSS 为 54.03%。TUIC 服务端上传吞吐为对照的 88.5%，XHTTP 客户端上传 CPU 时间高 56.8%。完整配置下 1,000 条连接下载的峰值 RSS 为 37.3 MiB，断开 28 秒后为 32.1 MiB。TUN 的 system 配置 300 连接下载峰值比 mihomo 高 5.1 MiB。50 毫秒往返时延下，ZeroTier 和 Tailscale 上传吞吐分别为对照的 48.7% 和 68.5%。[测量条件、三方对照和原始数据](../benchmarks/results/2026-12-31-linux-aarch64-mihomo-1.19.36/)
 
 以下是以往各轮结果，使用当时的程序、负载和基准版本。
