@@ -1789,7 +1789,7 @@ rules:
 
 目标可以是尾网 IP、MagicDNS 全名或短名，域名经尾网 DNS 解析；无法解析的名称立即失败。`accept-routes: true` 才使用其他节点通告的子网路由，每次启动都按当前配置决定。`exit-node` 可写对端的尾网 IP、节点名或 `auto:any`，该对端须通告出口节点。`exit-node-allow-lan-access` 与固定版一样不改变用户态转发。名称服务器 `tailscale://<节点名>` 或 `ts://<节点名>` 经同名出站回答 MagicDNS，尾网外名称转给控制面下发的解析器，没有解析器时返回 SERVFAIL。
 
-控制面下发已知公共 DNS 地址时，优先经 HTTPS POST 查询。普通 IP 地址可在 500 毫秒后经 UDP 和 TCP 查询，同一服务商同一地址族的备用地址再等 200 毫秒。编码了 NextDNS 配置的 IPv6 地址仅走 HTTPS。显式 HTTPS 只接受固定版已知的服务商和路径（包括带配置标识的 NextDNS 和 Control D），使用系统根证书和 TLS 1.3，可协商 HTTP/2。未知 HTTPS 地址不转给系统 DNS。控制面下发的 HTTP 对端也使用 POST。这些规则只适用于尾网解析器。
+控制面下发已知公共 DNS 地址时，优先经 HTTPS POST 查询。普通 IP 地址可在 500 毫秒后经 UDP 和 TCP 查询，同一服务商同一地址族的备用地址再等 200 毫秒。编码了 NextDNS 配置的 IPv6 地址仅走 HTTPS。显式 HTTPS 只接受固定版已知的服务商和路径（包括带配置标识的 NextDNS 和 Control D），使用系统根证书和 TLS 1.3，可协商 HTTP/2。未知 HTTPS 地址不转给系统 DNS。控制面下发的 HTTP 对端也使用 POST。对端仅改名时，MagicDNS 使用新名称，已建立的解析连接继续复用。解析器或路由变化时重新建连，空闲连接在 10 秒后关闭。这些规则只适用于尾网解析器。
 
 控制面连接只信任系统根证书，自签证书可用 `SSL_CERT_FILE` 指定，`tls.custom-certificates` 不生效。控制面与 DERP 连接使用节点的 `interface-name`、`routing-mark` 和 `dialer-proxy`。
 

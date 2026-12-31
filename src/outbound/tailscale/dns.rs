@@ -155,6 +155,18 @@ impl Snapshot {
         snapshot
     }
 
+    pub(super) fn reuse_resolvers(&mut self, previous: &Self) {
+        if self.local == previous.local
+            && self.defaults == previous.defaults
+            && self.routes == previous.routes
+        {
+            self.defaults.clone_from(&previous.defaults);
+            for ((_, route), (_, old)) in self.routes.iter_mut().zip(&previous.routes) {
+                route.clone_from(old);
+            }
+        }
+    }
+
     fn lookup(&self, name: &str) -> Option<&Vec<IpAddr>> {
         if let Some(found) = self.hosts.get(name) {
             return Some(found);
@@ -385,6 +397,43 @@ mod tests {
         query.metadata.recursion_desired = true;
         query.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
         snapshot.respond(&query)
+    }
+
+    #[test]
+    fn rename_reuses_resolvers_but_new_url_or_split_route_drops_sessions() {
+        use super::super::tailcfg::Resolver;
+        let me = node(2, "edge.ts.example.", &["100.64.0.2/32"]);
+        let mut peer = node(1, "peer.ts.example.", &["100.64.0.1/32"]);
+        let web = Resolver {
+            addr: "http://100.64.0.1/dns-query".into(),
+        };
+        let mut dns = DnsConfig {
+            proxied: true,
+            resolvers: vec![web.clone()],
+            routes: [("split.test".into(), Some(vec![web]))].into(),
+            ..DnsConfig::default()
+        };
+        let before = Snapshot::build(&me, &[&peer], &dns, false);
+        peer.name = "renamed.ts.example.".into();
+        let mut after = Snapshot::build(&me, &[&peer], &dns, false);
+        after.reuse_resolvers(&before);
+        assert!(Arc::ptr_eq(&before.defaults, &after.defaults));
+        assert!(Arc::ptr_eq(&before.routes[0].1, &after.routes[0].1));
+        assert!(after.lookup("peer.ts.example.").is_none());
+        assert_eq!(
+            before.lookup("peer.ts.example."),
+            after.lookup("renamed.ts.example.")
+        );
+        dns.resolvers[0].addr.push_str("?new");
+        let mut changed = Snapshot::build(&me, &[&peer], &dns, false);
+        changed.reuse_resolvers(&after);
+        assert!(!Arc::ptr_eq(&after.defaults, &changed.defaults));
+        assert!(!Arc::ptr_eq(&after.routes[0].1, &changed.routes[0].1));
+        dns.routes.clear();
+        let mut removed = Snapshot::build(&me, &[&peer], &dns, false);
+        removed.reuse_resolvers(&changed);
+        assert!(!Arc::ptr_eq(&changed.defaults, &removed.defaults));
+        assert!(removed.routes.is_empty());
     }
 
     #[test]

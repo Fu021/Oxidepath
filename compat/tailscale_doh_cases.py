@@ -13,6 +13,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
+import time
 from typing import NamedTuple
 from urllib.parse import urlsplit, parse_qs
 
@@ -99,6 +100,8 @@ class ResolverLab(NamedTuple):
     endpoints: list
     fallback: UDPServer
     profile: UDPServer
+    control: base.Headscale
+    peer: str
 
 
 @contextmanager
@@ -153,15 +156,50 @@ def resolver_lab(binary, h2_fixture):
             with running_process(binary, json.dumps(config), mixed,
                                  environment={"SSL_CERT_FILE": str(ca[0])}) as (_, process):
                 wait_for_controller(api)
-                base.warm_up(mixed, next(ip for ip in peer if "." in ip), echo)
-                yield ResolverLab(process.pid, dns, split, endpoints, fallback, profile)
+                peer_ip = next(ip for ip in peer if "." in ip)
+                base.warm_up(mixed, peer_ip, echo)
+                yield ResolverLab(process.pid, dns, split, endpoints, fallback, profile, control, peer_ip)
+
+
+def rename_sessions(lab):
+    """A MagicDNS name change updates the map without changing the DNS routes."""
+    def request(prefix):
+        clients = {}
+        for suffix in ("public.test", "h2.test", "peer.test"):
+            name = f"{prefix}.{suffix}"
+            result = dns_query(lab.dns, name, 1)
+            if result.get("rcode") or not result.get("answers"):
+                raise RuntimeError(f"Missing resolver reply for {name}: {result}")
+            clients[suffix] = next(server.sessions[name + "."] for server in lab.endpoints
+                                   if name + "." in server.sessions)
+        return clients
+
+    def renamed():
+        nonlocal touched
+        # Keep the sessions active even if propagation takes longer than the
+        # resolver's ten-second idle timeout. Use fresh names to skip DNS caches.
+        if time.monotonic() - touched > 2:
+            request(f"keep{time.monotonic_ns()}")
+            touched = time.monotonic()
+        result = dns_query(lab.dns, "renamed." + base.DOMAIN, 1)
+        return any(record[4] == lab.peer for record in result.get("answers", []))
+
+    node = lab.control.node("peer")
+    before = request("before")
+    touched = time.monotonic()
+    lab.control.run("nodes", "rename", "-i", str(node["id"]), "renamed")
+    time.sleep(1.6)
+    base.wait_for(renamed, 25, "renamed peer via MagicDNS")
+    after = request("after")
+    return {"tailscale-doh-rename-" + name: bool(key[1] and key == after[name])
+            for name, key in before.items()}
 
 
 def observe(binary, h2_fixture):
     with resolver_lab(binary, h2_fixture) as lab:
-        _, dns, split, endpoints, fallback, profile = lab
+        dns, endpoints = lab.dns, lab.endpoints
         results = {}
-        for domain in split:
+        for domain in lab.split:
             probes = ["ok"]
             if domain in ("public.test", "peer.test", "h2.test"):
                 probes += ["v6", "mime", "status"]
@@ -172,13 +210,14 @@ def observe(binary, h2_fixture):
                 results["tailscale-doh-" + name] = dns_query(dns, name, 28 if prefix == "v6" else 1)
         # Preserve every distinct request, including retries whose format changed.
         results["tailscale-doh-requests"] = sorted(set().union(*(server.observed for server in endpoints)))
-        results["tailscale-doh-udp"] = sorted(name for _, name, _ in fallback.queries)
-        results["tailscale-doh-profile-udp"] = sorted(name for _, name, _ in profile.queries)
+        results["tailscale-doh-udp"] = sorted(name for _, name, _ in lab.fallback.queries)
+        results["tailscale-doh-profile-udp"] = sorted(name for _, name, _ in lab.profile.queries)
         sessions = {name: key for server in endpoints for name, key in server.sessions.items()}
         for suffix in ("public.test.", "peer.test.", "h2.test."):
             first = sessions.get("ok." + suffix)
             second = sessions.get("v6." + suffix)
             results["tailscale-doh-reuse-" + suffix[:-1]] = bool(first and first[1] and first == second)
+        results.update(rename_sessions(lab))
         return results
 
 

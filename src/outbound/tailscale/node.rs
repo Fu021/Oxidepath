@@ -331,6 +331,19 @@ fn prefs<'a>(settings: &'a Settings, url: &'a ControlUrl) -> state::Prefs<'a> {
 }
 
 impl Session<'_> {
+    fn publish(&self, mut netmap: Netmap) {
+        // Drop the watch read lock before replacing the value.
+        let previous = self.netmaps.borrow().clone();
+        if let Some(previous) = previous
+            && previous.node_key.0 == netmap.node_key.0
+            && previous.addresses == netmap.addresses
+            && previous.routes == netmap.routes
+        {
+            netmap.dns.reuse_resolvers(&previous.dns);
+        }
+        self.netmaps.send_replace(Some(Arc::new(netmap)));
+    }
+
     async fn login(&mut self, client: &Client, node_key: &Private) -> io::Result<state::Login> {
         let settings = self.settings;
         let followup = self.pending.take().map(|(_, url)| url).unwrap_or_default();
@@ -488,7 +501,7 @@ impl Session<'_> {
                             settings.log(LogLevel::Warning, format_args!("save state: {e}"));
                         }
                     }
-                    self.netmaps.send_replace(Some(Arc::new(netmap)));
+                    self.publish(netmap);
                 }
                 changed = self.local.changed() => {
                     if changed.is_err() {
@@ -512,7 +525,7 @@ impl Session<'_> {
                         if let Some(netmap) = state.build(settings, &node_key, &local)
                             && state.suggested != previous
                         {
-                            self.netmaps.send_replace(Some(Arc::new(netmap)));
+                            self.publish(netmap);
                         }
                     }
                 }

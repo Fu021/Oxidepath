@@ -27,6 +27,17 @@ pub(super) enum Endpoint {
     Web(Arc<Client>),
 }
 
+// Compare the resolver configuration, never the state of an in-flight query.
+impl PartialEq for Endpoint {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Plain(a, delay), Self::Plain(b, other_delay)) => a == b && delay == other_delay,
+            (Self::Web(a), Self::Web(b)) => a.url == b.url && a.targets == b.targets,
+            _ => false,
+        }
+    }
+}
+
 fn resolver_address(text: &str) -> Option<SocketAddr> {
     text.parse().ok().or_else(|| {
         text.parse::<IpAddr>()
@@ -35,8 +46,8 @@ fn resolver_address(text: &str) -> Option<SocketAddr> {
     })
 }
 
-/// Share sessions across split DNS routes of one netmap. A new map drops the old
-/// sessions, including connections made via a peer whose route has disappeared.
+/// Share sessions across split DNS routes. Snapshot updates may retain a plan
+/// only while both the resolver configuration and the peer routes stay valid.
 #[derive(Default)]
 pub(super) struct Plan {
     clients: HashMap<String, Arc<Client>>,
