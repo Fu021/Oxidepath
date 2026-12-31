@@ -1,0 +1,152 @@
+--- a/src/outbound/socks5.rs
++++ b/src/outbound/socks5.rs
+@@ -119,0 +120,7 @@
++    pub(crate) fn cancelled(&self) -> bool {
++        self.headers
++            .accounting
++            .iter()
++            .any(|hop| *hop.guard.cancelled.borrow())
++    }
++
+@@ -226 +233,16 @@
+-pub(crate) type Socks5Outbound = Socks5Association<Socks5Relay>;
++pub(crate) type Socks5Outbound<D = Socks5Datagrams> = Socks5Association<Socks5Relay<D>>;
++
++impl Socks5Association<Socks5Relay> {
++    // Share only the UDP data path. The association still owns the control
++    // stream and is the only task that can receive replies.
++    pub(crate) fn share_socket(self) -> Socks5Outbound<Arc<Socks5Datagrams>> {
++        let datagrams = match self.datagrams {
++            Socks5Relay::Socket(socket) => Socks5Relay::Socket(Arc::new(socket)),
++            Socks5Relay::Proxy(proxy) => Socks5Relay::Proxy(proxy),
++        };
++        Socks5Association {
++            datagrams,
++            control: self.control,
++        }
++    }
++}
+@@ -229,2 +251,2 @@
+-pub(crate) enum Socks5Relay {
+-    Socket(Socks5Datagrams),
++pub(crate) enum Socks5Relay<D = Socks5Datagrams> {
++    Socket(D),
+@@ -249 +271 @@
+-impl Socks5Relay {
++impl<D: std::borrow::Borrow<Socks5Datagrams>> Socks5Relay<D> {
+@@ -252 +274 @@
+-            Self::Socket(path) => &path.headers,
++            Self::Socket(path) => &path.borrow().headers,
+@@ -264 +286 @@
+-            Self::Socket(socket) => socket.send(packet).await.map(|_| ()),
++            Self::Socket(socket) => socket.borrow().send(packet).await.map(|_| ()),
+@@ -276 +298 @@
+-            Self::Socket(socket) => socket.recv_any_source(buffer).await,
++            Self::Socket(socket) => socket.borrow().recv_any_source(buffer).await,
+@@ -286,0 +309 @@
++        let path = path.borrow();
+@@ -296 +319 @@
+-            Self::Socket(socket) => socket.recv(buffer).await,
++            Self::Socket(socket) => socket.borrow().recv(buffer).await,
+--- a/src/inbound/socks5_udp.rs
++++ b/src/inbound/socks5_udp.rs
+@@ -28,3 +28,3 @@
+-        ShadowsocksAssociation, Socks5Controls, Socks5Outbound, Socks5Relay, SsrAssociation,
+-        SudokuAssociation, TrojanAssociation, TrustTunnelAssociation, TuicAssociation,
+-        VlessAssociation, VmessAssociation, WireGuardAssociation,
++        ShadowsocksAssociation, Socks5Controls, Socks5Datagrams, Socks5Outbound, Socks5Relay,
++        SsrAssociation, SudokuAssociation, TrojanAssociation, TrustTunnelAssociation,
++        TuicAssociation, VlessAssociation, VmessAssociation, WireGuardAssociation,
+@@ -361 +361 @@
+-/// 直连会话的上行捷径。目标已由会话解析过、且没有数据报在会话中排队时，监听任务直接从会话的
++/// 直连和 SOCKS5 会话的上行捷径。目标已由会话解析过、且没有数据报在会话中排队时，监听任务直接从会话的
+@@ -367,5 +367,10 @@
+-    path: std::sync::Mutex<Option<DirectPath>>,
+-}
+-
+-struct DirectPath {
+-    socket: Arc<UdpSocket>,
++    path: std::sync::Mutex<Option<ReadyPath>>,
++}
++
++enum Uplink {
++    Direct(Arc<UdpSocket>),
++    Socks5(Arc<Socks5Datagrams>, Arc<Config>),
++}
++
++struct ReadyPath {
++    socket: Uplink,
+@@ -382 +387 @@
+-    fn send(&self, host: &str, port: u16, payload: &[u8]) -> bool {
++    fn send(&self, host: &str, port: u16, payload: &[u8], scratch: &mut Vec<u8>) -> bool {
+@@ -397 +402,13 @@
+-        match path.socket.try_send_to(payload, address) {
++        let result = match &path.socket {
++            Uplink::Direct(socket) => socket.try_send_to(payload, address),
++            Uplink::Socks5(socket, config) => {
++                // Recheck the actual port for every packet. Listener changes
++                // and cancellation at a nested hop must stop this path too.
++                if config.listens_on(address, true) || socket.cancelled() {
++                    return false;
++                }
++                encode(scratch, address, payload);
++                socket.try_send(scratch)
++            }
++        };
++        match result {
+@@ -493,0 +511 @@
++    let mut scratch = Vec::new();
+@@ -546 +564 @@
+-            if session.shortcut.send(host, port, payload) {
++            if session.shortcut.send(host, port, payload, &mut scratch) {
+@@ -670 +688,4 @@
+-async fn receive_socks5(relay: Option<&mut Socks5Relay>, buffer: &mut [u8]) -> io::Result<usize> {
++async fn receive_socks5(
++    relay: Option<&mut Socks5Relay<Arc<Socks5Datagrams>>>,
++    buffer: &mut [u8],
++) -> io::Result<usize> {
+@@ -854 +875 @@
+-    let mut association: Option<Socks5Outbound> = None;
++    let mut association: Option<Socks5Outbound<Arc<Socks5Datagrams>>> = None;
+@@ -1108 +1129 @@
+-                    association = Some(opened);
++                    association = Some(opened.share_socket());
+@@ -1337,11 +1358,22 @@
+-                        if direct_ip_version.is_some()
+-                            && let (Some(shortcut), Some(socket), Some(guard), Some(ip)) = (&shortcut, &direct, &guard, socket_ip)
+-                        {
+-                            shortcut.0.path.lock().unwrap().get_or_insert_with(|| DirectPath {
+-                                socket: Arc::clone(socket),
+-                                socket_ips: HashMap::new(),
+-                                uploads: guard.uploads(),
+-                                cancelled: guard.cancelled.clone(),
+-                                loading: snapshot.loading_state(),
+-                                last_sent: Instant::now(),
+-                            }).socket_ips.insert(key.clone(), ip);
++                        if let (Some(shortcut), Some(guard)) = (&shortcut, &guard) {
++                            let route = match (direct_ip_version, &direct, socket_ip, &association) {
++                                (Some(_), Some(socket), Some(ip), _) => Some((Uplink::Direct(Arc::clone(socket)), ip)),
++                                (_, _, _, Some(relay)) if shortcut_enabled() => match &relay.datagrams {
++                                    Socks5Relay::Socket(socket) => Some((
++                                        Uplink::Socks5(Arc::clone(socket), Arc::clone(config)),
++                                        address.ip(),
++                                    )),
++                                    Socks5Relay::Proxy(_) => None,
++                                },
++                                _ => None,
++                            };
++                            if let Some((socket, ip)) = route {
++                                shortcut.0.path.lock().unwrap().get_or_insert_with(|| ReadyPath {
++                                    socket,
++                                    socket_ips: HashMap::new(),
++                                    uploads: guard.uploads(),
++                                    cancelled: guard.cancelled.clone(),
++                                    loading: snapshot.loading_state(),
++                                    last_sent: Instant::now(),
++                                }).socket_ips.insert(key.clone(), ip);
++                            }
+@@ -1600,0 +1633,4 @@
++
++fn shortcut_enabled() -> bool {
++    std::env::current_exe().unwrap().parent().unwrap().file_name().unwrap() == "up-fast"
++}
