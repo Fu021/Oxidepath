@@ -948,6 +948,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mux_server_appends_extended_connect_after_go_settings() {
+        let (local, mut remote) = duplex(1024);
+        remote.write_all(PREFACE).await.unwrap();
+        remote
+            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let _server = accept_with_frame(local, MUX_FRAME).await.unwrap();
+
+        let mut expected = vec![0, 0, 36, 4, 0, 0, 0, 0, 0];
+        for (key, value) in [
+            (5_u16, 32768_u32),
+            (3, 250),
+            (6, 1_048_896),
+            (1, 4096),
+            (4, 1_048_576),
+            (8, 1),
+        ] {
+            expected.extend(key.to_be_bytes());
+            expected.extend(value.to_be_bytes());
+        }
+        let mut received = vec![0; expected.len()];
+        timeout(Duration::from_secs(2), remote.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
     async fn client_opening_is_one_write_with_go_settings() {
         let (local, mut remote) = duplex(1 << 16);
         let writes = std::sync::Arc::default();

@@ -250,7 +250,7 @@ impl Settings {
             initial_window_size: Some(window),
             max_frame_size: Some(frame),
             max_header_list_size: Some(headers),
-            enable_connect_protocol: None,
+            enable_connect_protocol,
             ..
         } = *self
         {
@@ -259,6 +259,9 @@ impl Settings {
             f(MaxHeaderListSize(headers));
             f(HeaderTableSize(table));
             f(InitialWindowSize(window));
+            if let Some(value) = enable_connect_protocol {
+                f(EnableConnectProtocol(value));
+            }
             return;
         }
 
