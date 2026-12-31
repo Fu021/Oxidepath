@@ -30,7 +30,7 @@ use crate::{
     },
 };
 
-use super::Target;
+use super::{Network, Target};
 
 const LIMIT: usize = 64 * 1024;
 const READ_WINDOW: Duration = Duration::from_secs(1);
@@ -260,7 +260,7 @@ impl Sniffer {
         config: &Config,
         resolver: Option<&Resolver>,
     ) -> Option<UdpProbe<'_>> {
-        if !self.should_sniff(target, source, config, resolver) {
+        if !self.should_sniff(Network::Udp, target, source, config, resolver) {
             return None;
         }
         let probe = self
@@ -285,7 +285,7 @@ impl Sniffer {
         self.probes
             .iter()
             .any(|probe| probe.protocol != Protocol::Quic && probe.supports(target.port))
-            && self.should_sniff(target, source, config, resolver)
+            && self.should_sniff(Network::Tcp, target, source, config, resolver)
     }
 
     pub async fn sniff_tcp(
@@ -298,7 +298,7 @@ impl Sniffer {
         resolver: Option<&Resolver>,
     ) -> Option<Detected> {
         let source = client.ip();
-        if !self.should_sniff(target, source, config, resolver) {
+        if !self.should_sniff(Network::Tcp, target, source, config, resolver) {
             return None;
         }
         let http = self
@@ -486,6 +486,7 @@ impl Sniffer {
 
     fn should_sniff(
         &self,
+        network: Network,
         target: &Target,
         source: IpAddr,
         config: &Config,
@@ -496,10 +497,16 @@ impl Sniffer {
             && !self
                 .skip_source
                 .matches(source.to_canonical(), &config.rule_providers)
-            && self.should_probe(target, config, resolver)
+            && self.should_probe(network, target, config, resolver)
     }
 
-    fn should_probe(&self, target: &Target, config: &Config, resolver: Option<&Resolver>) -> bool {
+    fn should_probe(
+        &self,
+        network: Network,
+        target: &Target,
+        config: &Config,
+        resolver: Option<&Resolver>,
+    ) -> bool {
         let Ok(address) = target.host.parse::<IpAddr>() else {
             return config.hosts.resolve(&target.host).1.is_none_or(|address| {
                 !self
@@ -510,23 +517,32 @@ impl Sniffer {
                 .matches(&target.host, &config.rule_providers);
         };
         let address = address.to_canonical();
-        if self
-            .skip_destination
-            .matches(address, &config.rule_providers)
-        {
-            return false;
+        let skipped = || {
+            self.skip_destination
+                .matches(address, &config.rule_providers)
+        };
+        if network == Network::Udp {
+            // UDP 在应用 DNS 映射前按报文的原始 IP 判断。未分配的 fake-IP
+            // 不能借由探测出的域名转发，保留原目标让路由阶段正常丢弃。
+            return self.parse_pure_ip
+                && !skipped()
+                && resolver.is_none_or(|resolver| resolver.recover_host(address).is_ok());
         }
+        // TCP 先恢复域名，已分配的 fake-IP 不再参与目标地址过滤。
+        // 缺失映射时仍可从请求中恢复域名。
         match resolver
             .and_then(|resolver| resolver.recover_host(address).ok())
             .flatten()
         {
-            Some(MappedHost::Real(host)) => {
-                self.force_dns_mapping || self.force_domain.matches(&host, &config.rule_providers)
-            }
             Some(MappedHost::Fake(host)) => {
                 self.force_domain.matches(&host, &config.rule_providers)
             }
-            None => self.parse_pure_ip,
+            Some(MappedHost::Real(host)) => {
+                !skipped()
+                    && (self.force_dns_mapping
+                        || self.force_domain.matches(&host, &config.rule_providers))
+            }
+            None => !skipped() && self.parse_pure_ip,
         }
     }
 }

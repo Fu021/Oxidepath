@@ -372,6 +372,10 @@ sniffer:
 
 `force-domain` 可让指定域名即使已有目标域名也参加探测。`skip-src-address` 和 `skip-dst-address` 可排除匹配的地址。与 mihomo 相同，同一目标 IP 和端口的 TCP 探测连续失败超过 5 次后暂停探测，计数在最近一次失败后保留 10 分钟（最多记录 128 个目标），成功探测会清零；命中 `force-domain` 的连接不受影响。客户端 1 秒内未发数据也算一次失败。客户端未发数据就关闭或重置连接时不计入失败，也不清零计数。`PATCH /configs` 的 `sniffing` 可切换运行中的探测，连接 API 通过 `sniffHost` 回显探测结果。
 
+采用 TUN 或其他以 IP 为目标的入站时，`parse-pure-ip` 和 `force-dns-mapping` 默认均开启。TCP 先还原 DNS 映射，redir-host 可由 `force-dns-mapping` 决定是否探测。已分配的 fake-IP 还原为域名后，需要命中 `force-domain` 才会继续探测，`skip-dst-address` 不匹配已还原的虚拟地址。fake-IP 记录缺失时，仍可从 TCP 请求中恢复域名。
+
+QUIC 按 UDP 原始目标 IP 应用 `parse-pure-ip` 和地址过滤，随后才恢复 DNS 映射。关闭 `parse-pure-ip` 后，从映射还原的域名不会触发探测。缺失映射的 fake-IP 数据报直接丢弃。
+
 ## 配置命名监听器
 
 ```yaml
