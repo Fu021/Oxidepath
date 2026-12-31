@@ -1716,7 +1716,7 @@ SOCKS5 控制连接关闭或收发失败后，设备会按退避间隔（从 100
 
 `ip-stack.mode` 为默认值 `auto` 或 `mips` 时，隧道内 UDP 从 49152 到 65535 选择源端口。设为 `gvisor` 时，范围为 16000 到 65535。这些模式都使用 Rust 用户态网络栈。`ip-stack`、其 `mode` 或 `congestion-controller` 显式设为 `null` 时使用默认值。
 
-`ip-stack.congestion-controller` 选择隧道内 TCP 上传时的拥塞算法，可用 `cubic`（默认）、`reno`、`bbr` 和 `bbr3`，对 WireGuard、MASQUE、OpenVPN 和 ZeroTier 节点生效，Tailscale 固定使用 CUBIC。线路有随机丢包时，`cubic` 和 `reno` 的上传速度会明显受限，可改用 `bbr` 或 `bbr3`。下载速度由目标服务器的算法决定，接收窗口按程序的读取速度从 256 KiB 自动增长，上限约 16 MiB。隧道内的空闲 TCP 连接每 15 秒发送一次保活探测，连续 9 次无应答时断开。
+`ip-stack.congestion-controller` 选择隧道内 TCP 上传时的拥塞算法，可用 `cubic`（默认）、`reno`、`bbr` 和 `bbr3`，对 WireGuard、MASQUE、OpenVPN 和 ZeroTier 节点生效，Tailscale 不读取这一项，当前源码的 Tailscale 内层 TCP 使用 BBRv3，alpha.14 发布包使用 CUBIC。线路有随机丢包时，`cubic` 和 `reno` 的上传速度会明显受限，可改用 `bbr` 或 `bbr3`。下载速度由目标服务器的算法决定，接收窗口按程序的读取速度从 256 KiB 自动增长，上限约 16 MiB。隧道内的空闲 TCP 连接每 15 秒发送一次保活探测，连续 9 次无应答时断开。
 
 `refresh-server-ip-interval` 以秒为单位，默认值为 `0`。设置正值后，达到间隔时由新的 TCP 拨号或 UDP 关联触发对端域名解析。解析到新地址时，已有 TCP 流和 UDP 关联继续使用同一个 WireGuard 会话。多对端设备更新对应的地址映射，保留共享的外层源端口。解析失败时保留旧对端。
 

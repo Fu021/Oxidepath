@@ -56,7 +56,9 @@ const MTU: usize = 1280;
 /// gVisor's first ephemeral port.
 const STACK: StackSettings = StackSettings {
     first_udp_port: 16_000,
-    congestion: Algorithm::Cubic,
+    // Tailscale has no ip-stack selector. Keep random loss on long
+    // direct and relayed paths from stalling the inner TCP upload.
+    congestion: Algorithm::Bbr3,
     input_queue: if cfg!(target_os = "linux") {
         InputQueue::Gro
     } else {
