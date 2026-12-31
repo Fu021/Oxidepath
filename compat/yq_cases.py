@@ -7,6 +7,8 @@ import stat
 import subprocess
 import tempfile
 
+from yq_streams import check_codecs, check_conditions, check_dynamic_paths, check_interpolations, check_partitions
+
 
 CONFIG = """# example
 mixed-port: 7890
@@ -1586,6 +1588,11 @@ def exercise_yq(binary):
             assert "yq-" + name not in results
             results["yq-" + name] = observed
 
+        check_conditions(check)
+        check_dynamic_paths(check)
+        check_interpolations(check)
+        check_partitions(check)
+        check_codecs(check)
         check_locations(check)
         check_anchors(check)
         check_anchor_updates(check)

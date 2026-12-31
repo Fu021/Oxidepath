@@ -44,9 +44,12 @@ Read YAML or JSON from files or standard input. Use - for standard input.
       --yaml-fix-merge-anchor-to-spec  Give explicit keys and earlier maps precedence
       --expression     Explicit expression
       --from-file      Read the expression from a file
+      --security-disable-env-ops   Disable environment operations
+      --security-disable-file-ops  Disable file operations in expressions
 
 Examples:
   oxidepath yq '.proxies[].name' config.yaml
+  oxidepath yq '.proxies[] | split_doc' config.yaml
   oxidepath yq -i '.mixed-port = 7890' config.yaml
   oxidepath yq -o=json -I=0 '.dns' config.yaml"#;
 
@@ -122,10 +125,9 @@ fn execute(args: &[String]) -> Result<()> {
                 }
                 trailing_error = Some(message);
             }
-            for (index, (value, explicit)) in parsed.values.into_iter().enumerate() {
+            for (index, (value, _)) in parsed.values.into_iter().enumerate() {
                 docs.push(input::Document {
                     value,
-                    explicit,
                     file_index,
                     index,
                     name: path,
@@ -151,7 +153,7 @@ fn execute(args: &[String]) -> Result<()> {
     for row in &results {
         budget.visit(&row.node, 0)?;
     }
-    let text = output::render(&results, &docs, &options, output)?;
+    let text = output::render(&results, &options, output)?;
     let missing = options.exit_status && !results.iter().any(|row| row.node.truthy());
     let body = if results.is_empty() {
         ""

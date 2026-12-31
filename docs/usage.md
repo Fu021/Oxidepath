@@ -147,6 +147,10 @@ oxidepath yq -e '.dns.enable' config.yaml
 KEY=mode oxidepath yq '.[strenv(KEY)]' config.yaml
 oxidepath yq '.proxies[-2:] | .[].name' config.yaml
 oxidepath yq '.proxies | group_by(.type)' config.yaml
+oxidepath yq '.proxies[] | if .udp then .name else select(false) end' config.yaml
+FIELD='.dns.enable' oxidepath yq 'eval(strenv(FIELD)) = true' config.yaml
+oxidepath yq '.proxies[] | split_doc' config.yaml
+oxidepath yq '.proxies | pivot | .name' config.yaml
 oxidepath yq 'with(.proxies[] | select(.type == "ss"); .udp = true | .port = 443)' config.yaml
 oxidepath yq 'setpath(["dns", "nameserver", 0]; "1.1.1.1")' config.yaml
 oxidepath yq '(.proxies[].old_port | key) = "port"' example.yaml
@@ -163,6 +167,10 @@ oxidepath yq -i '.mixed-port = 7890 | .dns.enable = true' config.yaml
 - `line`、`column` 返回 YAML 节点的行、列，从 1 开始。读取 JSON 格式输入或新建的字段时返回 0。`parent` 取上一级，`parents` 从近到远列出所有父节点。`document_index`（`di`）和 `file_index`（`fi`）从 0 开始。
 - `delpaths` 按给定顺序删除。若要删除同一列表中的多个原始下标，请先删较大的下标。对不存在的较大下标执行删除可能会在末尾补 `null`。
 - 查询支持动态键、多个下标、切片、父节点、筛选、分组、数组映射、正则捕获、排序和去重。使用 `del(.proxies[1,0])` 可一次删除前两项。`*` 递归合并映射，`*+` 追加数组，`*d` 按下标递归合并数组，`*n` 只补缺失或为空的项，`*?` 只更新已有项。`--from-file` 从文件读取表达式。
+- `if 条件 then 表达式 elif 条件 then 表达式 else 表达式 end` 只计算选中的分支。`elif` 和 `else` 可省略。没有分支匹配且没有 `else` 时保留当前输入。
+- `eval(.field)` 将字段内容当作表达式，可以用作赋值目标。只读取可信的表达式。需要禁用环境变量或文件读取时可用 `--security-disable-env-ops` 和 `--security-disable-file-ops`，嵌套的 `eval` 同样遵守这两个开关。若要对数组逐项计算，可使用 `map(eval(.field))`，以免对多行输入重复计算整组结果。
+- `split_doc`（也写作 `splitDoc`）将各条结果拆成独立 YAML 文档。`di` 在每个输入文档内从零开始编号，`ea` 模式下连续编号。`pivot` 可以把二维数组转置，或将对象列表转换为按字段排列的数组，缺少的位置填空值。
+- `@yaml`、`@json`、`@base64url` 和 `@base64` 将内容转换为字符串。对应的解码操作为 `@yamld`、`@jsond`、`@base64urld` 和 `@base64d`。前两种解码都读取第一份 YAML 或 JSON 文档。`@sh` 只输出转义后的文本，不执行命令。
 - 合并标记可以组合。例如 `*?+` 只更新已有键，遇到数组就追加元素。`*d?` 只更新已有键，数组按下标合并。默认沿用左侧的显式标签，用 `*c` 改用右侧标签。
 - `tag` 读取或设置 YAML 标签，例如 `.name | tag` 和 `.name tag = "!node"`。含显式标签的输入可以原地编辑为 YAML，转换为 JSON 时请另存输出。
 - `with(选区; 修改)` 对选中的每个节点执行一组修改，返回完整输入。需要将父节点的长度写入字段时用 `.count = (parent | length)`，括号限定赋值范围。`setpath` 接受由键名和整数下标组成的数组，路径不存在时自动补全，中间跳过的数组项填为 `null`。

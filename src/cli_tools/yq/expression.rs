@@ -8,6 +8,10 @@ pub(super) enum Expr {
     Input,
     Literal(Node),
     Variable(String),
+    Conditional {
+        branches: Vec<(Expr, Expr)>,
+        fallback: Box<Expr>,
+    },
     Binding {
         source: Box<Expr>,
         name: String,
@@ -46,6 +50,24 @@ struct Parser<'a> {
 }
 
 pub(super) fn parse(text: &str) -> Result<Expr> {
+    let (expr, parser) = prefix(text)?;
+    if !parser.rest.is_empty() {
+        return Err(parser.error());
+    }
+    Ok(expr)
+}
+
+pub(super) fn interpolation(text: &str) -> Result<(Expr, &str)> {
+    // Nested calls and quoted strings can each contain a closing parenthesis.
+    let (expr, parser) = prefix(text)?;
+    let after = parser
+        .rest
+        .strip_prefix(')')
+        .ok_or("unterminated interpolation")?;
+    Ok((expr, after))
+}
+
+fn prefix(text: &str) -> Result<(Expr, Parser<'_>)> {
     let mut parser = Parser {
         source: text,
         rest: text,
@@ -54,10 +76,7 @@ pub(super) fn parse(text: &str) -> Result<Expr> {
     };
     let expr = parser.expr(0)?;
     parser.skip();
-    if !parser.rest.is_empty() {
-        return Err(parser.error());
-    }
-    Ok(expr)
+    Ok((expr, parser))
 }
 
 impl Parser<'_> {
@@ -237,6 +256,139 @@ impl Parser<'_> {
             .find(|(op, _)| self.rest.starts_with(op))
     }
 
+    fn operation(name: &str) -> bool {
+        Property::named(name).is_some()
+            || matches!(
+                name,
+                "eval"
+                    | "pivot"
+                    | "split_doc"
+                    | "splitDoc"
+                    | "fi"
+                    | "fileIndex"
+                    | "file_index"
+                    | "di"
+                    | "documentIndex"
+                    | "document_index"
+                    | "line"
+                    | "column"
+                    | "filename"
+                    | "key"
+                    | "is_key"
+                    | "min"
+                    | "max"
+                    | "with"
+                    | "setpath"
+                    | "path"
+                    | "parent"
+                    | "parents"
+                    | "explode"
+                    | "kind"
+                    | "type"
+                    | "tag"
+                    | "select"
+                    | "first"
+                    | "filter"
+                    | "map"
+                    | "map_values"
+                    | "del"
+                    | "delpaths"
+                    | "pick"
+                    | "omit"
+                    | "flatten"
+                    | "has"
+                    | "keys"
+                    | "all"
+                    | "all_c"
+                    | "any"
+                    | "any_c"
+                    | "not"
+                    | "length"
+                    | "contains"
+                    | "sort"
+                    | "reverse"
+                    | "unique"
+                    | "sort_by"
+                    | "unique_by"
+                    | "group_by"
+                    | "sort_keys"
+                    | "to_entries"
+                    | "from_entries"
+                    | "with_entries"
+                    | "to_yaml"
+                    | "from_yaml"
+                    | "to_json"
+                    | "from_json"
+                    | "to_string"
+                    | "tostring"
+                    | "to_number"
+                    | "tonumber"
+                    | "load"
+                    | "load_str"
+                    | "env"
+                    | "strenv"
+                    | "envsubst"
+                    | "nu"
+                    | "ne"
+                    | "ff"
+                    | "test"
+                    | "sub"
+                    | "match"
+                    | "capture"
+                    | "join"
+                    | "split"
+                    | "trim"
+                    | "upcase"
+                    | "downcase"
+                    | "startswith"
+                    | "endswith"
+                    | "@yaml"
+                    | "@yamld"
+                    | "@jsond"
+                    | "@sh"
+                    | "@base64url"
+                    | "@base64urld"
+                    | "@base64"
+                    | "@base64d"
+                    | "@json"
+                    | "@uri"
+                    | "@urid"
+            )
+    }
+
+    fn conditional(&mut self) -> Result<Expr> {
+        let mut branches = Vec::new();
+        loop {
+            let condition = self.expr(0)?;
+            self.skip();
+            if !self.eat("then") {
+                return Err(if self.rest.starts_with("else") {
+                    "bad expression, `else` must follow `then`".into()
+                } else {
+                    self.error()
+                });
+            }
+            branches.push((condition, self.expr(0)?));
+            self.skip();
+            if !self.eat("elif") {
+                break;
+            }
+        }
+        let fallback = if self.eat("else") {
+            self.expr(0)?
+        } else {
+            Expr::Input
+        };
+        self.skip();
+        if !self.eat("end") {
+            return Err("bad expression, could not find matching `end`".into());
+        }
+        Ok(Expr::Conditional {
+            branches,
+            fallback: Box::new(fallback),
+        })
+    }
+
     fn primary(&mut self) -> Result<Expr> {
         if self.eat("(") {
             let inner = self.expr(0)?;
@@ -315,95 +467,20 @@ impl Parser<'_> {
             return Ok(Expr::Literal(Node::plain(name)));
         }
         self.skip();
+        if name == "if" {
+            return self.conditional();
+        }
         // Reject unknown operations before evaluating their arguments. The diagnostic
         // counts Unicode characters and shows at most sixteen input characters.
-        if Property::named(&name).is_none()
-            && !matches!(
-                name.as_str(),
-                "fi" | "fileIndex"
-                    | "file_index"
-                    | "di"
-                    | "documentIndex"
-                    | "document_index"
-                    | "line"
-                    | "column"
-                    | "filename"
-                    | "key"
-                    | "is_key"
-                    | "min"
-                    | "max"
-                    | "with"
-                    | "setpath"
-                    | "path"
-                    | "parent"
-                    | "parents"
-                    | "explode"
-                    | "kind"
-                    | "type"
-                    | "tag"
-                    | "select"
-                    | "first"
-                    | "filter"
-                    | "map"
-                    | "map_values"
-                    | "del"
-                    | "delpaths"
-                    | "pick"
-                    | "omit"
-                    | "flatten"
-                    | "has"
-                    | "keys"
-                    | "all"
-                    | "all_c"
-                    | "any"
-                    | "any_c"
-                    | "not"
-                    | "length"
-                    | "contains"
-                    | "sort"
-                    | "reverse"
-                    | "unique"
-                    | "sort_by"
-                    | "unique_by"
-                    | "group_by"
-                    | "sort_keys"
-                    | "to_entries"
-                    | "from_entries"
-                    | "with_entries"
-                    | "to_yaml"
-                    | "from_yaml"
-                    | "to_json"
-                    | "from_json"
-                    | "to_string"
-                    | "tostring"
-                    | "to_number"
-                    | "tonumber"
-                    | "load"
-                    | "load_str"
-                    | "env"
-                    | "strenv"
-                    | "envsubst"
-                    | "nu"
-                    | "ne"
-                    | "ff"
-                    | "test"
-                    | "sub"
-                    | "match"
-                    | "capture"
-                    | "join"
-                    | "split"
-                    | "trim"
-                    | "upcase"
-                    | "downcase"
-                    | "startswith"
-                    | "endswith"
-                    | "@base64"
-                    | "@base64d"
-                    | "@json"
-                    | "@uri"
-                    | "@urid"
-            )
-        {
+        if !Self::operation(&name) {
+            // A valid operator prefix is a separate token. Report the position
+            // of the unrecognized suffix (for example, "_by" in "max_by").
+            let start = name
+                .char_indices()
+                .rev()
+                .find(|(end, _)| Self::operation(&name[..*end]))
+                .map_or(0, |(end, _)| end);
+            let token = &token[start..];
             let prefix = &self.source[..self.source.len() - token.len()];
             let line = prefix.matches('\n').count() + 1;
             let column = prefix

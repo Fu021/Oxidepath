@@ -1,8 +1,9 @@
 //! Evaluation keeps each match tied to its source document and path. Updates
 //! use those paths on a copy-on-write tree after selection has finished.
+mod flow;
 mod paths;
 mod traversal;
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use super::{
     Format, MAX_ITEMS, Options, Result,
@@ -32,6 +33,9 @@ impl Step {
 pub(super) struct Row {
     pub node: Node,
     pub doc: usize,
+    // split_doc starts a new document but retains the selected key. Its
+    // output index must never be used to address the source document list.
+    partition: Option<Rc<Partition>>,
     // Computed collections have keys and paths too, but editing them
     // cannot write through to the input.
     path: Vec<Step>,
@@ -40,11 +44,21 @@ pub(super) struct Row {
     is_key: bool,
 }
 
+struct Partition {
+    index: usize,
+    key: Option<Node>,
+}
+
 impl Row {
+    pub(super) fn partition(&self) -> Option<usize> {
+        self.partition.as_ref().map(|p| p.index)
+    }
+
     fn input(doc: usize, node: Node) -> Self {
         Self {
             node,
             doc,
+            partition: None,
             path: Vec::new(),
             attached: true,
             root: None,
@@ -63,6 +77,7 @@ impl Row {
         Self {
             node,
             doc: self.doc,
+            partition: self.partition.clone(),
             path: Vec::new(),
             attached: false,
             root: None,
@@ -78,6 +93,7 @@ impl Row {
         result.root = self.root.clone();
         if result.root.is_none() {
             result.doc = 0;
+            result.partition = None;
         }
         result
     }
@@ -137,6 +153,7 @@ impl Row {
         let path = &self.path;
         let mut row = Self::input(self.doc, self.root.clone()?);
         row.attached = self.attached;
+        row.partition = self.partition.clone();
         for step in &path[..path.len().checked_sub(depth)?] {
             row = match step {
                 Step::Key(key) => row.key(key, false)?,
@@ -193,6 +210,8 @@ struct Context<'a> {
     options: &'a Options,
     variables: HashMap<String, Node>,
     read_only: bool,
+    dynamic_depth: u8,
+    dynamic_work: &'a Cell<usize>,
 }
 
 pub(super) fn evaluate(expr: &Expr, docs: &[Document<'_>], options: &Options) -> Result<Vec<Row>> {
@@ -201,6 +220,8 @@ pub(super) fn evaluate(expr: &Expr, docs: &[Document<'_>], options: &Options) ->
         options,
         variables: HashMap::new(),
         read_only: false,
+        dynamic_depth: 0,
+        dynamic_work: &Cell::new(0),
     };
     let rows = docs
         .iter()
@@ -310,6 +331,14 @@ impl Context<'_> {
                 return Ok(result);
             }
             Expr::Collect(body) => return self.collect_rows(rows, body.as_deref()),
+            Expr::Call(name, args) if name == "eval" && args.len() == 1 => {
+                return self.dynamic(&args[0], rows);
+            }
+            Expr::Call(name, args)
+                if matches!(name.as_str(), "split_doc" | "splitDoc") && args.is_empty() =>
+            {
+                return Ok(flow::split_documents(rows));
+            }
             Expr::Call(name, args) if name == "delpaths" && args.len() == 1 => {
                 return self.delete_paths(rows, &args[0]);
             }
@@ -335,6 +364,9 @@ impl Context<'_> {
         for row in rows {
             match expr {
                 Expr::Input | Expr::Collect(_) | Expr::Binding { .. } => unreachable!(),
+                Expr::Conditional { branches, fallback } => {
+                    self.branch(branches, fallback, row, &mut result)?;
+                }
                 Expr::Variable(name) => {
                     let value = self
                         .variables
@@ -487,8 +519,8 @@ impl Context<'_> {
         let mut output = String::new();
         while let Some((before, tail)) = rest.split_once("\\(") {
             output.push_str(before);
-            let (expr, after) = tail.split_once(')').ok_or("unterminated interpolation")?;
-            let value = self.one(&expression::parse(expr)?, row)?;
+            let (expr, after) = expression::interpolation(tail)?;
+            let value = self.one(&expr, row)?;
             output.push_str(value.text().ok_or("can only interpolate scalar values")?);
             rest = after;
         }
@@ -505,6 +537,22 @@ impl Context<'_> {
         }
         let doc = &self.docs[row.doc];
         let value = match (name, args) {
+            ("@yaml", []) => output::yaml_string(&row.node, self.options)?,
+            ("@yamld" | "@jsond", []) => {
+                // Both short forms read the first YAML document, including JSON.
+                let text = row.node.text().filter(|s| !s.is_empty()).ok_or("EOF")?;
+                let mut node =
+                    input::source(text, Format::Yaml, false, self.options.header_preprocess)?
+                        .complete()?
+                        .into_iter()
+                        .next()
+                        .ok_or("EOF")?
+                        .0;
+                if !text.ends_with('\n') {
+                    node.notes_mut().no_final_newline = true;
+                }
+                node
+            }
             ("@json", []) => Node::string(output::json(
                 &super::anchors::expanded(&row.node, self.options)?,
                 0,
@@ -520,7 +568,9 @@ impl Context<'_> {
                 return Ok(());
             }
             ("fileIndex" | "file_index" | "fi", []) => Node::int(doc.file_index),
-            ("documentIndex" | "document_index" | "di", []) => Node::int(doc.index),
+            ("documentIndex" | "document_index" | "di", []) => {
+                Node::int(row.partition().unwrap_or(doc.index))
+            }
             ("line", []) => Node::int(row.node.location.line),
             ("column", []) => Node::int(row.node.location.column),
             ("parents", []) => row.parents(),
@@ -537,10 +587,24 @@ impl Context<'_> {
                 out.extend(row.parent(depth));
                 return Ok(());
             }
-            ("path", []) => Node::seq(row.path.iter().map(Step::value).collect()),
+            ("path", []) => {
+                let first = row.partition.as_ref().and_then(|p| p.key.clone());
+                Node::seq(
+                    first
+                        .into_iter()
+                        .chain(row.path.iter().map(Step::value))
+                        .collect(),
+                )
+            }
             ("is_key", []) => Node::bool(row.is_key),
             ("key", []) => {
-                out.extend(row.key_node());
+                if row.path.is_empty()
+                    && let Some(key) = row.partition.as_ref().and_then(|p| p.key.clone())
+                {
+                    out.push(Row::standalone(key));
+                } else {
+                    out.extend(row.key_node());
+                }
                 return Ok(());
             }
             ("min" | "max", []) => {
@@ -746,7 +810,7 @@ impl Context<'_> {
                 let regex = self.one(pattern, &row)?;
                 let flags = args.get(1).map(|arg| self.one(arg, &row)).transpose()?;
                 let matches = super::strings::matches(name, &row.node, &regex, flags.as_ref())?;
-                out.extend(matches.into_iter().map(|item| row.value(item)));
+                out.extend(matches.into_iter().map(|item| row.derived(item)));
                 return Ok(());
             }
             ("env" | "strenv", [expr]) => {
@@ -779,7 +843,8 @@ impl Context<'_> {
                 }
                 let path = self.one(expr, &row)?;
                 let path = path.text().ok_or("expected a file name")?;
-                let text = read_file(path)?;
+                let text =
+                    read_file(path).map_err(|error| format!("failed to load {path}: {error}"))?;
                 if name == "load_str" {
                     Node::string(text)
                 } else {
@@ -809,6 +874,7 @@ impl Context<'_> {
             "length" | "tag" | "kind" | "type" | "path" | "is_key" | "di" | "documentIndex"
             | "document_index" | "file_index" | "line" | "column" | "fi" | "fileIndex"
             | "filename" | "sort" | "reverse" | "upcase" | "downcase" => row.derived(value),
+            _ if row.partition.is_some() => row.derived(value),
             _ => row.value(value),
         };
         out.push(result);

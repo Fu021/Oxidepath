@@ -10,16 +10,15 @@ fn query(args: &[&str], input: &str) -> Result<String> {
     let docs: Vec<_> = input::documents(input, Format::Yaml, false)?
         .into_iter()
         .enumerate()
-        .map(|(index, (value, explicit))| input::Document {
+        .map(|(index, (value, _))| input::Document {
             value,
-            explicit,
             index,
             file_index: 0,
             name: "-",
         })
         .collect();
     let results = eval::evaluate(&expression, &docs, &options)?;
-    output::render(&results, &docs, &options, options.output.for_path("-"))
+    output::render(&results, &options, options.output.for_path("-"))
 }
 
 #[test]
@@ -71,7 +70,7 @@ fn null_input_does_not_require_a_file() {
     let docs = [input::Document::empty()];
     let rows = eval::evaluate(&expression::parse(&opts.expression).unwrap(), &docs, &opts).unwrap();
     assert_eq!(
-        output::render(&rows, &docs, &opts, Format::Yaml).unwrap(),
+        output::render(&rows, &opts, Format::Yaml).unwrap(),
         "port: 8080\n"
     );
 }
@@ -683,4 +682,136 @@ fn delete_paths_preserves_order_and_bounds_total_array_growth() {
     );
     let path = vec!["1"; MAX_DEPTH + 1].join(",");
     assert!(query(&[&format!("delpaths([[{path}]])")], source).is_err());
+}
+
+#[test]
+fn conditionals_preserve_paths_and_only_evaluate_taken_branches() {
+    let input = "- {name: a, port: 80}\n- {name: b, port: 443}\n- {name: c, port: 1}\n";
+    let select = r#".[] | if .port == 80 then .name elif .port == 443 then .port else "other" end"#;
+    assert_eq!(query(&[select], input).unwrap(), "a\n443\nother\n");
+    let edit = r#"(.[] | if .port == 80 then .port else select(false) end) = 8080"#;
+    assert_eq!(
+        query(&[edit], input).unwrap(),
+        input.replacen("80", "8080", 1)
+    );
+    let lazy = r#"if . then if false then 2 else 1 end else load("absent") end"#;
+    assert_eq!(
+        query(&["--security-disable-file-ops", lazy], input).unwrap(),
+        "1\n"
+    );
+    assert_eq!(query(&["if false then 0 end"], input).unwrap(), input);
+    assert_eq!(
+        query(&["if .[] then 1 else 0 end"], "[true, null, 0]\n").unwrap(),
+        "1\n0\n1\n"
+    );
+    assert!(query(&["if true then 1"], input).is_err());
+}
+
+#[test]
+fn dynamic_expressions_share_scope_and_write_through_the_selected_path() {
+    let input = "field: .port\nport: 123\n";
+    assert_eq!(query(&[".field as $f | eval($f)"], input).unwrap(), "123\n");
+    assert_eq!(
+        query(&["eval(.field) += 10"], input).unwrap(),
+        "field: .port\nport: 133\n"
+    );
+    assert_eq!(
+        query(&[r#"eval("eval(.field)") | path"#], input).unwrap(),
+        "- port\n"
+    );
+    assert_eq!(
+        query(&[r#".[] | eval(".")"#], "[1,2]\n").unwrap(),
+        "1\n2\n1\n2\n1\n2\n1\n2\n"
+    );
+}
+
+#[test]
+fn dynamic_expressions_keep_resource_and_access_limits() {
+    let call = "eval(.expression)";
+    for (flag, body, error) in [
+        (
+            "--security-disable-env-ops",
+            "strenv(OXIDE_YQ_TEST)",
+            "env operations have been disabled",
+        ),
+        (
+            "--security-disable-file-ops",
+            "load_str(\"test\")",
+            "file operations have been disabled",
+        ),
+    ] {
+        assert_eq!(
+            query(&[flag, call], &format!("expression: {body}\n")).unwrap_err(),
+            error
+        );
+    }
+    assert!(
+        query(&[call], "expression: eval(.expression)\n")
+            .unwrap_err()
+            .contains("too deeply nested")
+    );
+    let large = "- {v: 1}\n".repeat(101);
+    assert!(query(&[r#".[] | eval(".v")"#], &large).is_err());
+}
+
+#[test]
+fn split_documents_separates_rendering_from_input_identity() {
+    let input = "v: [a, b]\n---\nv: [c, d]\n";
+    assert_eq!(
+        query(&[".v[] | split_doc"], input).unwrap(),
+        "a\n---\nb\n---\nc\n---\nd\n"
+    );
+    assert_eq!(
+        query(&[".v[] | splitDoc | di"], input).unwrap(),
+        "0\n1\n0\n1\n"
+    );
+    assert_eq!(
+        query(&["ea", ".v[] | split_doc | di"], input).unwrap(),
+        "0\n1\n2\n3\n"
+    );
+    assert_eq!(
+        query(&["-N", ".v[] | split_doc"], input).unwrap(),
+        "a\nb\nc\nd\n"
+    );
+    assert_eq!(query(&[".v[] | split_doc | parent"], input).unwrap(), "");
+}
+
+#[test]
+fn pivot_preserves_order_and_bounds_sparse_results() {
+    assert_eq!(
+        query(&["pivot"], "[{b: 2}, {a: 3}, {a: 4, b: 5}]\n").unwrap(),
+        "b:\n  - 2\n  -\n  - 5\na:\n  -\n  - 3\n  - 4\n"
+    );
+    assert_eq!(
+        query(&["-oj", "-I0", "pivot"], "[[1], [2, 3]]\n").unwrap(),
+        "[[1,2],[null,3]]\n"
+    );
+    assert!(query(&["pivot"], "[{}, []]\n").is_err());
+    let sparse: String = (0..1001).map(|i| format!("- name{i}: 1\n")).collect();
+    assert_eq!(
+        query(&["pivot"], &sparse).unwrap_err(),
+        "sequence result is too large"
+    );
+}
+
+#[test]
+fn string_encoders_and_empty_separators() {
+    assert_eq!(
+        query(&[".name | @base64url"], "name: 😊\n").unwrap(),
+        "8J-Yig==\n"
+    );
+    assert_eq!(
+        query(&[".name | @base64urld"], "name: 8J-Yig\n").unwrap(),
+        "😊\n"
+    );
+    assert_eq!(
+        query(&["@sh"], "it's a test\n").unwrap(),
+        "it\\'s' a test'\n"
+    );
+    assert_eq!(
+        query(&["@yaml | @yamld"], "port: 80\n").unwrap(),
+        "port: 80\n"
+    );
+    assert_eq!(query(&[r#"split("")"#], "名字\n").unwrap(), "- 名\n- 字\n");
+    assert_eq!(query(&[r#"split("")"#], "\"\"\n").unwrap(), "[]\n");
 }

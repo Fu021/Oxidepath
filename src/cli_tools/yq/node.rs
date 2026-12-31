@@ -27,6 +27,10 @@ pub(super) struct Location {
 pub(super) struct Notes {
     /// A slice retains the tag even when the original node wasn't a sequence.
     pub slice_tag: Option<&'static str>,
+    /// A pivot result has a collection kind but no reported YAML tag.
+    pub untagged: bool,
+    /// @yamld and @jsond retain this distinction for a later @yaml.
+    pub no_final_newline: bool,
     // The presentation tag is independent of the scalar used for arithmetic
     // or JSON. Preserve it even when it matches the implicit type.
     pub explicit_tag: Option<String>,
@@ -214,7 +218,7 @@ impl Node {
     }
 
     pub fn reported_tag(&self) -> &str {
-        if self.alias().is_some() {
+        if self.alias().is_some() || self.notes.as_ref().is_some_and(|n| n.untagged) {
             ""
         } else {
             self.explicit_tag().unwrap_or(self.tag())
@@ -222,6 +226,9 @@ impl Node {
     }
 
     pub fn annotate(&mut self, tag: String, from_input: bool) {
+        if self.notes.as_ref().is_some_and(|n| n.untagged) {
+            self.notes_mut().untagged = false;
+        }
         let mut show = !tag.is_empty();
         if let Kind::Scalar(kind, text) = &mut self.kind {
             let (resolved, _) = yaml::resolve_plain("", text);

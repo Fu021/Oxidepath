@@ -1,6 +1,7 @@
 //! Pure operators for CLI expressions.
+mod codec;
 mod merge;
-use base64::{Engine, engine::general_purpose::STANDARD};
+mod pivot;
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
@@ -365,7 +366,9 @@ pub(super) fn function(name: &str, node: &Node, args: &[Node]) -> Result<Node> {
                 value.ends_with(part)
             })
         }
-        ("@uri", []) => Node::string(super::output::uri(text(node)?)),
+        ("pivot", []) => pivot::transpose(node)?,
+        ("@uri" | "@base64" | "@base64url" | "@sh", []) => codec::encode(name, node)?,
+        ("@base64d" | "@base64urld", []) => codec::base64_text(node, name == "@base64urld")?,
         ("@urid", []) => {
             let value = text(node)?.replace('+', " ");
             for (i, _) in value.match_indices('%') {
@@ -433,12 +436,27 @@ pub(super) fn function(name: &str, node: &Node, args: &[Node]) -> Result<Node> {
                     .into_owned(),
             )
         }
-        ("split", [separator]) => Node::seq(
-            text(node)?
-                .split(text(separator)?)
-                .map(Node::string)
-                .collect(),
-        ),
+        ("split", [separator]) => {
+            let value = text(node)?;
+            let separator = text(separator)?;
+            let values = if value.is_empty() {
+                Vec::new()
+            } else if separator.is_empty() {
+                if value.chars().count() > super::MAX_ITEMS {
+                    return Err("sequence result is too large".into());
+                }
+                value
+                    .chars()
+                    .map(|ch| Node::string(ch.to_string()))
+                    .collect()
+            } else {
+                if value.matches(separator).count() >= super::MAX_ITEMS {
+                    return Err("sequence result is too large".into());
+                }
+                value.split(separator).map(Node::string).collect()
+            };
+            Node::seq(values)
+        }
         ("join", [separator]) => {
             let Kind::Seq(seq) = &node.kind else {
                 return Err(format!(
@@ -461,13 +479,6 @@ pub(super) fn function(name: &str, node: &Node, args: &[Node]) -> Result<Node> {
         }
         ("upcase", []) => Node::string(text(node)?.to_uppercase()),
         ("downcase", []) => Node::string(text(node)?.to_lowercase()),
-        ("@base64", []) => Node::string(STANDARD.encode(text(node)?)),
-        ("@base64d", []) => {
-            let bytes = crate::go_base64::STD
-                .decode(text(node)?)
-                .map_err(|e| e.to_string())?;
-            Node::string(String::from_utf8(bytes).map_err(|e| e.to_string())?)
-        }
         ("trim", []) => Node::string(text(node)?.trim()),
         ("sort" | "reverse" | "unique", []) => {
             let mut node = node.clone();

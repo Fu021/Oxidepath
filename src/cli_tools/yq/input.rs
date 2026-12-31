@@ -13,7 +13,6 @@ use super::{
 
 pub(super) struct Document<'a> {
     pub value: Node,
-    pub explicit: bool,
     pub file_index: usize,
     pub index: usize,
     pub name: &'a str,
@@ -23,7 +22,6 @@ impl Document<'_> {
     pub(super) fn empty() -> Self {
         Self {
             value: Node::scalar("!!null", ""),
-            explicit: false,
             file_index: 0,
             index: 0,
             name: "-",

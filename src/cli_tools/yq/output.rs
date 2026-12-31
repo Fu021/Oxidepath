@@ -11,7 +11,6 @@ use serde::{
 use super::{
     Format, Options, Result,
     eval::Row,
-    input::Document,
     node::{Kind, Node, Style},
 };
 
@@ -66,11 +65,27 @@ pub(super) fn json(node: &Node, indent: usize) -> Result<String> {
 }
 
 fn quote(value: &str) -> String {
-    serde_json::to_string(value).unwrap()
+    let quoted = serde_json::to_string(value).unwrap();
+    if !value.chars().any(|ch| ch as u32 > 0xffff) {
+        return quoted;
+    }
+    let mut output = String::new();
+    for ch in quoted.chars() {
+        if ch as u32 > 0xffff {
+            use std::fmt::Write;
+            write!(output, "\\U{:08X}", ch as u32).unwrap();
+        } else {
+            output.push(ch);
+        }
+    }
+    output
 }
 
 fn scalar(node: &Node, pretty: bool, flow: bool) -> String {
     let text = node.text().unwrap_or_default();
+    if text.chars().any(|ch| ch as u32 > 0xffff) {
+        return quote(text);
+    }
     if !pretty {
         match node.style {
             Style::Double => return quote(text),
@@ -455,6 +470,20 @@ pub(super) fn uri(text: &str) -> String {
         .replace("%20", "+")
 }
 
+pub(super) fn yaml_string(node: &Node, options: &Options) -> Result<Node> {
+    let mut text = if let Some(scalar) = node.text() {
+        format!("{scalar}\n")
+    } else {
+        let mut writer = Yaml::new(options);
+        writer.node(node, 0, None, None);
+        writer.out
+    };
+    if node.notes.as_ref().is_some_and(|n| n.no_final_newline) && text.ends_with('\n') {
+        text.pop();
+    }
+    Ok(Node::string(text))
+}
+
 pub(super) fn encode(
     node: &Node,
     format: Format,
@@ -474,29 +503,24 @@ pub(super) fn encode(
     Ok(Node::string(writer.out))
 }
 
-pub(super) fn render(
-    rows: &[Row],
-    docs: &[Document<'_>],
-    options: &Options,
-    format: Format,
-) -> Result<String> {
+pub(super) fn render(rows: &[Row], options: &Options, format: Format) -> Result<String> {
     let mut output = String::new();
     let mut previous = None;
     for row in rows {
         let mut node = row.node.clone();
-        let doc = &docs[row.doc];
-        if format == Format::Yaml && !options.no_doc && previous != Some(row.doc) {
+        if format == Format::Yaml && !options.no_doc && previous != Some((row.doc, row.partition()))
+        {
             if previous.is_some() {
                 output.push_str("---\n");
-            } else if doc.explicit
-                && let Some((index, separator)) = node.notes.as_ref().and_then(|n| n.document_start)
+            } else if let Some((index, separator)) =
+                node.notes.as_ref().and_then(|n| n.document_start)
             {
                 let head = &mut node.notes_mut().head;
                 head.insert(index.min(head.len()), separator.to_owned());
             }
         }
         let node = &node;
-        previous = Some(row.doc);
+        previous = Some((row.doc, row.partition()));
         let unwrap = options.unwrap.unwrap_or(format == Format::Yaml);
         let end = if options.nul { '\0' } else { '\n' };
         match format {
