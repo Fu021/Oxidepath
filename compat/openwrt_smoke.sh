@@ -4,13 +4,27 @@
 set -eu
 
 directory=$1
+
+# 镜像站偶尔不能下载索引或某个 ipk。只重试准备步骤，保留最终的
+# opkg 退出码。后面的路由、转发与回收检查只运行一次。
+run_opkg_with_retry() {
+    for delay in 2 5 10; do
+        if opkg "$@" > /dev/null; then
+            return 0
+        fi
+        echo "opkg $* failed, retrying in $delay seconds" >&2
+        sleep "$delay"
+    done
+    opkg "$@" > /dev/null
+}
+
 mkdir -p /var/lock /var/run/ubus /var/state /dev/net
 [ -e /dev/net/tun ] || mknod /dev/net/tun c 10 200
-opkg update > /dev/null
-opkg install python3 ip-full > /dev/null
+run_opkg_with_retry update
+run_opkg_with_retry install python3 ip-full
 if ! command -v fw4 > /dev/null; then
     # fw3 的默认镜像没有 addrtype 的用户态扩展，仅在宿主加载 xt_addrtype 还不够。
-    opkg install iptables-mod-extra > /dev/null
+    run_opkg_with_retry install iptables-mod-extra
 fi
 
 # 防火墙脚本要向 ubus 查询网络接口。

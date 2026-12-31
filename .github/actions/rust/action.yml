@@ -17,18 +17,24 @@ runs:
       run: |
         python=python3
         case "$RUNNER_OS-$RUNNER_ARCH" in
-          Linux-X64) file=linux-x86_64 sha256=46f17ec11a31c78aee697c1e588924b8a3c85d72ffbd10690f6b617a331e4bd8 ;;
-          Linux-ARM64) file=linux-aarch_64 sha256=9a7af4dd2e1fbfd72d84cf8c98733198d0aae28966871e57dca5e90236cc7462 ;;
-          macOS-*) file=osx-universal_binary sha256=0dbf9dd5ff09718aff74085866efacea8b9ae96f529f6be077c5b34d339529f1 ;;
-          Windows-*) python=python file=win64 sha256=45c8ba4bd45cee831504da9a1bd410e5c50e3a48bf658553de5586071e7640c0 ;;
+          Linux-X64) file=linux-x86_64 asset=902374618 sha256=46f17ec11a31c78aee697c1e588924b8a3c85d72ffbd10690f6b617a331e4bd8 ;;
+          Linux-ARM64) file=linux-aarch_64 asset=902374524 sha256=9a7af4dd2e1fbfd72d84cf8c98733198d0aae28966871e57dca5e90236cc7462 ;;
+          macOS-*) file=osx-universal_binary asset=902374634 sha256=0dbf9dd5ff09718aff74085866efacea8b9ae96f529f6be077c5b34d339529f1 ;;
+          Windows-*) python=python file=win64 asset=902374703 sha256=45c8ba4bd45cee831504da9a1bd410e5c50e3a48bf658553de5586071e7640c0 ;;
         esac
         mkdir -p "$RUNNER_TEMP/protoc"
         cd "$RUNNER_TEMP/protoc"
-        curl -fsSL --retry 3 -o protoc.zip \
-          "https://github.com/protocolbuffers/protobuf/releases/download/v37.1/protoc-37.1-$file.zip"
+        # 有的运行器能访问 api.github.com，但连接 github.com 超时。
+        # 两个入口下载同一官方资产，始终核对固定摘要后再解压。
+        if ! curl -fsSL --retry 3 --connect-timeout 20 -o protoc.zip \
+          "https://github.com/protocolbuffers/protobuf/releases/download/v37.1/protoc-37.1-$file.zip"; then
+          curl -fsSL --retry 3 --connect-timeout 20 -H 'Accept: application/octet-stream' -o protoc.zip \
+            "https://api.github.com/repos/protocolbuffers/protobuf/releases/assets/$asset"
+        fi
         "$python" -c '
         import hashlib, sys, zipfile
-        assert hashlib.sha256(open("protoc.zip", "rb").read()).hexdigest() == sys.argv[1]
+        if hashlib.sha256(open("protoc.zip", "rb").read()).hexdigest() != sys.argv[1]:
+            raise SystemExit("protoc archive checksum mismatch")
         zipfile.ZipFile("protoc.zip").extractall()
         ' "$sha256"
         chmod +x bin/protoc*
