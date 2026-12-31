@@ -120,11 +120,13 @@ class UdpRouteTests(unittest.TestCase):
             with (
                 self.subTest(protocol=protocol),
                 patch.object(bench_udp, "available_ports", return_value=range(1000, 1006)),
-                patch.object(bench_udp, "running_service", side_effect=lambda *_: nullcontext()) as serve,
+                patch.object(bench_udp, "running_service", autospec=True, return_value=nullcontext()) as serve,
                 patch.object(bench_udp, "wait_for_controller"),
                 bench.udp_route(None, via, destination) as (route, hops),
             ):
                 node, = route["proxies"]
+                self.assertEqual(serve.call_count, 1)
+                self.assertEqual(serve.call_args.kwargs["environment"], {"DISABLE_LOOPBACK_DETECTOR": "true"})
                 inbound, = json.loads(serve.call_args.args[1])["listeners"]
                 self.assertEqual(node["type"], protocol)
                 self.assertEqual(inbound["type"], protocol)
@@ -144,11 +146,13 @@ class UdpRouteTests(unittest.TestCase):
                 with (
                     self.subTest(via=via, last=destination),
                     patch.object(bench_udp, "available_ports", return_value=range(1000, 1006)),
-                    patch.object(bench_udp, "running_service", side_effect=lambda *_: nullcontext()) as serve,
+                    patch.object(bench_udp, "running_service", autospec=True, return_value=nullcontext()) as serve,
                     patch.object(bench_udp, "wait_for_controller"),
                     bench.udp_route(None, via, destination) as (route, hops),
                 ):
                     node, *first = route["proxies"]
+                    for call in serve.call_args_list:
+                        self.assertIsNone(call.kwargs.get("environment"))
                     self.assertEqual(node["type"], destination)
                     self.assertEqual(hops["last"], (1001, None))
                     self.assertEqual(serve.call_args_list[0].args[2], 1000 if destination == "socks5" else 1005)
