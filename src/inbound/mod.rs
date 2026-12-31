@@ -112,9 +112,9 @@ impl Protocol {
         matches!(self, Self::Hysteria2 | Self::Tuic | Self::ShadowQuic)
     }
 
-    /// TrustTunnel and Naive can serve HTTP/2 and HTTP/3 on the same port.
+    /// 也包括同一端口同时监听 TCP 与 QUIC 的协议。
     pub(crate) fn uses_quic_udp(self) -> bool {
-        self.is_quic() || matches!(self, Self::TrustTunnel | Self::Naive)
+        self.is_quic() || matches!(self, Self::TrustTunnel | Self::Naive | Self::Sudoku)
     }
 
     /// The type name and suffix mihomo logs when a named listener starts,

@@ -3,10 +3,12 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, Ipv6Addr, SocketAddr},
+    pin::Pin,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
 
@@ -28,7 +30,7 @@ use hyper::body::Bytes;
 use quinn::crypto::rustls::QuicClientConfig;
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
     sync::Mutex,
     task::JoinHandle,
 };
@@ -518,7 +520,8 @@ impl Session {
                 let block = h3::read_response_block(&mut receive).await?;
                 let (status, headers) = http3::response_head(&block)?;
                 let pad = padding(status, &headers)?;
-                let stream = h3::Tunnel::new(send, receive, true, Some(self.clone()));
+                let stream =
+                    h3::Tunnel::new(send, receive, true, Some(self.clone())).with_half_close();
                 Ok(naive::wrap(Box::new(stream), pad))
             }
         }
@@ -590,5 +593,56 @@ async fn http1(io: BoxedProxyStream, request: Request<()>) -> io::Result<BoxedPr
             HeaderValue::from_bytes(field.value).map_err(invalid)?,
         );
     }
-    Ok(naive::wrap(Box::new(stream), padding(status, &headers)?))
+    let tunnel = Http1 {
+        stream,
+        finished: false,
+    };
+    Ok(naive::wrap(Box::new(tunnel), padding(status, &headers)?))
+}
+
+/// 应用先关闭写端时保留应答。代理先结束响应时，HTTP/1.1 的 CONNECT
+/// 已经结束，需同时把结束信号发回代理，不能再把应用的写入送往目标。
+struct Http1 {
+    stream: BufReader<BoxedProxyStream>,
+    finished: bool,
+}
+
+impl AsyncRead for Http1 {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.remaining();
+        ready!(Pin::new(&mut self.stream).poll_read(cx, buf))?;
+        if before > 0 && buf.remaining() == before {
+            return self.poll_shutdown(cx);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Http1 {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.finished {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut self.stream).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.finished {
+            ready!(Pin::new(&mut self.stream).poll_shutdown(cx))?;
+            self.finished = true;
+        }
+        Poll::Ready(Ok(()))
+    }
 }

@@ -19,9 +19,9 @@ import time
 
 from bench_memory import (
     EXTRA, LOOPBACK, UUID, available_ports, describe, install_reference, measure_connections, memory, origin,
-    running_process, server_credentials, unsupported_shadowquic,
+    memory_client_options, running_process, server_credentials, unsupported_transport,
 )
-from transport_fixtures import shadowquic_pair
+from transport_fixtures import shadowquic_pair, sudoku_v2_pairs
 
 TUNNELS = 500
 SILENT = 1000
@@ -37,6 +37,7 @@ def protocols():
     grpc = {"network": "grpc", "grpc-opts": {"grpc-service-name": "Tunnel"}}
     vmess = {"uuid": UUID, "alterId": 0, "cipher": "auto", "tls": True}
     return {
+        **{key: ("sudoku", False, *pair) for key, pair in sudoku_v2_pairs().items()},
         "socks": ("socks5", False, {}, {}),
         "http": ("http", False, {}, {}),
         "shadowsocks": ("ss", False, {"cipher": "aes-128-gcm", "password": "p"}, {"cipher": "aes-128-gcm", "password": "p"}),
@@ -87,7 +88,7 @@ def relay_config(protocol, credentials, extra, relay_host):
     node = {
         "name": "node", "type": kind, "server": relay_host, "port": server,
         "sni": "anytls.test", "servername": "anytls.test", "skip-cert-verify": True,
-    } | client_options
+    } | client_options | memory_client_options(protocol)
     if kind == "naive":
         node["ca"] = credentials[0][0].read_text()
         node.pop("skip-cert-verify")
@@ -154,19 +155,22 @@ def main():
             "failures": [],
         }
         for protocol in args.protocol or protocols():
+            if options := memory_client_options(protocol):
+                report.setdefault("relay_client_overrides", {})[protocol] = options
             for name, binary in binaries.items():
                 extra = EXTRA.get(name, {})
                 measurements = {
                     "relays": lambda: measure_relays(binary, reference, protocol, credentials, extra,
                                                      args.burst_bytes, args.relay_host),
                 }
-                if protocol not in ("hysteria2", "tuic", "shadowquic", "naive-quic"):
+                # Sudoku v2 的首字节期限为 1 秒，在第 3 秒无法取得同一批沉默连接。
+                if not protocol.startswith("sudoku-v2") and protocol not in ("hysteria2", "tuic", "shadowquic", "naive-quic"):
                     measurements["silent"] = lambda: measure_silent(binary, protocol, credentials, extra)
                 for suite, measure in measurements.items():
                     try:
                         result = measure()
                     except (AssertionError, OSError, RuntimeError) as error:
-                        if skipped := unsupported_shadowquic(name, protocol, error, inbound=True):
+                        if skipped := unsupported_transport(name, protocol, error, inbound=True):
                             report.setdefault("skipped", []).append(skipped)
                             print(suite, protocol, name, skipped["reason"], file=sys.stderr, flush=True)
                             continue

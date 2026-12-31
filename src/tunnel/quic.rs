@@ -155,6 +155,7 @@ pub(crate) struct Stream<Writer = SendStream> {
     send: Writer,
     receive: Box<dyn AsyncRead + Unpin + Send>,
     _session: Arc<dyn Send + Sync>,
+    half_close: bool,
 }
 
 impl<Writer> Stream<Writer> {
@@ -167,7 +168,14 @@ impl<Writer> Stream<Writer> {
             send,
             receive: Box::new(receive),
             _session: session,
+            half_close: false,
         }
+    }
+
+    /// Some protocols map TCP FIN to a unidirectional QUIC FIN and allow a reply.
+    pub fn with_half_close(mut self) -> Self {
+        self.half_close = true;
+        self
     }
 }
 
@@ -196,7 +204,9 @@ impl<Writer: AsyncWrite + Unpin> AsyncWrite for Stream<Writer> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(Pin::new(&mut self.send).poll_shutdown(context))?;
-        buffer::close_whole();
+        if !self.half_close {
+            buffer::close_whole();
+        }
         Poll::Ready(Ok(()))
     }
 }

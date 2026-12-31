@@ -65,7 +65,7 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 | 类别 | 已支持 |
 | --- | --- |
 | **常用协议**（出站和入站） | Shadowsocks、VMess、VLESS、Trojan、AnyTLS、Hysteria2、TUIC、Snell、SOCKS5、HTTP |
-| **更多协议**（出站和入站） | TrustTunnel、ShadowQUIC、Sudoku、Mieru、[Naive](docs/usage.md#配置-naive-入站) |
+| **更多协议**（出站和入站） | TrustTunnel、ShadowQUIC、Sudoku v1 和 [v2](docs/usage.md#配置-sudoku-v2)、Mieru、[Naive](docs/usage.md#配置-naive-入站) |
 | **仅出站** | ShadowsocksR、Hysteria v1、WireGuard（含 AmneziaWG）、OpenVPN、MASQUE、SSH、GOST Relay、EasyTier、ZeroTier、Tailscale |
 | **传输与伪装** | TLS、REALITY、Vision、ECH、WebSocket、gRPC、XHTTP、ShadowTLS、ResTLS、JLS、多路复用，具体组合因协议而异 |
 | **系统接入** | TUN、透明代理（REDIRECT、TPROXY）、端口转发，具体支持取决于系统 |
@@ -76,7 +76,7 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 目前的主要限制：
 
 - Windows、macOS、Linux 和 Android 均提供 TUN（FreeBSD 不提供 TUN）；TPROXY 仅适用于 Linux 和 Android。各平台的权限要求、内核要求和差异见[使用指南](docs/usage.md#其他平台的系统接入)。
-- Naive 和 Tailscale 的 `advertise-tags` 需要使用当前源码构建，alpha.14 未包含这两项。尚未支持 Sudoku v2 转发和独立的 `yq` 子命令。部分协议的少见选项和传输组合尚未覆盖。
+- Naive、Sudoku v2 和 Tailscale 的 `advertise-tags` 需要使用当前源码构建，alpha.14 未包含这些功能。尚未支持独立的 `yq` 子命令。部分协议的少见选项和传输组合尚未覆盖。
 
 各协议验证过的组合与剩余差异见[兼容性矩阵](compat/README.md)，配置写法见[使用指南](docs/usage.md)。
 

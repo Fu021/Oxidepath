@@ -1296,6 +1296,8 @@ rules:
 
 `network` 默认只开 TCP。提供证书和私钥后，TCP 可协商 HTTP/2 或 HTTP/1.1，加入 `udp` 后还可通过 QUIC 接受 HTTP/3。只用 `[udp]` 时不监听 TCP。不配证书和私钥的 TCP 监听器使用明文 HTTP/1.1，凭据也会以可读形式传输，只建议用于本机测试。
 
+应用发完最后一段数据并结束写入后，仍可接收目标返回的响应。目标先结束写入时，隧道随之关闭。
+
 每次 CONNECT 都单独验证 `Proxy-Authorization`。至少要有一个用户，用户名不能重复、为空或包含冒号。密码可以包含冒号。客户端与服务端可为两个方向各自协商前八帧填充。可用 `IN-USER` 匹配登录用户，TCP 目标与 UoT 数据报沿用同一组入站规则。
 
 ## 配置 Naive 出站
@@ -1426,7 +1428,7 @@ rules:
 
 ## 配置 Sudoku 出站
 
-目前出入站只转发 Sudoku v1。两个 v2 密钥生成命令供配置支持该版本的其他程序使用。
+下例和上面的入站使用 Sudoku v1。配置服务端公钥和多用户凭据时，参见 [Sudoku v2](#配置-sudoku-v2)。
 
 ```yaml
 proxies:
@@ -1472,6 +1474,55 @@ httpmask:
 当对端支持 [sing-mux](#流量复用) 时，可在 Sudoku 节点上使用 `smux.enabled: true`，也可与 `multiplex: "on"` 叠加。需要在 TCP 写半关闭后继续接收数据时，可使用默认的 `h2mux` 或 `yamux`。在 Sudoku 回环测试中，`smux` v1 未能收到半关闭后的回显。
 
 `httpmask.mode` 决定传输方式。`multiplex` 决定 TCP 流如何共享连接。使用 `multiplex: "auto"` 时，HTTP 会话建立后再交换 Sudoku 握手消息。
+
+## 配置 Sudoku v2
+
+当前源码支持 v2，alpha.14 发布包尚未包含。运行一次 `oxidepath generate sudoku-v2-keypair` 生成服务端密钥对，再为每个用户分别运行 `oxidepath generate sudoku-v2-user`。服务端保存自己的私钥和用户凭据，每个客户端只需要服务端公钥和自己的用户私钥。下面的占位文本应换成相应命令输出的值。
+
+```yaml
+# 服务端
+listeners:
+  - name: sudoku-v2-server
+    type: sudoku
+    listen: 0.0.0.0
+    port: 8443
+    key: "<服务端私钥>"
+    users:
+      - key: "<用户凭据>"
+        alias: alice
+    udp-mode: "on"
+rules:
+  - AND,((IN-TYPE,SUDOKU),(IN-USER,alice)),DIRECT
+  - MATCH,REJECT
+```
+
+```yaml
+# 客户端
+proxies:
+  - name: sudoku-v2-node
+    type: sudoku
+    server: proxy.example
+    port: 8443
+    server-key: "<服务端公钥>"
+    key: "<用户私钥>"
+    udp: true
+    udp-mode: "on"
+    conns: 2
+rules:
+  - MATCH,sudoku-v2-node
+```
+
+入站以非空的 `users` 列表启用 v2，出站以 `server-key` 启用。别名为空时，`IN-USER` 匹配 16 位十六进制用户 ID。TCP 流可以共享连接，`conns` 控制按需轮换的会话数，默认 2。出站 `table-type` 可用 `prefer_ascii`（默认）或 `prefer_entropy`，服务端自动识别。两端可各自设置 0 到 1 的 `padding-rate`。
+
+| 两端的 `udp-mode` | 传输 | 服务端放行端口 |
+| --- | --- | --- |
+| `"on"`（默认） | TCP 走复用连接，UDP 走原生 QUIC | TCP 和 UDP |
+| `"off"` | TCP 和 UDP 都经 TCP 复用 | TCP |
+| `"force"` | TCP 和 UDP 都经原生 QUIC | UDP |
+
+需要指定前置节点时，出站可以设置 `dialer-proxy`。使用原生 QUIC 时，前置节点须能中转 UDP。
+
+使用 HTTP 反向代理时，后端监听器设置 `httpmask: {}` 和 `udp-mode: "off"`。客户端设置 `httpmask: {host: edge.example, tls: true}`，向反向代理连接并校验证书。默认使用 HTTP/2 或 HTTP/1.1，客户端设为 `udp-mode: "force"` 时需要代理前端提供 HTTP/3 和 TLS。前端须将同一会话的上传和流式下载请求送到同一后端并关闭响应缓冲。明文 HTTP 可在隔离环境中使用 `tls: false`。v1 的 `httpmask.mode`、`path-root` 和 `multiplex` 不适用于 v2 的 HTTP 传输。
 
 ## 配置 Mieru 入站
 

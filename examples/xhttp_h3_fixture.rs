@@ -8,9 +8,10 @@ use hyper::{
     client::conn::http1,
     header::{self, HeaderValue},
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use quinn::{Endpoint, crypto::rustls::QuicServerConfig};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::{
     ServerConfig,
     crypto::aws_lc_rs,
@@ -43,7 +44,7 @@ async fn main() -> Result<(), Failure> {
     }
     let [bind, upstream, certificate, key, rest @ ..] = args.as_slice() else {
         return Err(
-            "usage: xhttp_h3_fixture BIND UPSTREAM CERTIFICATE KEY [upload|download|transport-parameters]".into(),
+            "usage: xhttp_h3_fixture BIND UPSTREAM CERTIFICATE KEY [upload|download|transport-parameters|http2]".into(),
         );
     };
     let certificates =
@@ -53,6 +54,15 @@ async fn main() -> Result<(), Failure> {
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certificates, key)?;
+    if matches!(rest, [role] if role == "http2") {
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        return serve_http2(
+            bind.parse()?,
+            upstream.parse()?,
+            TlsAcceptor::from(Arc::new(tls)),
+        )
+        .await;
+    }
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let quic = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     let requests = match rest {
@@ -117,7 +127,7 @@ async fn forward(
     stream: Http3Stream,
     upstream: SocketAddr,
 ) -> Result<(), Failure> {
-    let (mut parts, ()) = request.into_parts();
+    let (parts, ()) = request.into_parts();
     let (mut send, receive) = stream.split();
     let body: Body = if parts.method == Method::GET {
         Empty::new().map_err(|error| match error {}).boxed_unsync()
@@ -132,6 +142,24 @@ async fn forward(
         }))
         .boxed_unsync()
     };
+    let (headers, mut body) = relay(parts, body, upstream).await?.into_parts();
+    send.send_response(Response::from_parts(headers, ()))
+        .await?;
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame?.into_data() {
+            send.send_data(data).await?;
+        }
+    }
+    send.finish().await?;
+    Ok(())
+}
+
+/// 双向流式反代，用于验证同一 HTTP 隧道经 HTTP/2 或 HTTP/3 入口的互通。
+async fn relay(
+    mut parts: hyper::http::request::Parts,
+    body: Body,
+    upstream: SocketAddr,
+) -> Result<Response<hyper::body::Incoming>, Failure> {
     if let Some(authority) = parts.uri.authority() {
         parts
             .headers
@@ -146,16 +174,47 @@ async fn forward(
     let response = client
         .send_request(Request::from_parts(parts, body))
         .await?;
-    let (mut headers, mut body) = response.into_parts();
+    let (mut headers, body) = response.into_parts();
     headers.headers.remove(header::TRANSFER_ENCODING);
     headers.headers.remove(header::CONNECTION);
-    send.send_response(Response::from_parts(headers, ()))
-        .await?;
-    while let Some(frame) = body.frame().await {
-        if let Ok(data) = frame?.into_data() {
-            send.send_data(data).await?;
-        }
+    Ok(Response::from_parts(headers, body))
+}
+
+async fn serve_http2(
+    bind: SocketAddr,
+    upstream: SocketAddr,
+    acceptor: TlsAcceptor,
+) -> Result<(), Failure> {
+    let listener = TcpListener::bind(bind).await?;
+    println!("{}", listener.local_addr()?);
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            let Ok(stream) = acceptor.accept(stream).await else {
+                return;
+            };
+            if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+                return;
+            }
+            let service = hyper::service::service_fn(
+                move |request: Request<hyper::body::Incoming>| async move {
+                    let (parts, body) = request.into_parts();
+                    relay(
+                        parts,
+                        body.map_err(io::Error::other).boxed_unsync(),
+                        upstream,
+                    )
+                    .await
+                    .map_err(io::Error::other)
+                },
+            );
+            if let Err(error) = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+            {
+                eprintln!("HTTP/2 fixture: {error}");
+            }
+        });
     }
-    send.finish().await?;
-    Ok(())
 }

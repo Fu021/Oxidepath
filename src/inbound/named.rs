@@ -56,6 +56,10 @@ enum Kind {
 #[derive(Deserialize)]
 #[serde(try_from = "RawUser")]
 enum User {
+    Sudoku {
+        key: String,
+        alias: String,
+    },
     Password {
         username: Option<String>,
         password: String,
@@ -74,6 +78,8 @@ enum User {
 
 #[derive(Deserialize)]
 struct RawUser {
+    key: Option<String>,
+    alias: Option<String>,
     username: Option<String>,
     password: Option<String>,
     uuid: Option<String>,
@@ -86,6 +92,12 @@ impl TryFrom<RawUser> for User {
     type Error = &'static str;
 
     fn try_from(raw: RawUser) -> Result<Self, Self::Error> {
+        if let Some(key) = raw.key {
+            return Ok(Self::Sudoku {
+                key,
+                alias: raw.alias.unwrap_or_default(),
+            });
+        }
         match (raw.password, raw.uuid) {
             (Some(password), None) => Ok(Self::Password {
                 username: raw.username,
@@ -256,6 +268,7 @@ pub(super) enum Server {
     TrustTunnel(Box<trusttunnel::Server>),
     Naive(Box<naive::Server>),
     Sudoku(Box<sudoku::Server>),
+    SudokuV2(Box<sudoku::Modern>),
     Mieru(Box<mieru::Server>),
 }
 
@@ -845,7 +858,7 @@ impl NamedListener {
                         User::Password { username, password } => {
                             Ok((username.unwrap_or_default(), password))
                         }
-                        User::Vless { .. } | User::Vmess { .. } => {
+                        User::Vless { .. } | User::Vmess { .. } | User::Sudoku { .. } => {
                             Err("TrustTunnel listener users require a password")
                         }
                     })
@@ -911,27 +924,63 @@ impl NamedListener {
             if key.is_empty() {
                 return Err("sudoku inbound requires key".into());
             }
-            if raw.udp_mode.is_some_and(|mode| !mode.is_empty()) {
-                return Err("udp-mode is for sudoku v2, which takes users".into());
-            }
-            let options = sudoku::Options {
-                key,
-                aead_method: raw.aead_method.unwrap_or_default(),
-                padding_rate: raw.padding_rate.unwrap_or_default(),
-                table_type: raw.table_type.unwrap_or_default(),
-                handshake_timeout: raw.handshake_timeout,
-                enable_pure_downlink: raw.enable_pure_downlink,
-                custom_table: raw.custom_table.unwrap_or_default(),
-                custom_tables: raw.custom_tables.unwrap_or_default(),
-                disable_http_mask: raw.disable_http_mask.unwrap_or_default(),
-                http_mask_mode: raw.http_mask_mode.unwrap_or_default(),
-                path_root: raw.path_root.unwrap_or_default(),
-                fallback: raw.fallback.unwrap_or_default(),
-                httpmask: raw.httpmask,
+            let accounts = match raw.users {
+                Some(Users::List(users)) => users
+                    .into_iter()
+                    .map(|user| match user {
+                        User::Sudoku { key, alias } => Ok((key, alias)),
+                        _ => Err("sudoku inbound requires user keys"),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(Users::Map(_)) => return Err("sudoku inbound users must be a list".into()),
+                None => Vec::new(),
             };
-            // mihomo builds the tables when the listener starts, after the config is accepted.
-            let server = match sudoku::Server::new(options) {
-                Ok(server) => Some(Server::Sudoku(Box::new(server))),
+            let server = if !accounts.is_empty() {
+                if raw
+                    .httpmask
+                    .as_ref()
+                    .is_some_and(|mask| !mask.mode.is_empty() || !mask.path_root.is_empty())
+                {
+                    return Err(
+                        "sudoku inbound httpmask: mode and path-root are for version 1".into(),
+                    );
+                }
+                sudoku::Modern::new(
+                    &key,
+                    &accounts,
+                    raw.padding_rate.unwrap_or_default(),
+                    raw.udp_mode.as_deref().unwrap_or_default(),
+                    raw.httpmask.as_ref().is_some_and(|mask| !mask.disable),
+                    raw.fallback.as_deref().unwrap_or_default().trim(),
+                )
+                .map(|server| {
+                    udp_only = server.udp;
+                    Server::SudokuV2(Box::new(server))
+                })
+            } else {
+                if raw.udp_mode.is_some_and(|mode| !mode.is_empty()) {
+                    return Err("udp-mode is for sudoku v2, which takes users".into());
+                }
+                let options = sudoku::Options {
+                    key,
+                    aead_method: raw.aead_method.unwrap_or_default(),
+                    padding_rate: raw.padding_rate.unwrap_or_default(),
+                    table_type: raw.table_type.unwrap_or_default(),
+                    handshake_timeout: raw.handshake_timeout,
+                    enable_pure_downlink: raw.enable_pure_downlink,
+                    custom_table: raw.custom_table.unwrap_or_default(),
+                    custom_tables: raw.custom_tables.unwrap_or_default(),
+                    disable_http_mask: raw.disable_http_mask.unwrap_or_default(),
+                    http_mask_mode: raw.http_mask_mode.unwrap_or_default(),
+                    path_root: raw.path_root.unwrap_or_default(),
+                    fallback: raw.fallback.unwrap_or_default(),
+                    httpmask: raw.httpmask,
+                };
+                // mihomo builds the tables when the listener starts, after the config is accepted.
+                sudoku::Server::new(options).map(|s| Server::Sudoku(Box::new(s)))
+            };
+            let server = match server {
+                Ok(server) => Some(server),
                 Err(error) => {
                     start_error.get_or_insert_with(|| error.to_string());
                     ports.clear();
@@ -1008,7 +1057,9 @@ impl NamedListener {
                         flow,
                     } => Ok((uuid, username, flow)),
                     User::Vmess { username, uuid, .. } => Ok((uuid, username, String::new())),
-                    User::Password { .. } => Err("VLESS listener users require a UUID"),
+                    User::Password { .. } | User::Sudoku { .. } => {
+                        Err("VLESS listener users require a UUID")
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let server = vless::Server::new(
@@ -1048,7 +1099,7 @@ impl NamedListener {
                     User::Password { username, password } => {
                         Ok((username.unwrap_or_default(), password))
                     }
-                    User::Vless { .. } | User::Vmess { .. } => {
+                    User::Vless { .. } | User::Vmess { .. } | User::Sudoku { .. } => {
                         Err("Trojan listener users require a password")
                     }
                 })
@@ -1100,7 +1151,9 @@ impl NamedListener {
                         uuid: parse_uuid(&uuid),
                         alter_id,
                     }),
-                    User::Password { .. } => Err("VMess listener users require a UUID"),
+                    User::Password { .. } | User::Sudoku { .. } => {
+                        Err("VMess listener users require a UUID")
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let mirror = raw
@@ -1180,7 +1233,7 @@ impl NamedListener {
                                 username.ok_or("listener users require a username")?,
                                 password,
                             )),
-                            User::Vless { .. } | User::Vmess { .. } => {
+                            User::Vless { .. } | User::Vmess { .. } | User::Sudoku { .. } => {
                                 Err("HTTP and SOCKS listener users require a password")
                             }
                         })
@@ -1342,6 +1395,7 @@ impl NamedListener {
                 && !matches!(&self.server, Some(Server::Naive(server)) if !server.tcp)
                 && !matches!(&self.server, Some(Server::Shadowsocks(server)) if server.kcptun.is_some())
                 && !matches!(&self.server, Some(Server::Mieru(server)) if server.udp)
+                && !matches!(&self.server, Some(Server::SudokuV2(server)) if !server.tcp)
                 && !matches!(&self.server, Some(Server::Vmess(server)) if server.mkcp.is_some()),
             udp: self.udp,
             name: Some(Arc::clone(&self.name)),
@@ -1351,6 +1405,7 @@ impl NamedListener {
                 Some(Server::Hysteria2(server)) => Some(server.revision),
                 Some(Server::Tuic(server)) => Some(server.revision),
                 Some(Server::Naive(server)) => Some(server.revision),
+                Some(Server::SudokuV2(server))=>Some(server.revision),
                 Some(Server::ShadowQuic(server)) => Some(server.revision),
                 _ => None,
             },

@@ -46,6 +46,7 @@ fn serve_named<'a>(
         Server::TrustTunnel(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
         Server::Naive(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
         Server::Sudoku(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
+        Server::SudokuV2(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
         Server::Mieru(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
         Server::Hysteria2Realm(server) => Box::pin(server.serve(stream, peer.source.ip())),
         Server::Hysteria2(_) | Server::Tuic(_) | Server::ShadowQuic(_) => {

@@ -40,14 +40,14 @@ fn all_grids() -> Vec<Grid> {
     grids
 }
 
-struct Puzzles {
-    grid: Grid,
-    positions: Vec<[u8; 4]>,
+pub(super) struct Puzzles {
+    pub(super) grid: Grid,
+    pub(super) positions: Vec<[u8; 4]>,
 }
 
 // Clue uniqueness depends on the Sudoku solutions alone. Key shuffling and
 // wire layouts only determine which byte and hint encoding a solution uses.
-static PUZZLES: LazyLock<Vec<Puzzles>> = LazyLock::new(|| {
+pub(super) static PUZZLES: LazyLock<Vec<Puzzles>> = LazyLock::new(|| {
     const EMPTY: usize = GRIDS;
     const AMBIGUOUS: usize = GRIDS + 1;
 

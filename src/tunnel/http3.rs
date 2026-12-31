@@ -1,4 +1,4 @@
-//! 入站使用的 HTTP/3 服务端，对异常输入的反应与固定版所用的 quic-go 一致。
+//! 入站与出站共用 HTTP/3 帧首部读写。服务端对异常输入的反应与固定版所用的 quic-go 一致。
 //!
 //! 探测者不必认证就能发来任意帧，连接的关闭码与原因、流的重置码和停止码都是可见的特征，因此这里
 //! 逐项照搬 quic-go：不完整的请求只重置所在的流，乱序的帧关闭连接，已经无用的单向流保持打开而不
@@ -326,17 +326,22 @@ fn frame(kind: u64, length: usize, body: &[u8]) -> Vec<u8> {
     output
 }
 
-fn put_varint(output: &mut Vec<u8>, value: u64) {
+fn varint(value: u64) -> ([u8; 8], usize) {
     let width = match value {
         0..=0x3f => 0u8,
         0x40..=0x3fff => 1,
         0x4000..=0x3fff_ffff => 2,
         _ => 3,
     };
-    let bytes = value.to_be_bytes();
-    let start = output.len();
-    output.extend_from_slice(&bytes[8 - (1 << width)..]);
-    output[start] |= width << 6;
+    let mut bytes = value.to_be_bytes();
+    let start = 8 - (1 << width);
+    bytes[start] |= width << 6;
+    (bytes, start)
+}
+
+pub(crate) fn put_varint(output: &mut Vec<u8>, value: u64) {
+    let (bytes, start) = varint(value);
+    output.extend_from_slice(&bytes[start..]);
 }
 
 /// 可以先看开头再决定用途的接收流。
@@ -424,7 +429,7 @@ enum Fault {
 
 /// 逐帧读取首部，略过未知的帧。
 #[derive(Default)]
-struct Frames {
+pub(crate) struct Frames {
     head: [u8; 16],
     have: usize,
     skip: u64,
@@ -444,14 +449,9 @@ impl Frames {
                 self.skip -= ready!(poll_some(reader, cx, &mut scratch[..size]))? as u64;
                 continue;
             }
-            let (kind, length) = match self.parse() {
-                Ok(frame) => frame,
-                Err(end) => {
-                    self.have += ready!(poll_some(reader, cx, &mut self.head[self.have..end]))?;
-                    continue;
-                }
-            };
-            self.have = 0;
+            let (kind, length) = ready!(self.poll_header(reader, cx))
+                .map_err(Fault::Stream)?
+                .ok_or(Fault::End)?;
             match kind {
                 DATA | HEADERS | SETTINGS | GOAWAY => return Poll::Ready(Ok((kind, length))),
                 // HTTP/2 中才有的帧。
@@ -462,6 +462,34 @@ impl Frames {
                 _ => self.skip = length,
             }
         }
+    }
+
+    /// 只读取类型和长度，不预读下一帧或正文。两端各自处理不完整帧和未知帧。
+    pub(crate) fn poll_header(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<Option<(u64, u64)>>> {
+        loop {
+            let end = match self.parse() {
+                Ok(frame) => {
+                    self.have = 0;
+                    return Poll::Ready(Ok(Some(frame)));
+                }
+                Err(end) => end,
+            };
+            let mut output = ReadBuf::new(&mut self.head[self.have..end]);
+            ready!(Pin::new(&mut *reader).poll_read(cx, &mut output))?;
+            let count = output.filled().len();
+            if count == 0 {
+                return Poll::Ready(Ok(None));
+            }
+            self.have += count;
+        }
+    }
+
+    pub(crate) fn partial(&self) -> bool {
+        self.have != 0
     }
 
     /// 首部不完整时返回至少应读到的位置。
@@ -770,13 +798,51 @@ fn poll_head(
     Poll::Ready(Ok(()))
 }
 
+/// 保存被流控截断的首部和当前 DATA 帧的剩余长度。正文直接从调用者的缓冲区写出。
+#[derive(Default)]
+pub(crate) struct DataWriter {
+    header: [u8; 9],
+    position: usize,
+    left: usize,
+}
+
+impl DataWriter {
+    pub(crate) fn poll_write(
+        &mut self,
+        send: &mut (impl AsyncWrite + Unpin),
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.left == 0 {
+            let (bytes, start) = varint(data.len() as u64);
+            self.header[start] = DATA as u8;
+            self.header[start + 1..].copy_from_slice(&bytes[start..]);
+            self.position = start;
+            self.left = data.len();
+        }
+        while self.position < self.header.len() {
+            let remaining = &self.header[self.position..];
+            let count = ready!(Pin::new(&mut *send).poll_write(cx, remaining))?;
+            if count == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.position += count;
+        }
+        let size = data.len().min(self.left);
+        let count = ready!(Pin::new(send).poll_write(cx, &data[..size]))?;
+        self.left -= count;
+        Poll::Ready(Ok(count))
+    }
+}
+
 /// 以请求正文和应答正文承载的双向流，每次写出一个 DATA 帧。
 pub(crate) struct Tunnel {
     body: Body,
     reply: Reply,
-    /// 当前帧还没写出的首部。
-    head: Bytes,
-    left: usize,
+    writer: DataWriter,
 }
 
 impl Tunnel {
@@ -784,8 +850,7 @@ impl Tunnel {
         Self {
             body: exchange.body,
             reply: exchange.reply,
-            head: Bytes::new(),
-            left: 0,
+            writer: DataWriter::default(),
         }
     }
 }
@@ -811,16 +876,7 @@ impl AsyncWrite for Tunnel {
         }
         let tunnel = self.get_mut();
         tunnel.reply.check()?;
-        if tunnel.left == 0 {
-            tunnel.head = frame(DATA, data.len(), &[]).into();
-            tunnel.left = data.len();
-        }
-        let send = &mut tunnel.reply.send;
-        ready!(poll_head(send, &mut tunnel.head, cx))?;
-        let size = data.len().min(tunnel.left);
-        let count = ready!(AsyncWrite::poll_write(Pin::new(send), cx, &data[..size]))?;
-        tunnel.left -= count;
-        Poll::Ready(Ok(count))
+        tunnel.writer.poll_write(&mut tunnel.reply.send, cx, data)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {

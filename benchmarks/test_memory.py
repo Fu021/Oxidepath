@@ -8,15 +8,44 @@ import unittest
 from unittest.mock import patch
 
 import bench_memory as bench
+import bench_memory_inbound as inbound
 import bench_memory_tun as tun
 import bench_udp
 
 
-class ShadowQuicTests(unittest.TestCase):
+class RelayConfigTests(unittest.TestCase):
+    def test_naive_memory_partitions_apply_to_both_directions(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as directory:
+            credentials = bench.server_credentials(Path(directory))
+            for protocol, count in (("naive-http", None), ("naive-https", 5), ("naive-quic", 5)):
+                for make in (bench.tunnel_config, inbound.relay_config):
+                    with self.subTest(protocol=protocol, config=make.__name__):
+                        service, config, _, _ = make(protocol, credentials, {}, bench.LOOPBACK)
+                        self.assertNotIn("insecure-concurrency", service["listeners"][0])
+                        self.assertEqual(config["proxies"][0].get("insecure-concurrency"), count)
+
+
+class UnsupportedTransportTests(unittest.TestCase):
+    def test_rejects_must_match_the_exact_transport_and_role(self):
+        for protocol, kind in (("naive-https", "naive"), ("sudoku-v2-quic", "sudoku")):
+            with self.subTest(protocol=protocol):
+                error = RuntimeError(f"unknown listener type '{kind}'")
+                self.assertTrue(bench.unsupported_transport("meow", protocol, error, inbound=True))
+                self.assertIsNone(bench.unsupported_transport("candidate", protocol, error, inbound=True))
+                self.assertIsNone(bench.unsupported_transport("meow", protocol, error))
+                reset = ConnectionResetError("connection reset by peer")
+                self.assertIsNone(bench.unsupported_transport("meow", protocol, reset))
+                reset.add_note(f"dial failed: unsupported proxy type: {kind}")
+                self.assertTrue(bench.unsupported_transport("meow", protocol, reset))
+                self.assertIsNone(bench.unsupported_transport("meow", "shadowquic", reset))
+
     def test_only_explicit_unsupported_protocol_can_be_skipped(self):
         listener = RuntimeError("meow did not start: unknown listener type 'shadowquic'")
         failed = ConnectionResetError("peer closed")
-        check = bench.unsupported_shadowquic
+        check = bench.unsupported_transport
         self.assertIsNone(check("meow", "shadowquic", failed))
         self.assertIsNone(check("meow", "shadowquic", listener))
         self.assertIsNone(check("candidate", "shadowquic", listener, inbound=True))

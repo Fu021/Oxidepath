@@ -1,3 +1,7 @@
+mod http;
+mod modern;
+pub(super) use modern::Modern;
+
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
 use serde::Deserialize;
@@ -34,9 +38,9 @@ const INBOUND_TYPE: &str = "Sudoku";
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(crate) struct HttpMaskOptions {
-    disable: bool,
-    mode: String,
-    path_root: String,
+    pub(super) disable: bool,
+    pub(super) mode: String,
+    pub(super) path_root: String,
 }
 
 /// The Sudoku-specific fields of a named listener.

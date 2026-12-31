@@ -1,4 +1,4 @@
-//! HTTP/3 plain CONNECT with static-table QPACK for TrustTunnel and MASQUE.
+//! HTTP/3 plain CONNECT with static-table QPACK for Naive, TrustTunnel and MASQUE.
 //! The h3 client normally sends :scheme and :path, which a plain CONNECT
 //! request must omit.
 use std::{
@@ -9,15 +9,15 @@ use std::{
 };
 
 use tokio::{
-    io::{
-        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, ReadHalf,
-        WriteHalf, duplex,
-    },
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     task::JoinHandle,
 };
-use tokio_util::task::AbortOnDropHandle;
 
-use crate::tunnel::buffer;
+pub(super) use crate::tunnel::http3::put_varint as encode_varint;
+use crate::tunnel::{
+    buffer,
+    http3::{DataWriter, Frames},
+};
 
 const STREAM_CONTROL: u8 = 0x00;
 const FRAME_DATA: u64 = 0x00;
@@ -26,7 +26,7 @@ const FRAME_SETTINGS: u8 = 0x04;
 const STATIC_METHOD_CONNECT: u64 = 15;
 const STATIC_AUTHORITY: u64 = 0;
 const MAX_HEADERS: u64 = 64 * 1024;
-const BRIDGE_BUFFER: usize = 64 * 1024;
+const MAX_DATA: usize = 16 * 1024;
 
 /// Opens the client control stream and drains the server's unidirectional streams.
 pub(super) async fn start(
@@ -154,87 +154,105 @@ pub(super) async fn read_response_block(receive: &mut quinn::RecvStream) -> io::
     Err(io::ErrorKind::UnexpectedEof.into())
 }
 
-async fn upload(mut send: quinn::SendStream, mut input: ReadHalf<DuplexStream>) -> io::Result<()> {
-    let mut buffer = vec![0; 16 * 1024];
-    loop {
-        let length = input.read(&mut buffer).await?;
-        if length == 0 {
-            break;
-        }
-        let mut header = Vec::with_capacity(16);
-        encode_varint(&mut header, FRAME_DATA);
-        encode_varint(&mut header, length as u64);
-        send.write_all(&header).await.map_err(io::Error::other)?;
-        send.write_all(&buffer[..length])
-            .await
-            .map_err(io::Error::other)?;
-    }
-    send.finish().map_err(io::Error::other)
+/// CONNECT 的响应可能晚于请求正文。TrustTunnel 允许先写入，此时首次读取
+/// 再解析状态码。已经完成认证的 Naive 和 MASQUE 可直接从 DATA 帧开始读。
+struct ResponseBody<R> {
+    reader: R,
+    frames: Frames,
+    kind: u64,
+    left: u64,
+    established: bool,
+    headers: Vec<u8>,
 }
 
-async fn download(
-    mut receive: quinn::RecvStream,
-    mut output: WriteHalf<DuplexStream>,
-    mut established: bool,
-) -> io::Result<()> {
-    while let Some(kind) = read_varint(&mut receive).await? {
-        let length = read_varint(&mut receive)
-            .await?
-            .ok_or(io::ErrorKind::UnexpectedEof)?;
-        match kind {
-            FRAME_HEADERS if !established => {
-                if length > MAX_HEADERS {
-                    return Err(invalid("oversized HTTP/3 response headers"));
+impl<R> ResponseBody<R> {
+    fn new(reader: R, established: bool) -> Self {
+        Self {
+            reader,
+            frames: Frames::default(),
+            kind: FRAME_DATA,
+            left: 0,
+            established,
+            headers: Vec::new(),
+        }
+    }
+
+    fn check_response(&mut self) -> io::Result<()> {
+        let code = decode_status(&self.headers).unwrap_or_default();
+        if code != 200 {
+            return Err(io::Error::other(format!("HTTP/3 CONNECT returned {code}")));
+        }
+        self.established = true;
+        self.headers = Vec::new();
+        Ok(())
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ResponseBody<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let body = self.get_mut();
+        while output.remaining() > 0 {
+            if body.left == 0 {
+                let header = ready!(body.frames.poll_header(&mut body.reader, cx))?;
+                let Some((kind, length)) = header else {
+                    if !body.established || body.frames.partial() {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    break;
+                };
+                if !body.established && kind == FRAME_HEADERS && length > MAX_HEADERS {
+                    return Poll::Ready(Err(invalid("oversized HTTP/3 response headers")));
                 }
-                let mut block = vec![0; length as usize];
-                receive
-                    .read_exact(&mut block)
-                    .await
-                    .map_err(io::Error::other)?;
-                let code = decode_status(&block).unwrap_or_default();
-                if code != 200 {
-                    return Err(io::Error::other(format!("HTTP/3 CONNECT returned {code}")));
+                body.kind = kind;
+                body.left = length;
+                if length == 0 {
+                    if !body.established && kind == FRAME_HEADERS {
+                        body.check_response()?;
+                    }
+                    continue;
                 }
-                established = true;
             }
-            FRAME_DATA if established => {
-                let mut remaining = length;
-                let mut buffer = vec![0; 16 * 1024];
-                while remaining > 0 {
-                    let size = remaining.min(buffer.len() as u64) as usize;
-                    receive
-                        .read_exact(&mut buffer[..size])
-                        .await
-                        .map_err(io::Error::other)?;
-                    output.write_all(&buffer[..size]).await?;
-                    remaining -= size as u64;
+            if body.kind == FRAME_DATA && body.established {
+                let before = output.filled().len();
+                let mut payload = (&mut body.reader).take(body.left);
+                ready!(Pin::new(&mut payload).poll_read(cx, output))?;
+                let count = output.filled().len() - before;
+                if count == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
                 }
+                body.left -= count as u64;
+                break;
             }
-            _ => {
-                let mut remaining = length;
-                let mut buffer = [0; 1024];
-                while remaining > 0 {
-                    let size = remaining.min(buffer.len() as u64) as usize;
-                    receive
-                        .read_exact(&mut buffer[..size])
-                        .await
-                        .map_err(io::Error::other)?;
-                    remaining -= size as u64;
+            // 对扩展帧只做跳过，不按对端声明的长度分配内存。
+            let mut scratch = [0; 1024];
+            let size = body.left.min(scratch.len() as u64) as usize;
+            let mut part = ReadBuf::new(&mut scratch[..size]);
+            ready!(Pin::new(&mut body.reader).poll_read(cx, &mut part))?;
+            if part.filled().is_empty() {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            body.left -= part.filled().len() as u64;
+            if !body.established && body.kind == FRAME_HEADERS {
+                body.headers.extend_from_slice(part.filled());
+                if body.left == 0 {
+                    body.check_response()?;
                 }
             }
         }
+        Poll::Ready(Ok(()))
     }
-    if !established {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    output.shutdown().await
 }
 
 pub(super) struct Tunnel {
-    inner: DuplexStream,
-    /// 上传任务先发出全部数据并结束请求，之后才能丢弃隧道。
-    upload: Option<AbortOnDropHandle<io::Result<()>>>,
-    download: Option<AbortOnDropHandle<io::Result<()>>>,
+    receive: ResponseBody<quinn::RecvStream>,
+    send: quinn::SendStream,
+    writer: DataWriter,
+    finished: bool,
+    half_close: bool,
     _session: Option<Arc<dyn Send + Sync>>,
 }
 
@@ -245,16 +263,20 @@ impl Tunnel {
         established: bool,
         session: Option<Arc<dyn Send + Sync>>,
     ) -> Self {
-        let (inner, bridge) = duplex(BRIDGE_BUFFER);
-        let (input, output) = tokio::io::split(bridge);
-        let upload = tokio::spawn(upload(send, input));
-        let download = tokio::spawn(download(receive, output, established));
         Self {
-            inner,
-            upload: Some(AbortOnDropHandle::new(upload)),
-            download: Some(AbortOnDropHandle::new(download)),
+            receive: ResponseBody::new(receive, established),
+            send,
+            writer: DataWriter::default(),
+            finished: false,
+            half_close: false,
             _session: session,
         }
+    }
+
+    /// Naive 允许在请求结束后继续读取应答，其他 CONNECT 使用者关闭整条流。
+    pub(super) fn with_half_close(mut self) -> Self {
+        self.half_close = true;
+        self
     }
 }
 
@@ -264,45 +286,34 @@ impl AsyncRead for Tunnel {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let Self {
-            inner,
-            upload,
-            download,
-            ..
-        } = &mut *self;
-        for task in [upload, download] {
-            if let Some(handle) = task
-                && let Poll::Ready(result) = Pin::new(handle).poll(cx)
-            {
-                *task = None;
-                result.map_err(io::Error::other)??;
-            }
-        }
-        Pin::new(inner).poll_read(cx, buffer)
+        Pin::new(&mut self.receive).poll_read(cx, buffer)
     }
 }
 
 impl AsyncWrite for Tunnel {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buffer)
+        let this = self.get_mut();
+        let length = buffer.len().min(MAX_DATA);
+        this.writer
+            .poll_write(&mut this.send, cx, &buffer[..length])
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        Pin::new(&mut self.send).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(Pin::new(&mut self.inner).poll_shutdown(cx))?;
-        if let Some(upload) = &mut self.upload {
-            let result = ready!(Pin::new(upload).poll(cx));
-            self.upload = None;
-            result.map_err(io::Error::other)??;
+    fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.finished {
+            self.send.finish().map_err(io::Error::other)?;
+            self.finished = true;
         }
-        buffer::close_whole();
+        if !self.half_close {
+            buffer::close_whole();
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -414,17 +425,6 @@ fn encode_string(output: &mut Vec<u8>, prefix: u8, flags: u8, value: &[u8]) {
     output.extend_from_slice(value);
 }
 
-pub(super) fn encode_varint(output: &mut Vec<u8>, value: u64) {
-    match value {
-        0..=0x3f => output.push(value as u8),
-        0x40..=0x3fff => output.extend_from_slice(&(value as u16 | 0x4000).to_be_bytes()),
-        0x4000..=0x3fff_ffff => {
-            output.extend_from_slice(&(value as u32 | 0x8000_0000).to_be_bytes());
-        }
-        _ => output.extend_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes()),
-    }
-}
-
 pub(super) async fn read_varint(receive: &mut quinn::RecvStream) -> io::Result<Option<u64>> {
     let mut first = [0];
     if receive.read(&mut first).await.map_err(io::Error::other)? != Some(1) {
@@ -447,6 +447,51 @@ fn invalid(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn data_frames_survive_one_byte_writes_and_split_headers() {
+        use std::future::poll_fn;
+        use tokio::io::AsyncWriteExt;
+
+        let (mut send, recv) = tokio::io::duplex(1);
+        let upload = tokio::spawn(async move {
+            // 尚未确认的 DATA、扩展帧、200 应答和空 DATA。
+            send.write_all(&[0, 1, 0x42, 0x40, 0x50, 1, 7, 1, 3, 0, 0, 0xd9, 0, 0])
+                .await
+                .unwrap();
+            let mut writer = DataWriter::default();
+            for mut payload in [&[9; 128][..], b"end"] {
+                while !payload.is_empty() {
+                    let n = poll_fn(|cx| writer.poll_write(&mut send, cx, payload))
+                        .await
+                        .unwrap();
+                    payload = &payload[n..];
+                }
+            }
+        });
+        let mut response = ResponseBody::new(recv, false);
+        let mut data = Vec::new();
+        response.read_to_end(&mut data).await.unwrap();
+        upload.await.unwrap();
+        assert_eq!(data, [&[9; 128][..], b"end"].concat());
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_incomplete_frames_and_bad_status() {
+        for (established, wire, expected) in [
+            (false, &[][..], io::ErrorKind::UnexpectedEof),
+            (true, &[0], io::ErrorKind::UnexpectedEof),
+            (true, &[0, 2, 1], io::ErrorKind::UnexpectedEof),
+            (true, &[0x21, 1], io::ErrorKind::UnexpectedEof),
+            (false, &[1, 0], io::ErrorKind::Other),
+            (false, &[1, 3, 0, 0, 0xdb], io::ErrorKind::Other),
+            (false, &[1, 0x80, 1, 0, 1], io::ErrorKind::InvalidData),
+        ] {
+            let mut body = ResponseBody::new(wire, established);
+            let error = body.read_to_end(&mut Vec::new()).await.unwrap_err();
+            assert_eq!(error.kind(), expected, "{wire:?}");
+        }
+    }
 
     #[test]
     fn decodes_static_and_literal_status() {

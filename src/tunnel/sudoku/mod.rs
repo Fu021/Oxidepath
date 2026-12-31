@@ -7,6 +7,7 @@ pub(crate) mod http_mask;
 pub(crate) mod mux;
 pub(crate) mod split;
 pub(crate) mod table;
+pub(crate) mod v2;
 pub(crate) mod websocket;
 
 use std::{

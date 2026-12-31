@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from anytls_shadowtls_cases import handshake_origin  # noqa: E402
 from backpressure_cases import LOOPBACK  # noqa: E402
-from transport_fixtures import PASSWORD, UUID, protocols  # noqa: E402
+from transport_fixtures import PASSWORD, UUID, naive_pairs, protocols, sudoku_v2_pairs  # noqa: E402
 from reality_cases import keypair  # noqa: E402
 from websocket_frame_cases import Watched, enter, entrance, receive_until  # noqa: E402
 
@@ -43,9 +43,11 @@ KEPT = {
 }
 
 
-def cases(certificate, key, sites):
+def cases(certificate, key, sites, ca):
     """`sites` 是只支持 TLS 1.2 与只支持 TLS 1.3 的两个伪装站点端口。"""
     result = protocols(certificate, key)
+    result.update(naive_pairs(certificate, key, ca))
+    result.update(sudoku_v2_pairs())
     for name in ("ss-stream", "ss2022-aes-256", "ss2022-chacha20"):
         del result[name]
     tls_in = {"certificate": certificate, "private-key": key}
@@ -185,8 +187,9 @@ def exercise(server_binary, client_binary, reference, only=None):
     results = {}
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
+        authority = certificate_authority(directory)
         certificate, key = issue_certificate(
-            directory, certificate_authority(directory), "lab",
+            directory, authority, "lab",
             "subjectAltName=DNS:lab.test\nextendedKeyUsage=serverAuth\n",
         )
         with ExitStack() as opened:
@@ -194,7 +197,7 @@ def exercise(server_binary, client_binary, reference, only=None):
                 ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3,
             )]
             stack = opened.pop_all()
-        table = cases(certificate.read_text(), key.read_text(), sites)
+        table = cases(certificate.read_text(), key.read_text(), sites, authority[0].read_text())
     if only:
         table = {name: case for name, case in table.items() if name in only}
     ports = available_ports(len(table) + 3)

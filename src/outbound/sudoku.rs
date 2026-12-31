@@ -1,3 +1,6 @@
+mod http;
+mod modern;
+
 use std::{
     io,
     net::IpAddr,
@@ -109,6 +112,15 @@ pub(crate) struct Sudoku {
     pub server: Target,
     pub dialer_proxy: String,
     pub dialing: Dialing,
+    version: Version,
+}
+
+enum Version {
+    V1(Box<Legacy>),
+    V2(Box<modern::Modern>),
+}
+
+struct Legacy {
     client: Client,
     mask: Mask,
     pool: Option<Pool>,
@@ -127,7 +139,19 @@ impl Sudoku {
             return Err(invalid("key is required"));
         }
         if !options.server_key.is_empty() {
-            return Err(invalid("sudoku v2 is not supported"));
+            let version = Version::V2(Box::new(modern::Modern::new(&options)?));
+            return Ok(Self {
+                name: options.name,
+                id: make_id(),
+                health: HealthHistory::default(),
+                server: Target {
+                    host: options.server,
+                    port,
+                },
+                dialer_proxy: options.dialer_proxy,
+                dialing: options.dialing,
+                version,
+            });
         }
         if !options.udp_mode.is_empty() || options.conns != 0 {
             return Err(invalid(
@@ -216,21 +240,23 @@ impl Sudoku {
             server,
             dialer_proxy: options.dialer_proxy,
             dialing: options.dialing,
-            client: Client {
-                key: options.key,
-                seed,
-                tables,
-                settings: Settings {
-                    aead,
-                    padding,
-                    pure_downlink: options.enable_pure_downlink.unwrap_or(true),
+            version: Version::V1(Box::new(Legacy {
+                client: Client {
+                    key: options.key,
+                    seed,
+                    tables,
+                    settings: Settings {
+                        aead,
+                        padding,
+                        pure_downlink: options.enable_pure_downlink.unwrap_or(true),
+                    },
                 },
-            },
-            mask,
-            pool: (multiplex == "on").then(|| Pool {
-                session: Mutex::new(None),
-                maintain: Once::new(),
-            }),
+                mask,
+                pool: (multiplex == "on").then(|| Pool {
+                    session: Mutex::new(None),
+                    maintain: Once::new(),
+                }),
+            })),
         })
     }
 
@@ -265,13 +291,16 @@ impl Sudoku {
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<(Stream<BoxedProxyStream>, IpAddr)> {
         check_dialer_cycle(&self.id)?;
+        let Version::V1(legacy) = &self.version else {
+            return Err(invalid("sudoku v1 session required"));
+        };
         if let Mask::Tunnel {
             host,
             root,
             tls,
             mode,
             early,
-        } = &self.mask
+        } = &legacy.mask
         {
             let mut endpoint = self.server.clone();
             let override_host = (!host.is_empty())
@@ -302,7 +331,8 @@ impl Sudoku {
                 let (socket, remote) = self
                     .dial(config, resolver, &endpoint, tls_name.as_deref())
                     .await?;
-                let stream = sudoku::websocket::connect(&self.client, socket, &host, root).await?;
+                let stream =
+                    sudoku::websocket::connect(&legacy.client, socket, &host, root).await?;
                 return Ok((stream, remote));
             }
             // Each new HTTP connection must follow the original node's dialer
@@ -324,15 +354,15 @@ impl Sudoku {
                         .await
                 })
             });
-            return sudoku::split::connect(&self.client, dial, host, root, mode, *early).await;
+            return sudoku::split::connect(&legacy.client, dial, host, root, mode, *early).await;
         }
         let (mut socket, remote) = self.dial(config, resolver, &self.server, None).await?;
-        if let Mask::Legacy { host, root } = &self.mask {
+        if let Mask::Legacy { host, root } = &legacy.mask {
             socket
                 .write_all(&http_mask::request_header(host, root))
                 .await?;
         }
-        Ok((self.client.handshake(socket).await?, remote))
+        Ok((legacy.client.handshake(socket).await?, remote))
     }
 
     async fn mux_session<'a>(
@@ -375,7 +405,12 @@ impl Sudoku {
                             return;
                         };
                         let resolver = resolver.as_ref().and_then(std::sync::Weak::upgrade);
-                        let pool = node.pool.as_ref().expect("mux pool");
+                        let Version::V1(legacy) = &node.version else {
+                            return;
+                        };
+                        let Some(pool) = legacy.pool.as_ref() else {
+                            return;
+                        };
                         node.mux_session(pool, &config, resolver.as_ref())
                             .await
                             .ok()
@@ -402,7 +437,13 @@ impl Sudoku {
     ) -> io::Result<(BoxedProxyStream, IpAddr)> {
         let mut address = Vec::new();
         sudoku::encode_address(target, &mut address)?;
-        if let Some(pool) = &self.pool {
+        let legacy = match &self.version {
+            Version::V1(legacy) => legacy,
+            Version::V2(modern) => {
+                return Box::pin(modern.connect(self, &address, config, resolver)).await;
+            }
+        };
+        if let Some(pool) = &legacy.pool {
             for attempt in 0..2 {
                 let mut session = self.mux_session(pool, config, resolver).await?;
                 let (mux, remote) = session.as_mut().expect("active mux session");
@@ -427,37 +468,56 @@ impl Sudoku {
         config: &Arc<Config>,
         resolver: Option<&Arc<Resolver>>,
     ) -> io::Result<Association> {
+        if let Version::V2(modern) = &self.version {
+            return Box::pin(modern.associate(self, config, resolver))
+                .await
+                .map(Association::V2);
+        }
         let (mut stream, _) = self.open(config, resolver).await?;
         stream.write_message(KIP_START_UOT, &[]).await?;
-        Ok(Association {
-            stream,
+        Ok(Association::V1 {
+            stream: Box::new(stream),
             received: Vec::new(),
         })
     }
 }
 
-pub(crate) struct Association {
-    stream: Stream<BoxedProxyStream>,
-    received: Vec<u8>,
+pub(crate) enum Association {
+    V1 {
+        stream: Box<Stream<BoxedProxyStream>>,
+        received: Vec<u8>,
+    },
+    V2(sudoku::v2::Datagrams),
 }
 
 impl Association {
     pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
-        let frame = sudoku::datagram(address, payload)?;
-        self.stream.write_all(&frame).await?;
-        self.stream.flush().await
+        match self {
+            Self::V1 { stream, .. } => {
+                stream
+                    .write_all(&sudoku::datagram(address, payload)?)
+                    .await?;
+                stream.flush().await
+            }
+            Self::V2(association) => association.writer.send(address, payload),
+        }
     }
 
     pub async fn receive(&mut self) -> io::Result<(SocketAddr, Vec<u8>)> {
         loop {
-            while let Some((source, payload)) = sudoku::take_datagram(&mut self.received)? {
-                // Datagrams from a domain that is not an IP literal are dropped.
-                if let Ok(ip) = source.host.parse::<IpAddr>() {
-                    return Ok((SocketAddr::new(ip.to_canonical(), source.port), payload));
-                }
-            }
-            if self.stream.read_buf(&mut self.received).await? == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
+            let (source, payload) = match self {
+                Self::V1 { stream, received } => loop {
+                    if let Some(packet) = sudoku::take_datagram(received)? {
+                        break packet;
+                    }
+                    if stream.read_buf(received).await? == 0 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                },
+                Self::V2(association) => association.reader.receive().await?,
+            };
+            if let Ok(ip) = source.host.parse::<IpAddr>() {
+                return Ok((SocketAddr::new(ip.to_canonical(), source.port), payload));
             }
         }
     }

@@ -90,9 +90,11 @@ python3 benchmarks/bench_memory_tun.py --meow <meow 路径> \
 
 为 TUN 基准加上 `--reuse` 会在断开前继续复用原来的 300 条连接。每次静置 1、5、15 秒中的一个时长，采样仍连接时的 RSS，再让每条连接下载 1,000,000 字节并核对内容。报告同时记录各次复用的采样峰值、总耗时与有效载荷速率，包含客户端分批调度、内容检查和 RSS 采样的开销。
 
-`--suite full` 只复测完整配置。四个程序各启动四次，每轮把排在首位的程序移到末尾。每次都建立 1,000 条连接，每条下载 2,000,000 字节，全部关闭 28 秒后测一次，再连续重载十次。阶段切换时额外读取 `/proc/<pid>/smaps`，记录主程序可执行段的常驻量和对齐情况。传输期间仍只读内存汇总，避免扫描所有映射影响峰值采样。
+`--suite full` 只复测完整配置。按参与对比的程序数决定轮数，每轮把排在首位的程序移到末尾，让每个程序在每种顺序下各启动一次。每次都建立 1,000 条连接，每条下载 2,000,000 字节，全部关闭 28 秒后测一次，再连续重载十次。阶段切换时额外读取 `/proc/<pid>/smaps`，记录主程序可执行段的常驻量和对齐情况。传输期间仍只读内存汇总，避免扫描所有映射影响峰值采样。
 
 只测客户端转发连接时，可在 `bench_memory.py` 的命令末尾追加 `--suite connections --burst-bytes 262144 --protocol vmess vmess-ws ss2022-aes-128 hysteria2 tuic`。新增协议沿用背压测试的回环配置，服务端使用固定版 mihomo。测试服务端时，在 `bench_memory_inbound.py` 的命令末尾追加 `--burst-bytes 262144 --protocol vmess vmess-ws shadowsocks-2022 hysteria2 tuic`，改由固定版 mihomo 作客户端。
+
+Naive 可选 `naive-http`、`naive-https`、`naive-quic`。默认单会话下，出站试验在 HTTPS 第 251 条、QUIC 第 101 条同时保持的连接上停止，固定版和候选程序一致。仅在 500 条连接的内存测试中，后两种传输的客户端使用 `insecure-concurrency: 5`，并在原始结果的 `relay_client_overrides` 中记录。额外会话会影响流量特征，程序默认配置及单流吞吐量测试均不作此调整。Sudoku v2 对应 `sudoku-v2`、`sudoku-v2-entropy`、`sudoku-v2-quic` 和 `sudoku-v2-http`。首字节等待期限短于沉默测试的采样间隔，故仅统计中转。对照程序若明确拒绝相关节点或监听器类型，记录为 `skipped`，连接失败仍记为失败。
 
 两种角色下，每条连接先下载 1,000 字节，500 条全部建立后等 3 秒，按此时的匿名内存增量计算每条连接的开销。指定 `--burst-bytes` 后，按每批 100 条连接各下载一次指定字节数，再用相同负载上传。上传需要源站确认收齐，避免只测到本地写入缓冲区。记录下载和上传完成时（`downloaded`、`uploaded`）、各保持 3 秒后（`download_settled`、`settled`）和全部断开 28 秒后（`disconnected`）的内存。
 

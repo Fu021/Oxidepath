@@ -196,6 +196,10 @@ from node_failure_cases import exercise_dial_attempts, exercise_node_failures, e
 from sudoku_cases import exercise_sudoku, exercise_sudoku_mux, exercise_sudoku_sing
 from sudoku_split_cases import exercise_sudoku_http
 from sudoku_ws_cases import exercise_sudoku_websocket
+from sudoku_v2_cases import (
+    exercise_sudoku_v2, exercise_sudoku_v2_chain, exercise_sudoku_v2_config, exercise_sudoku_v2_edges,
+    exercise_sudoku_v2_fallback, exercise_sudoku_v2_front,
+)
 from naive_cases import exercise_naive, exercise_naive_client, exercise_naive_config, exercise_naive_wire
 from trusttunnel_cases import exercise_trusttunnel
 from trusttunnel_inbound_cases import exercise_trusttunnel_inbound
@@ -1368,6 +1372,12 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_sudoku_websocket, binary, reference, running_service, socks_address))
     results.update(steady(exercise_sudoku_http, binary, reference, running_service, socks_address))
     results.update(steady(exercise_sudoku_sing, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_sudoku_v2_chain, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_sudoku_v2_config, binary, check_config))
+    results.update(steady(exercise_sudoku_v2_edges, binary, reference, running_service))
+    results.update(steady(exercise_sudoku_v2_fallback, binary, running_service))
+    results.update(steady(exercise_sudoku_v2_front, binary, reference, xhttp_h3_fixture, running_service))
+    results.update(steady(exercise_sudoku_v2, binary, reference, running_service, socks_address))
     results.update(steady(exercise_mieru, binary, reference, running_service, check_config, socks_address))
     results.update(steady(exercise_mieru_dialer, binary, reference, running_service, socks_address))
     results.update(steady(exercise_mieru_idle, binary, reference, running_service))
@@ -1633,6 +1643,10 @@ def main():
     if args.subset in (None, "wireguard", "wireguard-options") and not wireguard_fixture.is_file():
         parser.error("build compat/wireguard_fixture or pass --wireguard-fixture")
     wireguard_fixture = wireguard_fixture.resolve()
+    fixture = args.xhttp_h3_fixture or ROOT.parent / "target/debug/examples/xhttp_h3_fixture"
+    if args.subset in (None, "sudoku") and not fixture.is_file():
+        parser.error("build the xhttp_h3_fixture example or pass --xhttp-h3-fixture")
+    fixture = fixture.resolve()
     if args.subset:
         doh_h2_fixture = args.doh_h2_fixture or ROOT.parent / "target/debug/examples/doh_h2_fixture"
         trusttunnel_fixture = doh_h2_fixture.with_name("trusttunnel_fixture").resolve()
@@ -1698,6 +1712,12 @@ def main():
                         | exercise_sudoku_websocket(binary, reference, running_service, socks_address)
                         | exercise_sudoku_http(binary, reference, running_service, socks_address)
                         | exercise_sudoku_sing(binary, reference, running_service, socks_address)
+                        | exercise_sudoku_v2_chain(binary, reference, running_service, socks_address)
+                        | exercise_sudoku_v2_config(binary, check_config)
+                        | exercise_sudoku_v2_edges(binary, reference, running_service)
+                        | exercise_sudoku_v2_fallback(binary, running_service)
+                        | exercise_sudoku_v2_front(binary, reference, fixture, running_service)
+                        | exercise_sudoku_v2(binary, reference, running_service, socks_address)
                     )
                 if args.subset == "ssh":
                     return (
@@ -1775,10 +1795,6 @@ def main():
                     verify_partial_removal(args.candidate.resolve(), reference, running_process)
                     print("Confirmed both partial listeners close on removal in the candidate only.")
         return
-    fixture = args.xhttp_h3_fixture or ROOT.parent / "target/debug/examples/xhttp_h3_fixture"
-    if not fixture.is_file():
-        parser.error("build the xhttp_h3_fixture example or pass --xhttp-h3-fixture")
-    fixture = fixture.resolve()
     doq_fixture = args.doq_fixture or ROOT.parent / "target/debug/examples/doq_fixture"
     if not doq_fixture.is_file():
         parser.error("build the doq_fixture example or pass --doq-fixture")

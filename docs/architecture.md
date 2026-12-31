@@ -62,6 +62,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `adapter/outbound/ssh.go` | `outbound/ssh.rs`（基于 russh） |
 | `adapter/outbound/singmux.go`、`listener/inbound/mux.go` | `outbound/mux.rs` 管理复用会话和出站子流，`inbound/mux.rs` 解析入站子流并分发 TCP 与 UDP。两端共用 `outbound/mux/` 的填充和 smux v1 传输适配，等待读取时驱动底层缓冲区刷新。`outbound/mux/brutal.rs` 处理带宽交换子流和 TCP 套接字选项，协商参数与 QUIC 拥塞控制相互独立。 |
 | `adapter/outbound/sudoku.go`、`listener/sudoku/`、`transport/sudoku/` | `outbound/sudoku.rs`、`inbound/sudoku.rs` 共用 `tunnel/sudoku/`。进程内复用与密钥无关的唯一题面，各表按密钥排列并按配置生成线缆字节。`tunnel/sudoku/mux.rs` 负责 KIP 复用帧和每条流的读写状态，出站维护共享会话，入站逐流分派目标。`tunnel/sudoku/websocket.rs` 将同一套握手消息放入 HTTP 升级请求与响应，升级后使用通用 WebSocket 字节流。`tunnel/sudoku/split/` 处理 HTTP 会话令牌、串行上传与分块下行。监听器按会话维护序号和下行读端，出站为每次请求沿用节点的拨号链 |
+| `transport/sudoku/tsudoku/` | Sudoku v2 的 `tunnel/sudoku/v2/` 处理会话认证、编码、复用流、数据报、QUIC 套接字及 HTTP 请求标识。与 v1 共用只读题库。`outbound/sudoku/` 按需轮换复用会话，`inbound/sudoku/` 认证用户、合并 HTTP 上行并逐流分派 TCP 和 UDP。 |
 | `adapter/outbound/mieru.go`、`listener/mieru/`、mieru 协议库 | `outbound/mieru.rs`、`inbound/mieru.rs`，共用 `tunnel/mieru/`（流量模式、密钥与元数据、TCP 流和 UDP 可靠传输底层），入站在底层 TCP 读写处记录活动并回收空闲连接，出站 UDP 可复用 `outbound/socks5.rs` 的关联与逐跳计量 |
 | `listener/naive/`、`adapter/outbound/naive.go` | `inbound/naive.rs` 负责逐请求认证和入站分流，`outbound/naive.rs` 管理服务器身份验证、CONNECT 和复用连接。`tunnel/naive.rs` 处理帧填充，数据报共用 `tunnel/uot.rs`。 |
 | `listener/trusttunnel/`、`transport/trusttunnel/` | `inbound/trusttunnel.rs`（HTTP/3 经 `inbound/quic.rs` 与 `tunnel/http3.rs`）、`outbound/trusttunnel.rs`，共用 `tunnel/trusttunnel.rs` |

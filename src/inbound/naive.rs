@@ -411,22 +411,25 @@ async fn serve_h2(io: BoxedProxyStream, ctx: Context) -> io::Result<()> {
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
-            request=conn.accept()=>{
-                let Some(request)=request else {return Ok(())};
-                let (request,mut respond)=request.map_err(io::Error::other)?;
-                let host=go_http2::host(&request);
-                let req=Request::from_headers(request.method().as_str(),&host,request.headers());
+            request = conn.accept() => {
+                let Some(request) = request else { return Ok(()) };
+                let (request, mut respond) = request.map_err(io::Error::other)?;
+                let host = go_http2::host(&request);
+                let req = Request::from_headers(request.method().as_str(), &host, request.headers());
                 match req.negotiate(&ctx.users) {
-                    Err(answer)=>{let _=go_http2::answer(&answer,respond);}
-                    Ok(tunnel)=>{
-                        if let Ok(send)=respond.send_response(go_http2::answer_head(&tunnel.answer)?,false) {
-                            let io=v2ray_h2::Stream::serve(request.into_body(),send);
-                            streams.spawn(tunnel.serve(Box::new(io),ctx.clone()));
+                    Err(answer) => {
+                        let _ = go_http2::answer(&answer, respond);
+                    }
+                    Ok(tunnel) => {
+                        let head = go_http2::answer_head(&tunnel.answer)?;
+                        if let Ok(send) = respond.send_response(head, false) {
+                            let io = v2ray_h2::Stream::serve(request.into_body(), send);
+                            streams.spawn(tunnel.serve(Box::new(io), ctx.clone()));
                         }
                     }
                 }
             }
-            Some(_) = streams.join_next(), if !streams.is_empty()=>{}
+            Some(_) = streams.join_next(), if !streams.is_empty() => {}
         }
     }
 }

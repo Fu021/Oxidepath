@@ -2,6 +2,8 @@
 
 import base64
 
+from sudoku_v2_fixtures import pairs as sudoku_v2_pairs
+
 
 UUID = "5c5d62c4-7f4b-4b62-9a50-2b1f8a0a7c11"
 PASSWORD = "backpressure-loopback-secret"
@@ -94,10 +96,8 @@ def shadowquic_pair(fallback_port=9):
     )
 
 
-def transfer_protocols(certificate, key, *, ca="", fallback_port=9):
-    """背压和吞吐测试额外比较 QUIC 拥塞控制和 XHTTP 收发模式。"""
-    result = protocols(certificate, key)
-    result["shadowquic"] = shadowquic_pair(fallback_port)
+def naive_pairs(certificate, key, ca):
+    result = {}
     user = {"username": "u", "password": PASSWORD}
     for protocol in ("http", "https", "quic"):
         tls = {} if protocol == "http" else {"certificate": certificate, "private-key": key}
@@ -105,6 +105,15 @@ def transfer_protocols(certificate, key, *, ca="", fallback_port=9):
             {"type": "naive", "users": [user], "network": ["udp" if protocol == "quic" else "tcp"], **tls},
             {"type": "naive", "protocol": protocol, "ca": ca, "sni": "lab.test", **user},
         )
+    return result
+
+
+def transfer_protocols(certificate, key, *, ca="", fallback_port=9):
+    """背压和吞吐测试额外比较 QUIC 拥塞控制和 XHTTP 收发模式。"""
+    result = protocols(certificate, key)
+    result["shadowquic"] = shadowquic_pair(fallback_port)
+    result.update(sudoku_v2_pairs())
+    result.update(naive_pairs(certificate, key, ca))
     inbound, outbound = result["vless-xhttp"]
     for mode in ("stream-up", "stream-one"):
         result[f"vless-xhttp-{mode}"] = (

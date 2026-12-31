@@ -2,7 +2,7 @@
 """用同一份配置比较固定版 mihomo、meow-rs 与各 Oxidepath 构建的常驻内存。
 
 规则场景使用固定随机种子生成的规则集与节点，记录空闲、1,000 条连接、下载、断开以及连续重载后的 RSS 和匿名内存。
-连接场景经每种协议保持 500 条空闲连接，各方都跳过证书校验，按匿名内存的增量计算每条连接的开销。
+连接场景经每种协议保持 500 条空闲连接，Naive 使用测试 CA，其余协议按各自场景配置，按匿名内存的增量计算每条连接的开销。
 单独指定 UDP 场景时，跟踪 500 个 SOCKS5 UDP 会话从建立、收发到过期的内存。只在 Linux 上运行，读取 `smaps_rollup`。
 """
 
@@ -298,6 +298,14 @@ def measure_scenario(binary, config, files, load, extra):
     return samples
 
 
+def memory_client_options(protocol):
+    # 默认单连接分别仅允许 250 / 100 条并发流。仅在 500 条长连接测量中
+    # 把它们分到 5 个会话，传输基准、兼容夹具和程序默认配置都保持不变。
+    if protocol in ("naive-https", "naive-quic"):
+        return {"insecure-concurrency": 5}
+    return {}
+
+
 def tunnel_options(protocol, credentials):
     if protocol == "ss-none":
         inbound, outbound = tunnel_options("ss", credentials)
@@ -326,7 +334,7 @@ def tunnel_config(protocol, credentials, extra, relay_host):
     server, server_mixed, proxy = available_ports(3, dualstack=relay_host == "::1")
     inbound, outbound = tunnel_options(protocol, credentials)
     listener = {"name": "server", "listen": relay_host, "port": server} | inbound
-    node = {"name": "node", "server": relay_host, "port": server} | outbound
+    node = {"name": "node", "server": relay_host, "port": server} | outbound | memory_client_options(protocol)
     if protocol == "direct":
         node = {"name": "node", "type": "direct"}
     service = {"mixed-port": server_mixed, "listeners": [] if protocol == "direct" else [listener], "rules": ["MATCH,DIRECT"]}
@@ -342,11 +350,12 @@ def measure_tunnels(binary, reference, protocol, credentials, extra, burst_bytes
         return measure_connections(proxy, target.getsockname()[1], process.pid, TUNNELS, burst_bytes)
 
 
-def unsupported_shadowquic(name, protocol, error, *, inbound=False):
+def unsupported_transport(name, protocol, error, *, inbound=False):
     """只在对照程序明确拒绝该协议时单独记录，连接失败本身仍要报错。"""
-    if name != "meow" or protocol.split("-", 1)[0] != "shadowquic":
+    kind = protocol.split("-", 1)[0]
+    if name != "meow" or kind not in {"shadowquic", "naive", "sudoku"}:
         return None
-    reason = "unknown listener type 'shadowquic'" if inbound else "unsupported proxy type: shadowquic"
+    reason = f"unknown listener type '{kind}'" if inbound else f"unsupported proxy type: {kind}"
     # running_process 将启动失败写入异常，启动后发生的错误附有进程日志。
     if any(reason in text for text in (str(error), *getattr(error, "__notes__", ()))):
         return {"protocol": protocol, "binary": name, "reason": reason}
@@ -531,7 +540,7 @@ def main():
                 try:
                     return measure(*arguments)
                 except (AssertionError, OSError, RuntimeError) as error:
-                    if skipped := unsupported_shadowquic(name, scenario_name, error):
+                    if skipped := unsupported_transport(name, scenario_name, error):
                         report.setdefault("skipped", []).append(skipped)
                         print(scenario_name, name, skipped["reason"], file=sys.stderr, flush=True)
                         return None
@@ -576,6 +585,8 @@ def main():
                 print(scenario, name, {stage: sample["rss_mib"] for stage, sample in samples.items()}, file=sys.stderr, flush=True)
         for protocol in (args.protocol or DEFAULT_PROTOCOLS) if args.suite in (None, "connections") else ():
             scenario_name = protocol
+            if options := memory_client_options(protocol):
+                report.setdefault("relay_client_overrides", {})[protocol] = options
             for name, binary in binaries.items():
                 result = attempt(measure_tunnels, binary, reference, protocol, credentials, EXTRA.get(name, {}),
                                  args.burst_bytes, args.relay_host)
