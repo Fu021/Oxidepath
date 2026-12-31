@@ -834,6 +834,8 @@ Tailscale 用例按 [`tailscale_reference.json`](tailscale_reference.json) 下�
 
 `tailscale_direct_cases.py` 用四个网络命名空间搭出 `edge - nat - hub - peer`，被测程序位于做源地址转换的路由器之后，官方 tailscaled 前有拒绝主动入站的防火墙，只有双方都发出探测才能直连。用例以官方 tailscaled 报告的路径和 `tailscale ping` 的结果为准，覆盖同网直连、打洞、UDP 全部丢弃时经 DERP、UDP 中断后转经 DERP 并在恢复后重新直连，经 SOCKS5 前置代理直连，以及控制面下发尾网内的 DNS 解析器时由它回答分流域名（含 UDP 截断后改用 TCP）。另有 4 个场景让路由器对每个目标换用随机源端口：网关不提供端口映射时只能经 DERP，分别提供 NAT-PMP、PCP 和 UPnP 时，对端应直连网关分配的端口。最后 2 个场景在同样无法直连的网络中加入第三台官方节点提供 UDP 中继，访问规则分别只允许被测节点、只允许对端申请，对端报告的路径应是该中继的地址。共 12 个场景。
 
+Linux 的 Tailscale 直连以同一对端、同一路径、等长且相邻的 WireGuard 报文为一批，使用内核 UDP 分段发送。接收时按内核返回的分段长度逐包拆开，沿用原有路径 MTU 策略。探测、前置代理、DERP 和对等中继仍按单包发送。初始化不成功时重新打开普通套接字，单次分段失败时回退到逐包发送，路径是否失效仍按单包结果判断。单测用 IPv4 和 IPv6 回环核对混合长度、报文顺序和边界。
+
 ## Linux 日用验证
 
 用 `compat/linux_live.py` 在 Linux x86-64 或 ARM64 上验证已安装的内核与实际节点。需要 Python 3.11 和 curl。脚本使用临时配置和独立回环端口，只允许探测经指定节点转发。现有实例可继续运行。

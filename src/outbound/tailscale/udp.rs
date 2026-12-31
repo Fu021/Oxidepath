@@ -4,7 +4,7 @@ use std::{io, net::SocketAddr, sync::Arc, time::Instant};
 use tokio::{net::UdpSocket, sync::mpsc};
 use tokio_util::task::AbortOnDropHandle;
 
-use super::control::Dial;
+use super::{control::Dial, disco::Route, keys::NodePublic};
 use crate::{egress, outbound::socks5::shared_datagrams};
 
 const PROXY_QUEUE: usize = 256;
@@ -16,9 +16,23 @@ pub(super) struct Datagram {
     pub(super) at: Instant,
 }
 
+/// 等待发出的 UDP 报文。
+pub(super) struct Pending {
+    pub(super) target: Route,
+    pub(super) data: Vec<u8>,
+    /// 数据报文所属的对端，地址不可用时换用其他路径。
+    pub(super) peer: Option<NodePublic>,
+}
+
+pub(super) struct Socket {
+    io: UdpSocket,
+    #[cfg(target_os = "linux")]
+    offload: Option<quinn::udp::UdpSocketState>,
+}
+
 pub(super) enum Udp {
     Direct {
-        sockets: [Option<(Arc<UdpSocket>, AbortOnDropHandle<()>)>; 2],
+        sockets: [Option<(Arc<Socket>, AbortOnDropHandle<()>)>; 2],
     },
     Proxied {
         queue: mpsc::Sender<(SocketAddr, Vec<u8>)>,
@@ -38,7 +52,8 @@ impl Udp {
             });
         }
         let sockets = [false, true].map(|ipv6| {
-            let socket = egress::udp_single_stack(ipv6, 0, dial.dialing.socket_options()).ok()?;
+            let bind = || egress::udp_single_stack(ipv6, 0, dial.dialing.socket_options());
+            let socket = Socket::open(bind, ipv6).ok()?;
             let socket = Arc::new(socket);
             let task = tokio::spawn(read(Arc::clone(&socket), inbound.clone()));
             Some((socket, AbortOnDropHandle::new(task)))
@@ -54,10 +69,32 @@ impl Udp {
         match self {
             Self::Direct { sockets } => [0, 1].map(|family| {
                 let (socket, _) = sockets[family].as_ref()?;
-                Some(socket.local_addr().ok()?.port())
+                Some(socket.io.local_addr().ok()?.port())
             }),
             Self::Proxied { .. } => [None, None],
         }
+    }
+
+    /// 一次只交付队首的连续报文。分段发送失败时按原顺序单发，路径错误只看单发结果。
+    pub(super) async fn send_batch(
+        &self,
+        queue: &[Pending],
+        buffer: &mut [u8],
+    ) -> io::Result<usize> {
+        let first = &queue[0];
+        let target = first.target.address;
+        #[cfg(target_os = "linux")]
+        if queue.len() > 1
+            && let Self::Direct { sockets } = self
+            && let Some((socket, _)) = &sockets[usize::from(target.is_ipv6())]
+            && let Some(count) = socket.segment(queue, buffer).await
+        {
+            return Ok(count);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = buffer;
+        self.send(target, &first.data).await?;
+        Ok(1)
     }
 
     pub(super) async fn send(&self, target: SocketAddr, data: &[u8]) -> io::Result<()> {
@@ -66,7 +103,7 @@ impl Udp {
                 let (socket, _) = sockets[usize::from(target.is_ipv6())]
                     .as_ref()
                     .ok_or(io::ErrorKind::AddrNotAvailable)?;
-                socket.send_to(data, target).await?;
+                socket.io.send_to(data, target).await?;
             }
             Self::Proxied { queue, .. } => {
                 // 队列满时按丢包处理，由 WireGuard 内的传输层重传。
@@ -89,18 +126,61 @@ pub(super) fn unusable(error: &io::Error) -> bool {
     )
 }
 
-async fn read(socket: Arc<UdpSocket>, inbound: mpsc::Sender<Datagram>) {
+impl Socket {
+    fn open(bind: impl Fn() -> io::Result<UdpSocket>, ipv6: bool) -> io::Result<Self> {
+        let io = bind()?;
+        #[cfg(target_os = "linux")]
+        {
+            match offload::configure(&io, ipv6) {
+                Ok(state) => Ok(Self {
+                    io,
+                    offload: Some(state),
+                }),
+                Err(_) => {
+                    // 初始化途中可能已启用 GRO，此时不能直接用 recv_from 读同一个套接字。
+                    drop(io);
+                    Ok(Self {
+                        io: bind()?,
+                        offload: None,
+                    })
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = ipv6;
+            Ok(Self { io })
+        }
+    }
+
+    async fn receive(&self, buffer: &mut [u8]) -> io::Result<(SocketAddr, usize, usize)> {
+        #[cfg(target_os = "linux")]
+        if let Some(state) = &self.offload {
+            return offload::receive(&self.io, state, buffer).await;
+        }
+        let (len, source) = self.io.recv_from(buffer).await?;
+        Ok((source, len, len))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod offload;
+
+async fn read(socket: Arc<Socket>, inbound: mpsc::Sender<Datagram>) {
     let mut buffer = vec![0; MAX_DATAGRAM];
     loop {
-        match socket.recv_from(&mut buffer).await {
-            Ok((size, source)) => {
-                let datagram = Datagram {
-                    source,
-                    data: buffer[..size].to_vec(),
-                    at: Instant::now(),
-                };
-                if inbound.send(datagram).await.is_err() {
-                    return;
+        match socket.receive(&mut buffer).await {
+            Ok((source, size, stride)) => {
+                let at = Instant::now();
+                for data in buffer[..size].chunks(stride.max(1)) {
+                    let datagram = Datagram {
+                        source,
+                        data: data.to_vec(),
+                        at,
+                    };
+                    if inbound.send(datagram).await.is_err() {
+                        return;
+                    }
                 }
             }
             // 对端端口关闭等 ICMP 错误不影响其他对端。

@@ -37,7 +37,7 @@ use super::{
     portmap::{self, Mapping},
     state::{self, Store},
     tailcfg::{self, CAPABILITY_VERSION, DerpRegion, Hostinfo, MapRequest, NetInfo, Node},
-    udp::{self, Datagram, Udp},
+    udp::{self, Datagram, Pending, Udp},
 };
 use crate::{config::LogLevel, egress, tunnel::hysteria2::realm::StunReply};
 
@@ -51,6 +51,8 @@ const RELAY_TARGET: &str = "tailscale.com/cap/relay-target";
 /// 从这个协议版本起，节点能经其他节点中继 UDP。
 const RELAY_VERSION: i64 = 121;
 const BUFFER: usize = 65536;
+/// 仅取已经排队的报文，控制面和定时器每批都有机会运行。
+const PACKET_BATCH: usize = 32;
 /// 本机公网地址的有效期，略短于常见的 30 秒 UDP 映射。
 const ENDPOINTS_FRESH: Duration = Duration::from_secs(27);
 /// 停止出现的公网地址继续通告的时间。
@@ -826,14 +828,6 @@ struct PeerPath {
     path: disco::Path,
 }
 
-/// 等待发出的 UDP 报文。
-struct Pending {
-    target: Route,
-    data: Vec<u8>,
-    /// 数据报文所属的对端，地址不可用时换用其他路径。
-    peer: Option<NodePublic>,
-}
-
 /// 直连所需的全部状态。
 #[derive(Default)]
 struct Direct {
@@ -905,6 +899,8 @@ impl Engine {
         let mut ticks = interval(TICK);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut buffer = vec![0u8; BUFFER];
+        let mut packets = Vec::new();
+        let mut received = Vec::new();
         loop {
             tokio::select! {
                 changed = netmaps.changed() => {
@@ -916,17 +912,28 @@ impl Engine {
                         self.update(netmap);
                     }
                 }
-                packet = outgoing.recv() => match packet {
-                    Some(packet) => self.send(&packet, &mut buffer),
-                    None => return,
-                },
+                count = outgoing.recv_many(&mut packets, PACKET_BATCH) => {
+                    if count == 0 {
+                        return;
+                    }
+                    for packet in packets.drain(..) {
+                        self.send(&packet, &mut buffer);
+                    }
+                }
                 Some(event) = incoming.recv() => self.receive(event, &mut buffer),
-                Some(datagram) = datagrams.recv() => self.receive_direct(datagram, &mut buffer),
+                count = datagrams.recv_many(&mut received, PACKET_BATCH) => {
+                    if count == 0 {
+                        return;
+                    }
+                    for datagram in received.drain(..) {
+                        self.receive_direct(datagram, &mut buffer);
+                    }
+                }
                 Some(report) = finished(&mut self.direct.probe) => self.probed(report),
                 Some(mapping) = finished(&mut self.direct.mapper) => self.mapped(mapping),
                 _ = ticks.tick() => self.timers(&mut buffer),
             }
-            self.flush().await;
+            self.flush(&mut buffer).await;
         }
     }
 
@@ -1141,25 +1148,25 @@ impl Engine {
         self.relayed(peer, packet);
     }
 
-    async fn flush(&mut self) {
-        if self.direct.outbox.is_empty() {
-            return;
-        }
-        let Some(udp) = self.direct.udp.clone() else {
-            self.direct.outbox.clear();
-            return;
-        };
-        let mut outbox = std::mem::take(&mut self.direct.outbox);
-        for pending in outbox.drain(..) {
-            if let Err(error) = udp.send(pending.target.address, &pending.data).await
-                && udp::unusable(&error)
-                && let Some(peer) = pending.peer
-                && let Some(state) = self.direct.paths.get_mut(&peer)
-            {
-                state.path.failed(pending.target);
+    async fn flush(&mut self, buffer: &mut [u8]) {
+        if let Some(udp) = &self.direct.udp {
+            let mut outbox = self.direct.outbox.as_slice();
+            while let Some(first) = outbox.first() {
+                match udp.send_batch(outbox, buffer).await {
+                    Ok(sent) => outbox = &outbox[sent..],
+                    Err(error) => {
+                        if udp::unusable(&error)
+                            && let Some(peer) = first.peer
+                            && let Some(state) = self.direct.paths.get_mut(&peer)
+                        {
+                            state.path.failed(first.target);
+                        }
+                        outbox = &outbox[1..];
+                    }
+                }
             }
         }
-        self.direct.outbox = outbox;
+        self.direct.outbox.clear();
     }
 
     /// 探测本机的公网地址和各区域的时延。
