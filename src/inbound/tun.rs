@@ -1267,10 +1267,11 @@ pub(crate) fn bind(
         .mtu(usize::from(mtu))
         .tcp_recv_buffer_size(TCP_BUFFER_SIZE)
         .tcp_send_buffer_size(TCP_BUFFER_SIZE);
-    // Wintun uploads benefit from a larger advertised receive window. Bound
-    // the total extra window space, and keep the reader bridge small.
+    // Keep enough receive space for Wintun uploads even when many other
+    // connections are idle. Limit extra windows and reader bridges per stack.
     #[cfg(windows)]
-    let builder = builder.tcp_recv_burst(160 * 1024, 32, 16 * 1024);
+    let builder =
+        builder.tcp_recv_tiers([(32, 160 * 1024), (160, 128 * 1024)], 40 * 1024, 16 * 1024);
     let (stack, runner, udp, tcp) = builder.build()?;
     let device_name = platform::name(&device)?;
     // mihomo starts its interface monitor for auto-route or auto-detect-interface and logs the

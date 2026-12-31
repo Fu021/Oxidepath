@@ -55,6 +55,8 @@ struct TcpSocketControl {
     send_idle: bool,
     send_waker: Option<Waker>,
     recv_buffer: RingBuffer<'static, u8>,
+    recv_buffer_size: u32,
+    recv_idle: bool,
     recv_waker: Option<Waker>,
     recv_state: TcpSocketState,
     send_state: TcpSocketState,
@@ -69,7 +71,11 @@ impl TcpSocketControl {
             send_buffer_size: send_buffer_size.min(SEND_BRIDGE_LIMIT),
             send_idle: false,
             send_waker: None,
-            recv_buffer: RingBuffer::new(vec![0u8; recv_buffer_size as usize]),
+            // The stack installs the bridge only once the first bytes
+            // arrive. Its negotiated TCP window is independent of this ring.
+            recv_buffer: RingBuffer::new(Vec::new()),
+            recv_buffer_size,
+            recv_idle: false,
             recv_waker: None,
             recv_state: TcpSocketState::Normal,
             send_state: TcpSocketState::Normal,
@@ -107,6 +113,30 @@ impl TcpSocketControl {
         if let Some(waker) = self.send_waker.take() {
             waker.wake();
         }
+    }
+
+    // Reuse the stack-wide idle deadline for both directions. Receiving
+    // any data clears the mark even if the reader drains it before the
+    // deadline. Unread bytes must survive shutdown and tuple reuse.
+    fn check_idle_receive(
+        &mut self,
+        now: Instant,
+        next_check: &mut Option<Instant>,
+    ) -> Option<RingBuffer<'static, u8>> {
+        if self.recv_buffer.capacity() == 0 || !self.recv_buffer.is_empty() {
+            self.recv_idle = false;
+            return None;
+        }
+        if self.recv_idle || self.recv_state == TcpSocketState::Closed {
+            self.recv_idle = false;
+            return Some(std::mem::replace(
+                &mut self.recv_buffer,
+                RingBuffer::new(Vec::new()),
+            ));
+        }
+        self.recv_idle = true;
+        *next_check = Some(now + Duration::from_secs(1));
+        None
     }
 
     // Require two consecutive idle checks a second apart. A write in
@@ -153,8 +183,8 @@ type SharedControl = Arc<SpinMutex<TcpSocketControl>>;
 pub(super) struct ReceiveBuffers {
     pub(super) window: u32,
     pub(super) bridge_limit: u32,
-    pub(super) large_window: u32,
-    pub(super) large_slots: usize,
+    pub(super) tiers: [(usize, u32); 2],
+    pub(super) burst_bridge_limit: u32,
 }
 
 impl ReceiveBuffers {
@@ -162,18 +192,19 @@ impl ReceiveBuffers {
         Self {
             window,
             bridge_limit: u32::MAX,
-            large_window: 0,
-            large_slots: 0,
+            tiers: [(0, 0); 2],
+            burst_bridge_limit: u32::MAX,
         }
     }
 
     fn capacities(self, open: usize) -> (u32, u32) {
-        let window = if open < self.large_slots {
-            self.large_window.max(self.window)
-        } else {
-            self.window
-        };
-        (window, window.min(self.bridge_limit))
+        for (slots, window) in self.tiers {
+            if open < slots {
+                let window = window.max(self.window);
+                return (window, window.min(self.burst_bridge_limit));
+            }
+        }
+        (self.window, self.window.min(self.bridge_limit))
     }
 }
 
@@ -300,7 +331,7 @@ impl TcpListenerRunner {
                     sockets.remove(&key);
                 }
 
-                // Only the first few live sockets can use a larger window.
+                // Only a bounded number of live sockets can use larger windows.
                 // Account for sockets still draining data or waiting for FIN.
                 let (window, bridge) = receive.capacities(sockets.len());
                 let mut socket = TcpSocket::new(
@@ -389,6 +420,18 @@ impl TcpListenerRunner {
 
                 // Check if readable
                 let mut wake_receiver = false;
+                if socket.can_recv() {
+                    control.recv_idle = false;
+                    if control.recv_buffer.capacity() == 0 {
+                        // Only this task installs or retires a receive ring.
+                        // Do not hold the stream lock while allocating it.
+                        let size = control.recv_buffer_size;
+                        drop(control);
+                        let ring = RingBuffer::new(vec![0u8; size as usize]);
+                        control = connection.control.lock();
+                        control.recv_buffer = ring;
+                    }
+                }
                 while socket.can_recv() && !control.recv_buffer.is_full() {
                     let result = socket.recv(|buffer| {
                         let n = control.recv_buffer.enqueue_slice(buffer);
@@ -491,8 +534,10 @@ impl TcpListenerRunner {
                 if check_idle {
                     let retired =
                         control.check_idle_send(socket.send_queue(), before_poll, &mut next_check);
+                    let received = control.check_idle_receive(before_poll, &mut next_check);
                     drop(control);
                     drop(retired);
+                    drop(received);
                 }
             }
 

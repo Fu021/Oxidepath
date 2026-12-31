@@ -6,13 +6,27 @@ use std::mem::MaybeUninit;
 fn receive_windows_keep_the_bridge_bounded_and_fall_back_under_load() {
     let mut buffers = ReceiveBuffers::fixed(40);
     assert_eq!(buffers.capacities(0), (40, 40));
-    buffers.large_window = 160;
-    buffers.large_slots = 2;
+    buffers.tiers[0] = (2, 160);
+    buffers.burst_bridge_limit = 16;
     buffers.bridge_limit = 16;
     assert_eq!(buffers.capacities(0), (160, 16));
     assert_eq!(buffers.capacities(1), (160, 16));
     assert_eq!(buffers.capacities(2), (40, 16));
     assert_eq!(buffers.capacities(100), (40, 16));
+}
+
+#[test]
+fn both_receive_tiers_limit_the_bridge_and_preserve_the_normal_window() {
+    let mut buffers = ReceiveBuffers::fixed(40);
+    buffers.tiers = [(32, 160), (160, 128)];
+    buffers.burst_bridge_limit = 40;
+    buffers.bridge_limit = 16;
+    assert_eq!(buffers.capacities(31), (160, 40));
+    assert_eq!(buffers.capacities(32), (128, 40));
+    assert_eq!(buffers.capacities(159), (128, 40));
+    assert_eq!(buffers.capacities(160), (40, 16));
+    buffers.window = 144;
+    assert_eq!(buffers.capacities(32), (144, 40));
 }
 
 fn stream() -> TcpStream {
@@ -624,8 +638,95 @@ async fn exercise_final_ack(drop_unread: bool) {
 }
 
 #[test]
+fn an_idle_receive_check_does_not_drop_unread_bytes() {
+    let mut control = TcpSocketControl::new(16, 8);
+    let mut next = None;
+    assert_eq!(control.recv_buffer.capacity(), 0);
+    assert!(control
+        .check_idle_receive(Instant::from_secs(0), &mut next)
+        .is_none());
+    assert!(next.is_none());
+    control.recv_buffer = RingBuffer::new(vec![0; 16]);
+    assert!(control
+        .check_idle_receive(Instant::from_secs(1), &mut next)
+        .is_none());
+    assert_eq!(next.take(), Some(Instant::from_secs(2)));
+    assert_eq!(control.recv_buffer.enqueue_slice(b"tail"), 4);
+    assert!(control
+        .check_idle_receive(Instant::from_secs(2), &mut next)
+        .is_none());
+    assert!(next.is_none());
+    control.recv_state = TcpSocketState::Closed;
+    assert!(control
+        .check_idle_receive(Instant::from_secs(3), &mut next)
+        .is_none());
+    let mut data = [0; 4];
+    assert_eq!(control.recv_buffer.dequeue_slice(&mut data), data.len());
+    assert_eq!(&data, b"tail");
+    assert!(control
+        .check_idle_receive(Instant::from_secs(4), &mut next)
+        .is_some());
+    assert_eq!(control.recv_buffer.capacity(), 0);
+}
+
+#[tokio::test]
+async fn reader_wakes_for_the_next_burst_after_reclaim() {
+    use futures::StreamExt;
+    use std::future::poll_fn;
+    use tokio::sync::mpsc::channel;
+
+    let dest = Target(1, 53);
+    let (tx, packets) = channel(8);
+    let (output, mut frames) = channel(16);
+    let (runner, mut listener) =
+        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(16), 64).unwrap();
+    let task = tokio::spawn(runner);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tx.send(dest.segment(0, None, false, b"")).await.unwrap();
+        let mut stream = listener.next().await.unwrap().0;
+        let ack = dest.reply(&mut frames, 1, false).await.wrapping_add(1);
+        assert_eq!(stream.control.lock().recv_buffer.capacity(), 0);
+        tx.send(dest.segment(1, Some(ack), false, b""))
+            .await
+            .unwrap();
+        let mut seq = 1;
+        for (i, bytes) in [b"ping", b"data", b"tail"].into_iter().enumerate() {
+            let mut storage = [0; 4];
+            let mut buffer = ReadBuf::new(&mut storage);
+            let mut pending = Box::pin(poll_fn(|cx| {
+                Pin::new(&mut stream).poll_read(cx, &mut buffer)
+            }));
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            tx.send(dest.segment(seq, Some(ack), false, bytes))
+                .await
+                .unwrap();
+            seq += 4;
+            pending.await.unwrap();
+            assert_eq!(buffer.filled(), bytes);
+            let mut control = stream.control.lock();
+            assert_eq!(control.recv_buffer.capacity(), 16);
+            assert!(!control.recv_idle);
+            let mut next = None;
+            assert!(control
+                .check_idle_receive(Instant::from_secs(1), &mut next)
+                .is_none());
+            if i != 1 {
+                assert!(control
+                    .check_idle_receive(next.unwrap(), &mut None)
+                    .is_some());
+                assert_eq!(control.recv_buffer.capacity(), 0);
+            }
+        }
+    })
+    .await
+    .expect("TCP receive bridge did not resume");
+    task.abort();
+}
+
+#[test]
 fn short_read_initializes_only_the_bytes_dequeued() {
     let mut s = stream();
+    s.control.lock().recv_buffer = RingBuffer::new(vec![0; 16]);
     assert_eq!(s.control.lock().recv_buffer.enqueue_slice(b"ping"), 4);
     let mut storage = [MaybeUninit::uninit(); 32];
     let mut buf = ReadBuf::uninit(&mut storage);
