@@ -75,7 +75,7 @@ impl U16Ranges {
     }
 }
 
-impl<T: fmt::Display> fmt::Display for Ranges<T> {
+impl<T: fmt::Display + PartialEq> fmt::Display for Ranges<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.0.is_empty() {
             return formatter.write_str("*");
