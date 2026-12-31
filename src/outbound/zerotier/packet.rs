@@ -1,9 +1,12 @@
 //! ZeroTier packet layout, armor and fragmentation.
 use aes::{
     Aes256,
-    cipher::{BlockDecrypt, BlockEncrypt, KeyIvInit as _, StreamCipher as _},
+    cipher::{BlockDecrypt, BlockEncrypt, KeyInit, KeyIvInit as _, StreamCipher as _},
 };
-use aes_gcm::{AeadInPlace, Aes256Gcm, KeyInit};
+use aws_lc_rs::{
+    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
+    cipher::{AES_256, EncryptingKey, EncryptionContext, UnboundCipherKey},
+};
 use hmac::{Hmac, Mac};
 use poly1305::Poly1305;
 use salsa20::{
@@ -11,6 +14,7 @@ use salsa20::{
     cipher::{KeyIvInit, StreamCipher},
 };
 use sha2::{Digest, Sha384, Sha512};
+use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::identity::{Address, Identity};
@@ -370,9 +374,9 @@ pub(super) fn classify(data: &[u8]) -> Option<Wire<'_>> {
 
 /// AES-GMAC-SIV keys derived from a 48-byte peer key.
 pub(super) struct GmacSiv {
-    authentication: Aes256Gcm,
+    authentication: LessSafeKey,
     encryption: Aes256,
-    encryption_key: [u8; 32],
+    stream: EncryptingKey,
 }
 
 impl GmacSiv {
@@ -387,10 +391,14 @@ impl GmacSiv {
             <[u8; 32]>::try_from(&out[..32]).unwrap()
         };
         let encryption_key = derive(b'1');
+        // Prepare the per-peer keys once. Use the same runtime-dispatched AES backend
+        // as the other tunnels for bulk data without requiring ARMv8 crypto extensions.
+        let gcm = UnboundKey::new(&AES_256_GCM, &derive(b'0')).expect("256-bit authentication key");
+        let ctr = UnboundCipherKey::new(&AES_256, &encryption_key).expect("256-bit encryption key");
         Self {
-            authentication: Aes256Gcm::new(&derive(b'0').into()),
+            authentication: LessSafeKey::new(gcm),
             encryption: Aes256::new(&encryption_key.into()),
-            encryption_key,
+            stream: EncryptingKey::ctr(ctr).expect("AES-256 supports CTR"),
         }
     }
 
@@ -403,16 +411,22 @@ impl GmacSiv {
         input[padded..].copy_from_slice(plaintext);
         let tag = self
             .authentication
-            .encrypt_in_place_detached(&nonce.into(), &input, &mut [])
-            .unwrap();
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(&input),
+                &mut [],
+            )
+            .expect("bounded ZeroTier frame");
+        let tag = tag.as_ref();
         std::array::from_fn(|i| tag[i] ^ tag[8 + i])
     }
 
     fn ctr(&self, opaque: &[u8; 16], data: &mut [u8]) {
         let mut counter = *opaque;
         counter[12] &= 0x7f;
-        ctr::Ctr128BE::<Aes256>::new(&self.encryption_key.into(), &counter.into())
-            .apply_keystream(data);
+        self.stream
+            .less_safe_encrypt(data, EncryptionContext::Iv128(counter.into()))
+            .expect("bounded ZeroTier frame");
     }
 
     fn seal(&self, iv: &[u8; 8], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
@@ -431,7 +445,7 @@ impl GmacSiv {
         self.encryption.decrypt_block(&mut block);
         let synthetic: [u8; 16] = block.into();
         self.ctr(opaque, data);
-        self.gmac(&synthetic[..8], aad, data) == synthetic[8..]
+        bool::from(self.gmac(&synthetic[..8], aad, data).ct_eq(&synthetic[8..]))
     }
 }
 
@@ -506,6 +520,24 @@ mod tests {
         sealed.armor_aes(&aes);
         sealed.0[29] ^= 1;
         assert!(!sealed.dearmor(&key, Some(&aes), None));
+    }
+
+    #[test]
+    fn frame_matches_the_previous_packet_format() {
+        // Fixed frame from the previous backend, crossing a block boundary.
+        let key = [7u8; 48];
+        let aes = GmacSiv::new(&key);
+        let mut packet = Packet::new(Address::new(1), Address::new(2), Verb::Frame);
+        packet.0[IV..DESTINATION].copy_from_slice(&17u64.to_be_bytes());
+        let data: [u8; 17] = std::array::from_fn(|i| i as u8);
+        packet.push(&data);
+        packet.armor_aes(&aes);
+        assert_eq!(
+            hex::encode(&packet.0),
+            "ef13f202625f9cd6000000000100000000021870ac1370b802eaf917b3f4d736c5610411f32ce59bd2b3995c8d"
+        );
+        assert!(packet.dearmor(&key, Some(&aes), None));
+        assert_eq!(packet.payload(), data);
     }
 
     #[test]
