@@ -118,6 +118,9 @@ impl Control {
             Self::Window(window) => {
                 window.on_congestion(now);
                 window.window = window.mss;
+                // RFC 9438 §4.8: after the next slow start the new epoch
+                // starts at its own window, with K = 0.
+                window.peak = 0.0;
             }
             Self::Bbr(_) => {}
             Self::Bbr3(bbr) => bbr.on_timeout(),
@@ -180,7 +183,9 @@ pub(super) struct Window {
     threshold: u64,
     /// Acknowledged bytes not yet turned into a larger window.
     credit: f64,
-    /// Window before the last reduction, in bytes.
+    /// Window before reduction, distinct from W_max after fast convergence.
+    prior_window: u64,
+    /// W_max in bytes, fixed throughout a congestion avoidance epoch.
     peak: f64,
     /// Start of the growth curve, its inflection point and the window Reno
     /// would have reached.
@@ -265,6 +270,7 @@ impl Window {
             window: INITIAL_PACKETS * mss,
             threshold: u64::MAX,
             credit: 0.0,
+            prior_window: 0,
             peak: 0.0,
             epoch: None,
             idle_since: None,
@@ -296,6 +302,7 @@ impl Window {
             self.window = grown.min(MAX_WINDOW);
             if leave {
                 self.threshold = self.window;
+                self.prior_window = self.window;
             }
             if self.window < self.threshold || acked == 0 {
                 return;
@@ -317,7 +324,13 @@ impl Window {
     fn cubic_target(&mut self, settled: &Settled, acked: u64) -> f64 {
         let mss = self.mss as f64;
         let window = self.window as f64;
-        let peak = self.peak.max(window);
+        // On the first loss-free exit from slow start or after an RTO,
+        // use the current window as the origin once. Moving it at every
+        // ACK adds the entire cubic increase again after crossing W_max.
+        if self.epoch.is_none() {
+            self.peak = self.peak.max(window);
+        }
+        let peak = self.peak;
         let epoch = self.epoch.get_or_insert_with(|| Epoch {
             start: settled.now,
             inflection: ((peak - window) / mss / CUBIC_C).cbrt(),
@@ -325,8 +338,8 @@ impl Window {
         });
         let elapsed = settled.now.saturating_duration_since(epoch.start) + settled.smoothed_rtt;
         let curve = peak + CUBIC_C * (elapsed.as_secs_f64() - epoch.inflection).powi(3) * mss;
-        // Until the previous peak grow slower than Reno to stay fair to it.
-        let alpha = if epoch.reno < peak {
+        // RFC 9438 §4.3 uses cwnd_prior here, not the reduced W_max.
+        let alpha = if epoch.reno < self.prior_window as f64 {
             3.0 * (1.0 - CUBIC_BETA) / (1.0 + CUBIC_BETA)
         } else {
             1.0
@@ -343,6 +356,7 @@ impl Window {
     fn on_congestion(&mut self, _now: Instant) {
         let window = self.window as f64;
         let beta = if self.cubic { CUBIC_BETA } else { RENO_BETA };
+        self.prior_window = self.window;
         // Fast convergence: release bandwidth when the peak keeps falling.
         self.peak = if window < self.peak {
             window * (1.0 + beta) / 2.0
@@ -437,6 +451,74 @@ mod tests {
                 assert!((0.95..1.1).contains(&ratio), "{ratio}");
             }
         }
+    }
+
+    #[test]
+    fn cubic_keeps_the_same_origin_after_passing_the_peak() {
+        let mut now = Instant::now();
+        let rtt = Duration::from_millis(100);
+        let mut packet = 0;
+        let mut window = Window::new(MSS as usize, true);
+        // Congestion avoidance starts at 64 segments, without a loss.
+        window.window = 64 * MSS;
+        window.threshold = window.window;
+        let mut control = Control::Window(window);
+        for _ in 0..100 {
+            run(&mut control, now, rtt, &mut packet);
+            now += rtt;
+        }
+        // W_cubic(10 s) = 64 + 0.4 * 10^3. Allow for the RTT spent
+        // approaching the target and for integer ACK accounting.
+        let segments = control.window() / MSS;
+        assert!((420..=480).contains(&segments), "{segments}");
+    }
+
+    #[test]
+    fn timeout_starts_a_new_curve_at_the_slow_start_threshold() {
+        let mut now = Instant::now();
+        let rtt = Duration::from_millis(100);
+        let mut packet = 0;
+        let mut control = Control::new(Algorithm::Cubic, MSS as usize, now);
+        for _ in 0..4 {
+            run(&mut control, now, rtt, &mut packet);
+            now += rtt;
+        }
+        control.on_timeout(now);
+        assert_eq!(control.window(), MSS);
+        for _ in 0..8 {
+            run(&mut control, now, rtt, &mut packet);
+            now += rtt;
+        }
+        let Control::Window(window) = control else {
+            unreachable!()
+        };
+        assert_eq!(window.epoch.unwrap().inflection, 0.0);
+        assert_eq!(window.peak, window.threshold as f64);
+    }
+
+    #[test]
+    fn fast_convergence_does_not_shorten_the_reno_friendly_phase() {
+        let mut now = Instant::now();
+        let rtt = Duration::from_millis(20);
+        let mut packet = 0;
+        let mut window = Window::new(MSS as usize, true);
+        window.window = 200 * MSS;
+        window.on_congestion(now);
+        let prior = window.window;
+        window.on_congestion(now);
+        assert!(window.peak < prior as f64);
+        let mut control = Control::Window(window);
+        for _ in 0..50 {
+            run(&mut control, now, rtt, &mut packet);
+            now += rtt;
+        }
+        let Control::Window(window) = control else {
+            unreachable!()
+        };
+        // Fast convergence lowered W_max to 119 segments, while the
+        // Reno-friendly coefficient still changes only at cwnd_prior = 140.
+        let estimated = window.epoch.unwrap().reno / MSS as f64;
+        assert!((122.0..=125.0).contains(&estimated), "{estimated}");
     }
 
     #[test]
