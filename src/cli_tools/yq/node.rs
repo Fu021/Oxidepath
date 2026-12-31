@@ -13,6 +13,14 @@ pub(super) struct Content {
     pub kind: Kind,
     pub style: Style,
     pub notes: Option<Box<Notes>>,
+    pub location: Location,
+}
+
+/// YAML coordinates are one-based. Generated values have no source position.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Location {
+    pub line: u32,
+    pub column: u32,
 }
 
 #[derive(Clone, Default)]
@@ -71,6 +79,7 @@ impl Node {
             kind,
             style: Style::Plain,
             notes: None,
+            location: Location::default(),
         }))
     }
 
@@ -243,6 +252,7 @@ impl Node {
     }
 
     pub fn replace(&mut self, mut other: Self) {
+        other.locate(self.location);
         if self.notes.is_some() {
             other.notes = self.notes.clone();
             if self.alias().is_some() {
@@ -255,6 +265,13 @@ impl Node {
             other.style = self.style;
         }
         *self = other;
+    }
+
+    pub fn locate(&mut self, location: Location) {
+        // Node uses copy-on-write. Avoid cloning an unchanged collection.
+        if self.location != location {
+            self.location = location;
+        }
     }
 }
 

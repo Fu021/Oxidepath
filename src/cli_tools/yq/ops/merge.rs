@@ -54,6 +54,7 @@ pub(super) fn product(
 // The left side supplies the scalar quoting style. Only a comment present
 // on the incoming node supersedes one on the original node.
 fn inherit(old: &Node, new: &mut Node, clobber_tag: bool) {
+    new.locate(old.location);
     if old.alias().is_none() && old.tag() == new.tag() && old.style != Style::Plain {
         new.style = old.style;
     }

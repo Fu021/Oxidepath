@@ -227,9 +227,46 @@ impl Context<'_> {
             .map_or_else(Node::null, |v| v.node))
     }
 
+    fn collect_rows(&self, rows: Vec<Row>, body: Option<&Expr>) -> Result<Vec<Row>> {
+        // eval-all groups the input documents into one result, visiting all
+        // fields of a document before moving to the next. A projection such as
+        // .items[] instead produces a separate array for every selected item.
+        let together =
+            self.options.all && rows.iter().all(|row| row.attached && row.root.is_none());
+        let mut scope = self.clone();
+        scope.read_only |= together;
+        let mut output = Vec::new();
+        let mut items = Vec::new();
+        for row in rows {
+            if let Some(expr) = body {
+                for value in scope.eval(expr, vec![row.clone()])? {
+                    let mut item = value.node;
+                    // A copied declaration cannot redefine aliases that
+                    // still point at the original document.
+                    if item.anchor().is_some() {
+                        item.notes_mut().anchor_path = None;
+                    }
+                    items.push(item);
+                    check_count(items.len())?;
+                }
+            }
+            if !together {
+                output.push(row.derived(Node::seq(std::mem::take(&mut items))));
+            }
+        }
+        if together {
+            output.push(Row::standalone(Node::seq(items)));
+        }
+        Ok(output)
+    }
+
     fn eval(&self, expr: &Expr, rows: Vec<Row>) -> Result<Vec<Row>> {
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return if matches!(expr, Expr::Collect(_)) {
+                Ok(vec![Row::standalone(Node::seq(Vec::new()))])
+            } else {
+                Ok(Vec::new())
+            };
         }
         match expr {
             Expr::Binding {
@@ -262,29 +299,19 @@ impl Context<'_> {
                 return self.eval(right, self.eval(left, rows)?);
             }
             Expr::Binary(op, left, right) if op == "," => {
+                // A union of two identity operations returns the input once.
+                // Repeated field selections still yield separate matches.
+                if matches!((&**left, &**right), (Expr::Input, Expr::Input)) {
+                    return Ok(rows);
+                }
                 let mut result = self.eval(left, rows.clone())?;
                 result.extend(self.eval(right, rows)?);
                 check_count(result.len())?;
                 return Ok(result);
             }
-            Expr::Collect(body) => {
-                let items = if let Some(body) = body {
-                    self.eval(body, rows)?
-                        .into_iter()
-                        .map(|v| {
-                            let mut item = v.node;
-                            // Collect copies values into a new sequence. A copied declaration
-                            // cannot redefine aliases that still point at the original document.
-                            if item.anchor().is_some() {
-                                item.notes_mut().anchor_path = None;
-                            }
-                            item
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                return Ok(vec![Row::standalone(Node::seq(items))]);
+            Expr::Collect(body) => return self.collect_rows(rows, body.as_deref()),
+            Expr::Call(name, args) if name == "delpaths" && args.len() == 1 => {
+                return self.delete_paths(rows, &args[0]);
             }
             Expr::Binary(op, left, right)
                 if self.options.all
@@ -492,8 +519,11 @@ impl Context<'_> {
                 out.push(updated);
                 return Ok(());
             }
-            ("fileIndex" | "fi", []) => Node::int(doc.file_index),
-            ("documentIndex" | "di", []) => Node::int(doc.index),
+            ("fileIndex" | "file_index" | "fi", []) => Node::int(doc.file_index),
+            ("documentIndex" | "document_index" | "di", []) => Node::int(doc.index),
+            ("line", []) => Node::int(row.node.location.line),
+            ("column", []) => Node::int(row.node.location.column),
+            ("parents", []) => row.parents(),
             ("filename", []) => Node::string(doc.name),
             ("parent", [] | [_]) => {
                 let depth = match args.first() {
@@ -777,9 +807,8 @@ impl Context<'_> {
         let result = match name {
             "keys" => Row::standalone(value),
             "length" | "tag" | "kind" | "type" | "path" | "is_key" | "di" | "documentIndex"
-            | "fi" | "fileIndex" | "filename" | "sort" | "reverse" | "upcase" | "downcase" => {
-                row.derived(value)
-            }
+            | "document_index" | "file_index" | "line" | "column" | "fi" | "fileIndex"
+            | "filename" | "sort" | "reverse" | "upcase" | "downcase" => row.derived(value),
             _ => row.value(value),
         };
         out.push(result);

@@ -139,6 +139,8 @@ oxidepath -f config.yaml -post-up 'ip rule add fwmark 1 table 100' -post-down 'i
 
 ```sh
 oxidepath yq '.proxies[].name' config.yaml
+oxidepath yq -o=json -I=0 '.proxies[].name | [line, column, .]' config.yaml
+oxidepath yq 'delpaths([["proxies", 1], ["proxies", 0]])' config.yaml
 oxidepath yq '.proxies[] | select(.type == "ss") | .name' config.yaml
 oxidepath yq -o=json -I=0 '.dns' config.yaml
 oxidepath yq -e '.dns.enable' config.yaml
@@ -158,6 +160,8 @@ oxidepath yq -i '.mixed-port = 7890 | .dns.enable = true' config.yaml
 ```
 
 - `-n` 从空值开始，`-N` 隐藏文档分隔符，`-P` 展开行内集合，`-e` 在结果为空或所有值均为 `false` 或 `null` 时返回 1。
+- `line`、`column` 返回 YAML 节点的行、列，从 1 开始。读取 JSON 格式输入或新建的字段时返回 0。`parent` 取上一级，`parents` 从近到远列出所有父节点。`document_index`（`di`）和 `file_index`（`fi`）从 0 开始。
+- `delpaths` 按给定顺序删除。若要删除同一列表中的多个原始下标，请先删较大的下标。对不存在的较大下标执行删除可能会在末尾补 `null`。
 - 查询支持动态键、多个下标、切片、父节点、筛选、分组、数组映射、正则捕获、排序和去重。使用 `del(.proxies[1,0])` 可一次删除前两项。`*` 递归合并映射，`*+` 追加数组，`*d` 按下标递归合并数组，`*n` 只补缺失或为空的项，`*?` 只更新已有项。`--from-file` 从文件读取表达式。
 - 合并标记可以组合。例如 `*?+` 只更新已有键，遇到数组就追加元素。`*d?` 只更新已有键，数组按下标合并。默认沿用左侧的显式标签，用 `*c` 改用右侧标签。
 - `tag` 读取或设置 YAML 标签，例如 `.name | tag` 和 `.name tag = "!node"`。含显式标签的输入可以原地编辑为 YAML，转换为 JSON 时请另存输出。

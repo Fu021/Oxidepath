@@ -1,3 +1,5 @@
+mod location;
+
 use std::{collections::HashMap, rc::Rc};
 
 use granit_parser::{
@@ -6,7 +8,7 @@ use granit_parser::{
 
 use super::{
     Format, Result,
-    node::{Budget, Node, Style},
+    node::{Budget, Location, Node, Style},
 };
 
 pub(super) struct Document<'a> {
@@ -64,7 +66,7 @@ pub(super) fn source(
     reject_tags: bool,
     preprocess: bool,
 ) -> Result<Parsed> {
-    let mut docs = parse(text, format, reject_tags)?;
+    let mut docs = parse(text, format, reject_tags, preprocess)?;
     if format != Format::Yaml {
         return Ok(docs);
     }
@@ -117,10 +119,10 @@ pub(super) fn documents(
     format: Format,
     reject_tags: bool,
 ) -> Result<Vec<(Node, bool)>> {
-    parse(text, format, reject_tags)?.complete()
+    parse(text, format, reject_tags, false)?.complete()
 }
 
-fn parse(text: &str, format: Format, reject_tags: bool) -> Result<Parsed> {
+fn parse(text: &str, format: Format, reject_tags: bool, preprocess: bool) -> Result<Parsed> {
     if text.len() > super::MAX_BYTES {
         return Err("input is too large".into());
     }
@@ -154,7 +156,7 @@ fn parse(text: &str, format: Format, reject_tags: bool) -> Result<Parsed> {
         }
     } else {
         crate::config::yaml::with_alias_keys(text, |text, split| {
-            yaml_documents(text, reject_tags, split)
+            yaml_documents(text, reject_tags, preprocess, split)
         })?
     };
     let mut budget = Budget::default();
@@ -225,6 +227,8 @@ impl<'de> serde::Deserialize<'de> for Node {
 
 #[derive(Default)]
 struct Collection {
+    mapping: bool,
+    location: Location,
     explicit_tag: Option<String>,
     nodes: Vec<Node>,
     flow: bool,
@@ -233,7 +237,12 @@ struct Collection {
     anchor: usize,
 }
 
-fn yaml_documents(text: &str, reject_tags: bool, split: &mut Option<usize>) -> Result<Parsed> {
+fn yaml_documents(
+    text: &str,
+    reject_tags: bool,
+    preprocess: bool,
+    split: &mut Option<usize>,
+) -> Result<Parsed> {
     let mut trailing_error = None;
     let mut stack = Vec::new();
     let mut current = Collection::default();
@@ -242,11 +251,13 @@ fn yaml_documents(text: &str, reject_tags: bool, split: &mut Option<usize>) -> R
     // Keep their columns until the owning collection or sibling is known.
     let mut head = Vec::<(usize, String)>::new();
     let mut explicit = false;
+    let mut inline_marker = None;
+    let mut skipped_header = false;
     let mut anchors = HashMap::<usize, (Node, Rc<[usize]>)>::new();
     // The parser assigns numeric IDs. Read anchor spellings lazily for display.
     let mut names =
-        Scanner::new(StrInput::new(text)).filter_map(|token| match token.ok()?.into_parts().1 {
-            TokenType::Anchor(name) => Some(name.into_owned()),
+        Scanner::new(StrInput::new(text)).filter_map(|token| match token.ok()?.into_parts() {
+            (span, TokenType::Anchor(name)) => Some((span.start, name.into_owned())),
             _ => None,
         });
     let mut labels = HashMap::new();
@@ -262,10 +273,16 @@ fn yaml_documents(text: &str, reject_tags: bool, split: &mut Option<usize>) -> R
         if reject_tags && event.tag().is_some() {
             return Err("cannot safely edit explicit YAML tags in place".into());
         }
+        let mut start = span.tag_start().unwrap_or(span.start);
         if anchor != 0 && !matches!(event, Event::Alias(_)) {
             has_anchors = true;
-            labels.insert(anchor, names.next().ok_or("missing anchor")?);
+            let (mark, name) = names.next().ok_or("missing anchor")?;
+            if mark.index() < start.index() {
+                start = mark;
+            }
+            labels.insert(anchor, name);
         }
+        let mut location = Location::token(start);
         let mut explicit_tag = event.tag().map(|tag| {
             let uri = format!("{}{}", tag.handle(), tag.suffix());
             if let Some(core) = uri.strip_prefix("tag:yaml.org,2002:") {
@@ -290,6 +307,17 @@ fn yaml_documents(text: &str, reject_tags: bool, split: &mut Option<usize>) -> R
                     ));
                     break;
                 }
+                // Header preprocessing consumes leading document markers. For
+                // inline content its origin is the first non-space after "---".
+                inline_marker = if preprocess && docs.is_empty() && marked {
+                    span.end.byte_offset().map(|end| {
+                        let rest = &text[end..];
+                        let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                        (span.end.line() as u32, (span.end.col() + spaces) as u32)
+                    })
+                } else {
+                    None
+                };
                 explicit = marked;
                 anchors.clear();
                 continue;
@@ -297,6 +325,7 @@ fn yaml_documents(text: &str, reject_tags: bool, split: &mut Option<usize>) -> R
             Event::DocumentEnd => {
                 if let Some(value) = current.nodes.pop() {
                     docs.push((value, explicit));
+                    skipped_header = false;
                 }
                 continue;
             }
@@ -339,11 +368,26 @@ fn yaml_documents(text: &str, reject_tags: bool, split: &mut Option<usize>) -> R
                 if stack.len() >= super::MAX_DEPTH {
                     return Err("document is too deeply nested".into());
                 }
+                if matches!(event, Event::SequenceStart(StructureStyle::Block, _, _))
+                    && anchor == 0
+                    && explicit_tag.is_none()
+                {
+                    location.sequence(text, start, &current);
+                }
                 let next = Collection {
-                    explicit_tag,
+                    mapping: matches!(event, Event::MappingStart(..)),
+                    location,
                     nodes: Vec::new(),
                     flow: style == StructureStyle::Flow,
-                    column: span.start.col(),
+                    column: if matches!(event, Event::SequenceStart(..))
+                        && anchor == 0
+                        && explicit_tag.is_none()
+                    {
+                        location.column as usize - 1
+                    } else {
+                        span.start.col()
+                    },
+                    explicit_tag,
                     head: head.drain(..).map(|(_, comment)| comment).collect(),
                     anchor,
                 };
@@ -353,6 +397,7 @@ fn yaml_documents(text: &str, reject_tags: bool, split: &mut Option<usize>) -> R
             Event::SequenceEnd | Event::MappingEnd => {
                 let parent = stack.pop().ok_or("unexpected end of collection")?;
                 let block = std::mem::replace(&mut current, parent);
+                location = block.location;
                 let mut result = if matches!(event, Event::SequenceEnd) {
                     Node::seq(block.nodes)
                 } else {
@@ -389,13 +434,39 @@ fn yaml_documents(text: &str, reject_tags: bool, split: &mut Option<usize>) -> R
                 explicit_tag = block.explicit_tag;
                 (result, block.anchor)
             }
-            Event::Scalar(text, style, _, _) => {
-                let mut result = match style {
-                    ScalarStyle::Plain if span.start.index() == span.end.index() => {
-                        Node::scalar("!!null", "")
+            Event::Scalar(value, style, _, _) => {
+                let empty = style == ScalarStyle::Plain && span.start.index() == span.end.index();
+                if anchor == 0 && explicit_tag.is_none() {
+                    if empty && stack.is_empty() {
+                        if preprocess && docs.is_empty() && explicit {
+                            let rest = &text[span.start.byte_offset().unwrap_or(text.len())..];
+                            if rest.trim_start().starts_with("...") {
+                                return Err(
+                                    "yaml: line 1: did not find expected node content".into()
+                                );
+                            }
+                            skipped_header = true;
+                            continue;
+                        }
+                        location.empty_document(text, start);
+                    } else if empty {
+                        location.empty(text, start, &mut current);
+                    } else if matches!(style, ScalarStyle::Literal | ScalarStyle::Folded) {
+                        location.block(
+                            text,
+                            start,
+                            if style == ScalarStyle::Literal {
+                                '|'
+                            } else {
+                                '>'
+                            },
+                        );
                     }
-                    ScalarStyle::Plain => Node::plain(text.into_owned()),
-                    _ => Node::string(text.into_owned()),
+                }
+                let mut result = match style {
+                    ScalarStyle::Plain if empty => Node::scalar("!!null", ""),
+                    ScalarStyle::Plain => Node::plain(value.into_owned()),
+                    _ => Node::string(value.into_owned()),
                 };
                 result.style = match style {
                     ScalarStyle::Plain => Style::Plain,
@@ -408,6 +479,12 @@ fn yaml_documents(text: &str, reject_tags: bool, split: &mut Option<usize>) -> R
             }
             _ => return Err("unsupported YAML event".into()),
         };
+        if let Some((line, width)) = inline_marker
+            && location.line == line
+        {
+            location.column = location.column.saturating_sub(width).max(1);
+        }
+        node.locate(location);
         if let Some(tag) = explicit_tag {
             node.annotate(tag, true);
         }
@@ -437,7 +514,7 @@ fn yaml_documents(text: &str, reject_tags: bool, split: &mut Option<usize>) -> R
             .extend(head.into_iter().map(|(_, comment)| comment));
     }
     if docs.is_empty() {
-        docs.push((Node::scalar("!!null", ""), false));
+        docs.push((Node::scalar("!!null", ""), skipped_header));
     }
     Ok(Parsed {
         values: docs,

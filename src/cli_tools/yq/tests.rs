@@ -199,7 +199,8 @@ fn predicates_and_collections_preserve_order_and_missing_values() {
         ("all_c(.port)", "true\n"),
         ("all_c(has(\"port\"))", "false\n"),
         ("filter(has(\"port\")) | .[].name", "b\nc\n"),
-        ("[., .] | flatten(1) | length", "6\n"),
+        ("[., .] | flatten(1) | length", "3\n"),
+        ("[.[], .[]] | length", "6\n"),
         (".[0] | .name, .[1].name", "b\na\n"),
     ] {
         assert_eq!(query(&[expr], source).unwrap(), expected, "{expr}");
@@ -597,4 +598,89 @@ fn editing_yaml_checks_explicit_tags_before_replacing_the_file() {
     fs::write(&file, "a: !!str 1\n").unwrap();
     assert!(execute(&arguments(&["-i", "-P", ".", file.to_str().unwrap()])).is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "a: !!str 1\n");
+}
+
+#[test]
+fn source_locations_survive_filtering_deletion_and_in_place_replacement() {
+    let input = "# header\nproxies:\n- name: first\n- name: second\n  port: 443\n";
+    let expr = r#"delpaths([["proxies",0]]) | .proxies[0].port += 1 | .proxies[].port | [line,column,.,key,parents | length]"#;
+    assert_eq!(
+        query(&["-o=json", "-I0", expr], input).unwrap(),
+        "[5,9,444,\"port\",3]\n"
+    );
+    let expr = ".proxies[].name | [line,column,(key | column)]";
+    assert_eq!(
+        query(&["-o=json", "-I0", expr], input).unwrap(),
+        "[3,9,3]\n[4,9,3]\n"
+    );
+    assert_eq!(
+        query(&["-o=json", "-I0", ".missing | [line,column]"], input).unwrap(),
+        "[0,0]\n"
+    );
+}
+
+#[test]
+fn tagged_and_block_tokens_start_at_their_yaml_indicators() {
+    let source = "text: >- # note\n  hello\n  world\nn: !!str 3\na: &item [a, b]\nb: *item\n";
+    let expr = ".[] | [line,column]";
+    assert_eq!(
+        query(&["-o=json", "-I0", expr], source).unwrap(),
+        "[1,7]\n[4,4]\n[5,4]\n[6,4]\n"
+    );
+    let input = "n: {中文: [一, 二]}\n";
+    assert_eq!(
+        query(&["-o=json", "-I0", r#".n."中文"[] | [line,column]"#], input).unwrap(),
+        "[1,10]\n[1,13]\n"
+    );
+}
+
+#[test]
+fn collect_groups_each_projected_row_and_combines_whole_documents() {
+    let source = "role: client\n---\nrole: server\n";
+    let expr = "[document_index, file_index, .role, line]";
+    assert_eq!(
+        query(&["ea", "-o=json", "-I0", expr], source).unwrap(),
+        "[0,0,\"client\",1,1,0,\"server\",3]\n"
+    );
+    assert_eq!(
+        query(&["ea", "-o=json", "-I0", ".role | [.,line]"], source).unwrap(),
+        "[\"client\",1]\n[\"server\",3]\n"
+    );
+}
+
+#[test]
+fn delete_paths_preserves_order_and_bounds_total_array_growth() {
+    let source = "[a, b, c]\n";
+    for (expr, expected) in [
+        ("delpaths([[0],[1]])", "[\"b\"]\n"),
+        ("delpaths([[1],[0]])", "[\"c\"]\n"),
+        ("delpaths([[0],[0]])", "[\"c\"]\n"),
+        ("delpaths([[-1]])", "[\"a\",\"b\"]\n"),
+        ("delpaths([[5]])", "[\"a\",\"b\",\"c\",null,null]\n"),
+        ("delpaths([[]])", ""),
+    ] {
+        assert_eq!(
+            query(&["-o=json", "-I0", expr], source).unwrap(),
+            expected,
+            "{expr}"
+        );
+    }
+    for expr in [
+        "delpaths([[-4]])",
+        "delpaths([[false]])",
+        "delpaths([[999999999999]])",
+        "delpaths([1])",
+    ] {
+        assert!(query(&[expr], source).is_err(), "{expr}");
+    }
+    assert!(
+        query(
+            &[r#"delpaths([["a",600000],["b",600000]])"#],
+            "a: []\nb: []\n"
+        )
+        .unwrap_err()
+        .contains("too large")
+    );
+    let path = vec!["1"; MAX_DEPTH + 1].join(",");
+    assert!(query(&[&format!("delpaths([[{path}]])")], source).is_err());
 }

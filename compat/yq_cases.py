@@ -1318,6 +1318,239 @@ def check_anchors(check):
             check(f"links-detached-spec-{operation}-{name}", "--yaml-fix-merge-anchor-to-spec", expr, data=DETACHED)
 
 
+def check_locations(check):
+    layouts = {
+        "nested": "proxies:\n  - name: alpha\n    port: 8080\n  - name: beta\n    port: 8443\n",
+        "flow": "{name: edge, flags: [true, null, 2], nodes: [{id: 0}, {id: 1}]}\n",
+        "indentless": "proxies:\n- name: direct\n  udp: true\n- name: test\n  udp: false\n",
+        "comments": "# leading\n\n# before\nnodes:\n  # note\n  - x # inline\n  - y\n",
+        "blocks": "plain: first\nsingle: 'ok'\ndouble: \"two\"\ntext: |-\n  a\n  b\nfolded: >\n  hello\n",
+        "unicode": "中文: '一个'\nemoji: [🐦, 文, abc]\n别名: {🌐: 值, 第二: 测试}\n",
+        "nulls": "a:\nb: # empty\nc: \nd: null\ne: ~\nf: []\ng: {}\n",
+        "empty-items": "-\n- 1\n- # comment\n- {}\n-\n",
+        "crlf": "# leading\r\n---\r\na:\r\n  b: [1, 2]\r\n",
+        "tags": "name: !!str 123\nother: !node {type: direct, a: !yes false}\nseq: !!seq [1, 2]\n",
+        "anchors": "base: &p {name: a, port: 42}\ncopy: *p\n",
+        "anchored-seq": "a: &a\n  - one\n  - two\nb: *a\n",
+        "marked": "---\nfoo: 1\n---\nfoo: 2\n",
+        "single": "plain\n",
+        "array": "- [foo, bar]\n- a:\n    b: 123\n- str\n",
+        "start": "--- {a: b}\n",
+        "scalar-anchor": "a: &n 123\nb: *n\n",
+        "anchored-tags": "a: &i !!int 3\nb: !!str &s 'ok'\nothers: [*i, *s]\n",
+        "marked-empty": "a: 1\n---\n---\nz: last\n",
+        "folded-comment": "s: >- # first\n  hello\n  world\nt: |2\n  ok\n",
+        "leading": "\n\n# lead\n---\n# body\n\n- a: 3\n",
+        "inline": "{first:, second: '', third: [~, 1]}\n",
+        "complex": "a: &a\n  name: 'e'\nb: &b\n  <<: *a\n  active: true\nc: *b\n",
+        "nested-flow": "{a: [a, 2, {x: 1}], b: \"x\"}\n",
+        "scalars": "# before\n---\n'abc'\n---\nfalse\n",
+        "head-empty": "---\n---\nname: next\n",
+    }
+    for key, src in layouts.items():
+        check("location-layout-" + key, "-o=json", "-I0", "[... | [path,line,column,is_key]]", data=src)
+    for flag in ("di", "documentIndex", "document_index", "fileIndex", "file_index", "fi",
+                 "[document_index, file_index, line, column]"):
+        key = "vector" if flag.startswith("[") else flag
+        check("location-index-" + key, "ea", "-o=json", "-I0", flag, "in.yaml", "other.yaml",
+              original="a: x\n---\nb: y\n")
+    check_node_queries(check, layouts["nested"])
+    check_row_collections(check, layouts["nested"])
+    check_document_locations(check)
+    check_repeated_selectors(check)
+
+
+def check_node_queries(check, src):
+    for key, expr in {
+        "line": "line", "column": "column", "key": ".proxies[0].name | key | [line,column]",
+        "keys": ".proxies[] | keys | map([line,column])",
+        "array-key": ".proxies[] | key | [line,column]",
+        "indexed": ".proxies[-1].name | [line,column]",
+        "wildcard": ".proxies[].* | [path,line,column]",
+        "filtered": '.proxies[] | select(.name == "beta") | [line,column]',
+        "literal": "12 | [line,column]",
+        "derived": ".proxies | length | [line,column]",
+        "string-op": ".proxies[0].name | upcase | [line,column]",
+        "math": ".proxies[1].port + 2 | [line,column]",
+        "style": '.proxies[0].name style = "double" | .proxies[0].name | [line,column]',
+        "map": ".proxies | map([line,column])",
+        "variable": ".proxies[] as $node | $node.port | [line,column]",
+        "create": '.missing = 7 | .missing | [line,column]',
+        "missing": ".absent | [line,column]",
+        "new-key": '.a.b = "new" | .a | [line,column]',
+        "assign": '.proxies[1].name = "new" | .proxies[1].name | [line,column]',
+        "update": '.proxies[].port += 1 | .proxies[].port | [line,column]',
+        "copy": ".proxies[1].name = .proxies[0].name | .proxies[].name | [line,column]",
+        "del": "del(.proxies[0]) | .proxies[0].name | [line,column]",
+        "merge": '. * {"proxies":[42]} | .proxies | [line,column]',
+        "sorted": ".proxies | sort_by(.port) | .[] | [line,column]",
+        "pair-object": '.proxies[] | {"node":.name, "line":line,"column":column}',
+        "array": "[.proxies[].name] | .[] | [line,column]",
+        "to-entries": ".proxies[0] | to_entries | .[].value | [line,column]",
+        "line-and-value": '.proxies[] | [line, .name]',
+        "line-filter": '.proxies[] | select(line > 2) | .name',
+        "parent-origin": ".proxies[].name | parent | [line,column]",
+        "parents": ".proxies[0].name | parents", "parents-root": "parents",
+        "parents-size": ".proxies[].name | parents | length",
+        "parents-keys": ".proxies[].name | parents | .[0].name",
+        "parents-coordinates": ".proxies[-1].port | parents | map([line,column])",
+        "parent-alt": ".proxies[] | parents | .[-1].proxies | length",
+        "parents-path": ".proxies[0].port | parents | map(path)",
+        "parents-children": ".proxies[].port | parents | map(kind)",
+        "parents-name": ".proxies[].name | parents | .[].name",
+        "parents-calc": ".proxies[].name | length | parents | length",
+        "op-cmp": ".proxies[0].port > 7999 | [line,column]",
+        "op-add": ".proxies[0].name + .proxies[1].name | [line,column]",
+        "op-mul": ".proxies[0].port * 2 | [line,column]",
+        "op-div": ".proxies[0].port / 2 | [line,column]",
+        "op-sub": ".proxies[0].port - 2 | [line,column]",
+        "op-join": '.proxies | map(.name) | join(",") | [line,column]',
+        "op-arr": '.proxies + [] | [line,column]',
+        "op-merge-new": '. * {"test":.proxies[0]} | .test | [line,column]',
+        "op-key": ".proxies[0].name | key | parents | length",
+        "op-fill": '.missing = .proxies[0].name | .missing | [line,column]',
+        "op-setpath": 'setpath(["test"]; .proxies[1].name) | .test | [line,column]',
+        "op-inline": '.proxies[0] | .name | column | line',
+        "op-parents-path": '.proxies[1].name | parents | path',
+        "op-column-path": '.proxies[1].name | column | path',
+        "op-line-path": '.proxies[1].name | line | path',
+        "op-multi": '.proxies[].name | [line,column,document_index,file_index]',
+        "op-nested-parents": '.proxies[1].missing.inner | parents | map(kind)',
+        "op-indexed-parents": '.proxies[4].missing | parents | map(kind)',
+        "parents-synth": ".absent | parents | length",
+    }.items():
+        check("location-" + key, "-o=json", "-I0", expr, data=src)
+    for key, fmt, raw in (("json", "json", '{"a": [1, 2]}'), ("yaml", "yaml", '{"a": [1, 2]}'),
+                          ("uri", "uri", "a+b"), ("base64", "base64", "dGVzdA==")):
+        check("location-format-" + key, "-p=" + fmt, "-o=json", "-I0", "[... | [line,column]]", data=raw)
+    check("location-null-input", "-n", "[line,column]")
+    for action in ("extract", "process"):
+        check("location-fm-" + action, "-f", action, ".a | line", data="---\na: x\n---\ntext\n")
+    check_path_deletions(check, src)
+
+
+def check_path_deletions(check, src):
+    for key, expr in {
+        "delpaths-root": "delpaths([[]])", "delpaths-empty": "delpaths([])",
+        "delpaths-key": 'delpaths([["proxies"]])',
+        "delpaths-fields": 'delpaths([["proxies",0,"port"],["proxies",1,"name"]])',
+        "delpaths-item": 'delpaths([["proxies",0]])',
+        "delpaths-order": 'delpaths([["proxies",0],["proxies",1]])',
+        "delpaths-reverse": 'delpaths([["proxies",1],["proxies",0]])',
+        "delpaths-duplicate": 'delpaths([["proxies",0],["proxies",0]])',
+        "delpaths-negative": 'delpaths([["proxies",-1]])',
+        "delpaths-missing": 'delpaths([["proxies",9],["missing","x"]])',
+        "delpaths-sub": '.proxies | delpaths([[0,"name"]])',
+        "delpaths-mixed": 'delpaths([["proxies",0],["proxies",0,"name"]])',
+        "delpaths-filter": 'delpaths([.proxies[] | select(.port == 8080) | path])',
+        "delpaths-numeric": 'delpaths([["proxies","0","name"]])',
+        "delpaths-bad": 'delpaths(3)', "delpaths-path": 'delpaths(["proxies",1])',
+        "delpaths-invalid-entry": 'delpaths([["proxies",0],5])',
+        "delpaths-bool": 'delpaths([["proxies",false]])',
+        "delpaths-null-key": 'delpaths([[null]])',
+        "delpaths-map": 'delpaths([[{}]])',
+        "delpaths-outside": 'delpaths([["proxies",-4]])',
+        "delpaths-arr-hop": 'delpaths([["proxies",4,"name"]])',
+        "delpaths-arr-in-map": 'delpaths([["a",2]])',
+        "delpaths-absent": 'delpaths([["missing","x"]])',
+        "delpaths-absent-first": 'delpaths([["absent"]])',
+        "delpaths-bad-index": 'delpaths([["proxies","bad"]])',
+        "delpaths-no-selector": 'delpaths(select(.no))',
+        "delpaths-union": 'delpaths([["proxies",1]], [["proxies",0]])',
+        "delpaths-scalar": '.proxies[0].name | delpaths([["ignored"]])',
+        "delpaths-inside": '.proxies[] | delpaths([["name"]])',
+        "delpaths-each": '.proxies[] | delpaths([["name"]]) | path',
+        "delpaths-nested": 'delpaths([["proxies",0,"name","test"]])',
+        "delpaths-arr-dot": 'delpaths([["proxies", "01"]])',
+        "delpaths-sub-root": '.proxies[] | delpaths([[]])',
+        "delpaths-none": "delpaths(null)", "delpaths-string": 'delpaths("test")',
+    }.items():
+        check("location-" + key, "-o=json", "-I0", expr, data=src)
+    for key, expr in {"select": '(.proxies[] | select(line == 4) | .name) = "changed"',
+                      "fields": 'delpaths([["proxies",0,"port"],["proxies",1,"name"]])',
+                      "index": 'delpaths([["proxies",0]])'}.items():
+        check("location-write-" + key, "-i", expr, "in.yaml", original=src)
+
+
+def check_row_collections(check, src):
+    for key, query in {
+        "tuple": "[.name, .port]", "empty": "[]", "array": "[.]", "static": "[1,2]",
+        "keys": "[key]", "paths": "[path]", "multi": "[.,.]", "optional": "[select(.name==\"beta\") | .name]",
+        "literal": "[.name,1]", "stream": ".name,.port", "nested": "[[.name,.port]]",
+        "root": ".name | [., line, column]", "null": "[.absent]",
+        "mixed": "[.name, .port] | .[0]", "mapping": '{"name":.name,"port":.port}',
+        "del-plain": 'delpaths([["name"]])', "del-empty": 'delpaths([])',
+        "del-key": "delpaths([keys])", "del-stream": "delpaths([.name | path])",
+        "del-value": "delpaths(.rules)", "del-multiple": 'delpaths([[0],[1]])',
+    }.items():
+        check("location-collect-" + key, "-o=json", "-I0", ".proxies[] | " + query, data=src)
+    for key, query in {
+        "root": "[.]", "key": "[.name, .port]", "parent": "[.name | [line,column]]",
+        "path": "[path,line,column]", "index": "[di,fi]", "root-stream": ".name,.port",
+        "static": "[1,2]", "nested": "[[di,fi]]", "array": ".name | [.,line]",
+        "multiple": ".[] | [key,.,line]", "filtered": "select(fi == 0) | [.,di]",
+        "del": 'delpaths([["name"]])', "del-empty": 'delpaths([])',
+        "sub": "[select(fi == 0) | .name, .port]",
+    }.items():
+        check("location-eval-all-" + key, "ea", "-o=json", "-I0", query, "in.yaml", "other.yaml",
+              original="name: a\nport: 80\n---\nname: b\nport: 443\n")
+
+
+def check_document_locations(check):
+    for key, value in {"head": "---\n---\na: first\n", "empty": "---\n", "tail": "a: 1\n---\n",
+                       "between": "a: 1\n---\n---\nb: 2\n", "comment": "---\n# hello\n---\nz: 3\n"}.items():
+        check("location-empty-" + key, "-o=json", "-I0", "[di,kind,line,column,.]", data=value)
+    for key, src in {
+        "no-space": "{abc:, def: 2, last:}\n",
+        "space": "{abc: , def: 2, last: }\n",
+        "quoted": "{\"abc\":, 'label': , \"x\": true}\n",
+        "flow-only": "{a:}\n",
+        "nested-flow-empty": "empty: {here:, there:}\n",
+        "list-empty": "items:\n  -\n  - # note\n  - foo\n",
+        "indent-comment": "items:\n- # note\n  name: node\n- name: two\n",
+        "indent-indent": "items:\n- - foo\n  - bar\n",
+        "indent-gap": "a:\n  nested:\n  - {x: 42}\n",
+        "blocks-padded": "a: |+\n\n   first\n\nb: >2-\n  words\n\n",
+        "blocks-mixed": "a: > # | marker\n  first\nb: | # > marker\n  second\n",
+        "blocks-inline": "- |\n  a\n- >\n    b\n",
+        "blocks-only": "|\n  abc\n",
+        "blocks-empty": "a: |-\nb: >\nc: 7\n",
+        "blocks-tagged": "a: !!str |\n  test\nb: &b >\n  block\nc: *b\n",
+        "block-multiline": "a: 'multi\n    line'\nb: \"multi\n   line\"\n",
+        "blank": "\n \n # hello\n",
+        "header-plain": "---  dense\n",
+        "header-indented": "---   [a, b]\n",
+        "header-comment": "# hello\n--- {a: 1}\n",
+        "header-markers": "---\n---\n---\nz: 3\n",
+        "header-consecutive": "a: 1\n--- {b: 2}\n",
+        "header-comment2": "--- # heading\n---\na: b\n",
+        "header-dash": "---\n---\n",
+        "header-end": "---\n...\n---\na: b\n",
+    }.items():
+        check("location-detail-" + key, "-o=json", "-I0", "[... | [path,line,column,is_key]]", data=src)
+    for key, value in {
+        "start": "--- {abc: 4}\n", "empty": "---\n", "two": "---\n---\nz: x\n", "body": "---\nfoo: x\n",
+    }.items():
+        check("location-raw-" + key, "--header-preprocess=false", "-o=json", "-I0", "[di,kind,line,column,.]", data=value)
+
+
+def check_repeated_selectors(check):
+    rows = "- {name: b, type: ss, port: 1080}\n- {name: a, type: direct}\n- {name: c, type: ss, port: 2080}\n"
+    for key, expr in {
+        "flattened": "[., .] | flatten(1) | length",
+        "self": "[.,.] | length",
+        "triplet": "[.,.,.] | length",
+        "element": "[.[0],.[0]] | length",
+        "field": ".[0] | [.name,.name] | length",
+        "literal": "[1,1] | length",
+        "all": "[.[],.[]] | length",
+        "subset": ".[0] | [.,.] | length",
+        "nested": ".[0].name | [.,.] | length",
+        "del": "del(.[0],.[0]) | length",
+    }.items():
+        check("location-union-" + key, expr, data=rows)
+
+
 def exercise_yq(binary):
     results = {}
     program = Path(binary).resolve()
@@ -1353,6 +1586,7 @@ def exercise_yq(binary):
             assert "yq-" + name not in results
             results["yq-" + name] = observed
 
+        check_locations(check)
         check_anchors(check)
         check_anchor_updates(check)
         check_tags(check)

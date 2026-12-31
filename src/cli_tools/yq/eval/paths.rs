@@ -2,7 +2,73 @@
 use super::super::{MAX_DEPTH, MAX_ITEMS, anchors};
 use super::{Context, Expr, Kind, Node, Result, Row, Step, at_path, edit, ops};
 
+fn delete_at(node: &mut Node, steps: &[Node], growth: &mut usize) -> Result<()> {
+    let Some((step, rest)) = steps.split_first() else {
+        return Ok(());
+    };
+    match &mut node.kind {
+        Kind::Map(fields) => {
+            let Some(i) = fields.iter().position(|(k, _)| k.text() == step.text()) else {
+                return Ok(());
+            };
+            if rest.is_empty() {
+                fields.remove(i);
+            } else {
+                delete_at(&mut fields[i].1, rest, growth)?;
+            }
+        }
+        Kind::Seq(items) => {
+            let index = step.array_index(items.len())?;
+            if index >= items.len() {
+                // The reference materializes holes before deleting the tail.
+                // Share the same allocation limit across all paths.
+                let length = index.saturating_add(usize::from(!rest.is_empty()));
+                *growth = growth.saturating_add(length.saturating_sub(items.len()));
+                if index >= MAX_ITEMS || *growth > MAX_ITEMS {
+                    return Err("array index is too large".into());
+                }
+                items.resize(length, Node::null());
+            } else if rest.is_empty() {
+                items.remove(index);
+            } else {
+                delete_at(&mut items[index], rest, growth)?;
+            }
+        }
+        Kind::Scalar(..) => {}
+    }
+    Ok(())
+}
+
 impl Row {
+    pub(super) fn parents(&self) -> Node {
+        let mut nodes = Vec::with_capacity(self.path.len());
+        if let Some(root) = &self.root {
+            let mut node = root.clone();
+            for step in &self.path {
+                nodes.push(if node.is_null() {
+                    match step {
+                        Step::Key(_) => Node::map(Vec::new()),
+                        Step::Index(_) => Node::seq(Vec::new()),
+                    }
+                } else {
+                    node.clone()
+                });
+                node = match (step, &node.kind) {
+                    (Step::Key(name), Kind::Map(fields)) => fields
+                        .iter()
+                        .find(|(key, _)| key.text() == Some(name))
+                        .map(|(_, value)| value),
+                    (Step::Index(i), Kind::Seq(items)) => items.get(*i),
+                    _ => None,
+                }
+                .cloned()
+                .unwrap_or_else(Node::null);
+            }
+        }
+        nodes.reverse();
+        Node::seq(nodes)
+    }
+
     fn display_path(&self) -> String {
         let mut out = String::new();
         for step in &self.path {
@@ -52,9 +118,13 @@ impl Row {
                 ));
             }
         }
-        ops::binary(op, &self.node, &right.node, || {
+        let mut value = ops::binary(op, &self.node, &right.node, || {
             [self.display_path(), right.display_path()]
-        })
+        })?;
+        if matches!(op, "+" | "-" | "*" | "/") && !self.node.is_null() {
+            value.locate(self.node.location);
+        }
+        Ok(value)
     }
 
     // Assignments already preserve comments and styles on the target node.
@@ -186,6 +256,58 @@ impl Context<'_> {
         edit(&mut row.node, &target.path, Some(value.node.clone()))?;
         anchors::after_edit(&mut row.node)?;
         Ok(row)
+    }
+
+    pub(super) fn delete_paths(&self, mut rows: Vec<Row>, expr: &Expr) -> Result<Vec<Row>> {
+        let mut reader = self.clone();
+        reader.read_only = true;
+        let found = reader.eval(expr, rows.clone())?;
+        let [value] = found.as_slice() else {
+            return Err(format!(
+                "DELPATHS: expected single value but found {}",
+                found.len()
+            ));
+        };
+        let paths = &value.node;
+        let Kind::Seq(entries) = &paths.kind else {
+            return Err(format!(
+                "DELPATHS: expected a sequence of sequences, but found {}",
+                paths.tag()
+            ));
+        };
+        let mut growth = 0;
+        // Unlike del(selector), paths are applied in input order and the next
+        // path indexes the array left by the preceding removal.
+        for (i, entry) in entries.iter().enumerate() {
+            let Kind::Seq(steps) = &entry.kind else {
+                return Err(format!(
+                    r#"DELPATHS: expected entry [{i}] to be a sequence, but its a {}. Note that delpaths takes an array of path arrays, e.g. [["a", "b"]]"#,
+                    entry.tag()
+                ));
+            };
+            if steps.is_empty() {
+                rows.clear();
+                continue;
+            }
+            if steps.len() > MAX_DEPTH {
+                return Err("path is too deep".into());
+            }
+            for step in steps {
+                if !matches!(step.tag(), "!!int" | "!!str") {
+                    return Err(format!(
+                        "DELPATHS: expected either a !!str or !!int in the path, found {} instead",
+                        step.tag()
+                    ));
+                }
+            }
+            for row in &mut rows {
+                delete_at(&mut row.node, steps, &mut growth)?;
+            }
+        }
+        for row in &mut rows {
+            anchors::after_edit(&mut row.node)?;
+        }
+        Ok(rows)
     }
 
     pub(super) fn with(&self, mut row: Row, select: &Expr, body: &Expr) -> Result<Row> {

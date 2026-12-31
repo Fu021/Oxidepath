@@ -321,8 +321,12 @@ impl Parser<'_> {
             && !matches!(
                 name.as_str(),
                 "fi" | "fileIndex"
+                    | "file_index"
                     | "di"
                     | "documentIndex"
+                    | "document_index"
+                    | "line"
+                    | "column"
                     | "filename"
                     | "key"
                     | "is_key"
@@ -332,6 +336,7 @@ impl Parser<'_> {
                     | "setpath"
                     | "path"
                     | "parent"
+                    | "parents"
                     | "explode"
                     | "kind"
                     | "type"
@@ -342,6 +347,7 @@ impl Parser<'_> {
                     | "map"
                     | "map_values"
                     | "del"
+                    | "delpaths"
                     | "pick"
                     | "omit"
                     | "flatten"
