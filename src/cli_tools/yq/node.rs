@@ -19,6 +19,9 @@ pub(super) struct Content {
 pub(super) struct Notes {
     /// A slice retains the tag even when the original node wasn't a sequence.
     pub slice_tag: Option<&'static str>,
+    // The presentation tag is independent of the scalar used for arithmetic
+    // or JSON. Preserve it even when it matches the implicit type.
+    pub explicit_tag: Option<String>,
     pub anchor: Option<String>,
     pub alias: Option<String>,
     /// Raw collection offsets in the source document, shared by aliases of one anchor.
@@ -111,6 +114,21 @@ impl Node {
         }
     }
 
+    pub fn array_index(&self, len: usize) -> super::Result<usize> {
+        let text = self.text().unwrap_or_default();
+        let index = text.parse::<isize>().map_err(|_| {
+            format!(
+                "cannot index array with '{text}' (strconv.ParseInt: parsing {text:?}: invalid syntax)"
+            )
+        })?;
+        if index < 0 {
+            len.checked_add_signed(index)
+                .ok_or_else(|| format!("index [{index}] out of range, array size is {len}"))
+        } else {
+            Ok(index as usize)
+        }
+    }
+
     pub fn tag(&self) -> &'static str {
         match &self.kind {
             Kind::Scalar(tag, _) => tag,
@@ -182,6 +200,40 @@ impl Node {
         self.notes.as_ref()?.alias.as_deref()
     }
 
+    pub fn explicit_tag(&self) -> Option<&str> {
+        self.notes.as_ref()?.explicit_tag.as_deref()
+    }
+
+    pub fn reported_tag(&self) -> &str {
+        if self.alias().is_some() {
+            ""
+        } else {
+            self.explicit_tag().unwrap_or(self.tag())
+        }
+    }
+
+    pub fn annotate(&mut self, tag: String, from_input: bool) {
+        let mut show = !tag.is_empty();
+        if let Kind::Scalar(kind, text) = &mut self.kind {
+            let (resolved, _) = yaml::resolve_plain("", text);
+            let core = match tag.as_str() {
+                "!!str" => Some("!!str"),
+                "!!int" if resolved == "!!int" => Some("!!int"),
+                "!!float" if matches!(resolved, "!!int" | "!!float") => Some("!!float"),
+                "!!bool" if resolved == "!!bool" => Some("!!bool"),
+                "!!null" if resolved == "!!null" => Some("!!null"),
+                _ => None,
+            };
+            if let Some(value) = core {
+                *kind = value;
+                show = from_input;
+            } else if !tag.is_empty() && !tag.starts_with("!!") {
+                *kind = if text.is_empty() { "!!str" } else { resolved };
+            }
+        }
+        self.notes_mut().explicit_tag = show.then_some(tag);
+    }
+
     pub fn anchor(&self) -> Option<&str> {
         self.notes.as_ref()?.anchor.as_deref()
     }
@@ -231,6 +283,7 @@ impl Budget {
                 .iter()
                 .chain(&notes.line)
                 .chain(&notes.foot)
+                .chain(&notes.explicit_tag)
                 .chain(&notes.anchor)
                 .chain(&notes.alias)
             {

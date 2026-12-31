@@ -1,4 +1,5 @@
 //! Pure operators for CLI expressions.
+mod merge;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     cmp::Ordering,
@@ -106,43 +107,6 @@ fn contains(left: &Node, right: &Node) -> bool {
     }
 }
 
-fn combine(left: &Node, right: &Node, op: &str) -> Result<Node> {
-    let mut result = left.clone();
-    if op != "+" {
-        result.style = right.style;
-        if result.notes.is_none() {
-            result.notes = right.notes.clone();
-        }
-    }
-    if let (Kind::Map(a), Kind::Map(b)) = (&mut result.kind, &right.kind) {
-        for (key, value) in b {
-            if let Some((_, old)) = a.iter_mut().find(|(k, _)| k.equal(key)) {
-                if op != "+"
-                    && matches!(old.kind, Kind::Map(_))
-                    && matches!(value.kind, Kind::Map(_))
-                {
-                    *old = combine(old, value, op)?;
-                } else if op == "*d"
-                    && matches!(old.kind, Kind::Seq(_))
-                    && matches!(value.kind, Kind::Seq(_))
-                {
-                    *old = binary(op, old, value)?;
-                } else if op == "*+"
-                    && matches!(old.kind, Kind::Seq(_))
-                    && matches!(value.kind, Kind::Seq(_))
-                {
-                    *old = binary("+", old, value)?;
-                } else if op != "*n" {
-                    old.replace(value.clone());
-                }
-            } else if op != "*?" {
-                a.push((key.clone(), value.clone()));
-            }
-        }
-    }
-    Ok(result)
-}
-
 pub(super) fn entries(node: &Node) -> Result<Node> {
     let entry = |key: Node, val: &Node| {
         Node::map(vec![
@@ -182,7 +146,12 @@ pub(super) fn from_entries(seq: &[Node]) -> Result<Node> {
     Ok(Node::map(items))
 }
 
-pub(super) fn binary(op: &str, left: &Node, right: &Node) -> Result<Node> {
+pub(super) fn binary(
+    op: &str,
+    left: &Node,
+    right: &Node,
+    paths: impl FnOnce() -> [String; 2],
+) -> Result<Node> {
     match op {
         "==" | "!=" => return Ok(Node::bool(matches(left, right)? == (op == "=="))),
         "and" => return Ok(Node::bool(left.truthy() && right.truthy())),
@@ -191,37 +160,34 @@ pub(super) fn binary(op: &str, left: &Node, right: &Node) -> Result<Node> {
         "<=" => return Ok(Node::bool(order(left, right).is_le())),
         ">" => return Ok(Node::bool(order(left, right).is_gt())),
         ">=" => return Ok(Node::bool(order(left, right).is_ge())),
-        "+" | "*" if left.is_null() => return Ok(right.clone()),
-        "*" if right.is_null() => return Ok(left.clone()),
+        "+" if left.is_null() => return Ok(right.clone()),
         "+" if right.is_null() && matches!(left.tag(), "!!str" | "!!seq") => {
             return Ok(left.clone());
         }
         _ => {}
     }
-    match (op, &left.kind, &right.kind) {
-        ("+" | "*" | "*+" | "*?" | "*n" | "*d", Kind::Map(_), Kind::Map(_)) => {
-            return combine(left, right, op);
+    let op = if op.starts_with('*') {
+        if left.number().is_none() || right.number().is_none() {
+            return merge::product(op, left, right, paths);
         }
-        ("*d", Kind::Seq(_), Kind::Seq(items)) => {
-            let mut merged = left.clone();
-            if let Kind::Seq(values) = &mut merged.kind {
-                for (index, value) in items.iter().enumerate() {
-                    if let Some(current) = values.get_mut(index) {
-                        match (&current.kind, &value.kind) {
-                            (Kind::Map(_), Kind::Map(_)) | (Kind::Seq(_), Kind::Seq(_)) => {
-                                *current = binary("*d", current, value)?
-                            }
-                            _ => current.replace(value.clone()),
-                        }
+        "*"
+    } else {
+        op
+    };
+    match (op, &left.kind, &right.kind) {
+        ("+", Kind::Map(_), Kind::Map(items)) => {
+            let mut result = left.clone();
+            if let Kind::Map(entries) = &mut result.kind {
+                for (key, value) in items {
+                    if let Some((_, old)) = entries.iter_mut().find(|(k, _)| k.equal(key)) {
+                        old.replace(value.clone());
                     } else {
-                        values.push(value.clone());
+                        entries.push((key.clone(), value.clone()));
                     }
                 }
             }
-            return Ok(merged);
+            return Ok(result);
         }
-        ("*+", Kind::Seq(_), Kind::Seq(_)) => return binary("+", left, right),
-        ("*", Kind::Seq(_), Kind::Seq(_)) => return Ok(right.clone()),
         ("+" | "-", Kind::Seq(_), Kind::Seq(items)) => {
             let mut result = left.clone();
             if let Kind::Seq(list) = &mut result.kind {
@@ -436,7 +402,7 @@ pub(super) fn function(name: &str, node: &Node, args: &[Node]) -> Result<Node> {
             return Err("cannot get keys of , keys only works for maps and arrays".into());
         }
         ("length", []) => Node::int(node.length()),
-        ("type" | "tag", []) => Node::string(node.tag()),
+        ("type" | "tag", []) => Node::string(node.reported_tag()),
         ("kind", []) => Node::string(match node.kind {
             Kind::Map(_) => "map",
             Kind::Seq(_) => "seq",

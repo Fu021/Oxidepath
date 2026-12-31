@@ -152,18 +152,22 @@ oxidepath yq -f process '.name = "edge"' profile.md
 oxidepath yq --yaml-fix-merge-anchor-to-spec 'explode(.) | .proxies' config.yaml
 oxidepath yq '.mode line_comment="current mode"' config.yaml
 oxidepath yq ea '. as $item ireduce ({}; . * $item)' base.yaml local.yaml
+oxidepath yq '.dns = (.dns *?+ .patch)' profile.yaml
+oxidepath yq '.name tag = "!node"' profile.yaml
 oxidepath yq -i '.mixed-port = 7890 | .dns.enable = true' config.yaml
 ```
 
 - `-n` 从空值开始，`-N` 隐藏文档分隔符，`-P` 展开行内集合，`-e` 在结果为空或所有值均为 `false` 或 `null` 时返回 1。
-- 查询支持动态键、多个下标、切片、父节点、筛选、分组、数组映射、正则捕获、排序和去重。使用 `del(.proxies[1,0])` 可一次删除前两项。`*` 递归合并映射，`*+` 追加数组，`*d` 按下标递归合并数组，`*n` 只补缺失项，`*?` 只更新已有项。`--from-file` 从文件读取表达式。
+- 查询支持动态键、多个下标、切片、父节点、筛选、分组、数组映射、正则捕获、排序和去重。使用 `del(.proxies[1,0])` 可一次删除前两项。`*` 递归合并映射，`*+` 追加数组，`*d` 按下标递归合并数组，`*n` 只补缺失或为空的项，`*?` 只更新已有项。`--from-file` 从文件读取表达式。
+- 合并标记可以组合。例如 `*?+` 只更新已有键，遇到数组就追加元素。`*d?` 只更新已有键，数组按下标合并。默认沿用左侧的显式标签，用 `*c` 改用右侧标签。
+- `tag` 读取或设置 YAML 标签，例如 `.name | tag` 和 `.name tag = "!node"`。含显式标签的输入可以原地编辑为 YAML，转换为 JSON 时请另存输出。
 - `with(选区; 修改)` 对选中的每个节点执行一组修改，返回完整输入。需要将父节点的长度写入字段时用 `.count = (parent | length)`，括号限定赋值范围。`setpath` 接受由键名和整数下标组成的数组，路径不存在时自动补全，中间跳过的数组项填为 `null`。
 - `..` 遍历值，`...` 同时遍历映射的键和值。`is_key` 识别键，`key` 可读取或修改字段名。要找最大端口号，可以用 `.proxies | map(.port) | max`，最小值用 `min`。
 - 默认保留 YAML 文件开头的注释、空行和文档分隔符。`--header-preprocess=false` 关闭头部预处理。对带 YAML 前置配置的 Markdown，`-f process` 修改头部并原样保留分隔符及其后的正文，`-f extract` 仅输出头部。**`-i -f extract` 会移除正文。** 预览结果后再用 `-i` 写回。
 - `env` 按 YAML 值解析环境变量，`strenv` 保留字符串。`envsubst` 替换字符串中的环境变量，可用 `nu`、`ne`、`ff` 分别检查未设置、空值和在首次错误时停止。请使用单层默认值，如 `${MODE:-rule}`。`load` 和 `load_str` 读取本地文件。处理来自他人的表达式时可同时传入 `--security-disable-env-ops` 和 `--security-disable-file-ops` 禁用这些操作。
 - `anchor` 和 `alias` 读取或设置锚点和别名。查询可以沿别名和 `<<` 读取继承的字段。`explode(.)` 展开当前节点，输出 JSON 时会自动展开。默认沿用 mihomo v1.19.36 的合并顺序，写在显式字段后面的 `<<` 可能覆盖它。需要显式字段优先、合并列表中靠前的模板优先时，传入 `--yaml-fix-merge-anchor-to-spec`。要完整展开多层模板，先在根节点执行 `explode(.)`，再选择子树。
 - `style` 读取或设置引号和集合样式。`head_comment`、`line_comment` 和 `foot_comment` 分别编辑前置、行内和尾部注释。块状集合的注释位置及环境替换的差异见[兼容性矩阵](../compat/README.md)。
-- `-i` 替换第一个输入文件。程序重新解析输出，写回 YAML 时还会核对注释、锚点名称和别名指向。写回 JSON 时按展开模板后的结构核对。遇到空结果、显式 YAML 标签、别名丢失或意外改指向同名模板、原文件在编辑期间已变化等情况，程序会报错并保留原文件。可先去掉 `-i` 查看输出。
+- `-i` 替换第一个输入文件。程序重新解析输出，写回 YAML 时还会核对显式标签、注释、锚点名称和别名指向。写回 JSON 时按展开模板后的结构核对。遇到空结果、标签无法按预期回读、别名丢失或意外改指向同名模板、原文件在编辑期间已变化等情况，程序会报错并保留原文件。可先去掉 `-i` 查看输出。
 - 例如 `base: &tpl {port: 80}` 和 `copy: *tpl` 共用同一份模板。`oxidepath yq -i '.copy.port = 8080' config.yaml` 会修改模板中的端口并保留引用。要让各份副本独立，可先用 `explode(.)` 展开模板。
 - 目前覆盖日常配置编辑所需的表达式和格式。完整的上游运算符、其他格式、特殊标签与复杂排版仍有差异。可用 `oxidepath yq --help` 查看支持的选项。
 

@@ -7,6 +7,7 @@ use super::{
 #[derive(Clone, Copy)]
 pub(super) enum Property {
     Style,
+    Tag,
     Anchor,
     Alias,
     Head,
@@ -18,6 +19,7 @@ impl Property {
     pub fn named(name: &str) -> Option<Self> {
         Some(match name {
             "style" => Self::Style,
+            "tag" => Self::Tag,
             "anchor" => Self::Anchor,
             "alias" => Self::Alias,
             "head_comment" | "headComment" => Self::Head,
@@ -27,6 +29,9 @@ impl Property {
         })
     }
     pub fn get(self, node: &Node) -> Node {
+        if matches!(self, Self::Tag) {
+            return Node::string(node.reported_tag());
+        }
         if matches!(self, Self::Anchor) {
             return Node::string(node.anchor().unwrap_or_default());
         }
@@ -41,6 +46,13 @@ impl Property {
         if matches!(self, Self::Style) {
             if node.alias().is_some() {
                 return Node::string("");
+            }
+            if node.explicit_tag().is_some() {
+                return Node::string(if node.style == Style::Plain {
+                    "tagged"
+                } else {
+                    "<unknown>"
+                });
             }
             return Node::string(match node.style {
                 Style::Plain => "",
@@ -58,7 +70,7 @@ impl Property {
             Self::Head => notes.head.as_slice(),
             Self::Line => notes.line.as_slice(),
             Self::Foot => notes.foot.as_slice(),
-            Self::Anchor | Self::Alias | Self::Style => unreachable!(),
+            Self::Anchor | Self::Alias | Self::Style | Self::Tag => unreachable!(),
         };
         Node::string(
             lines
@@ -75,6 +87,16 @@ impl Property {
 
     pub fn set(self, node: &mut Node, value: &Node) -> Result<()> {
         let text = value.text().ok_or("expected a string")?;
+        if matches!(self, Self::Tag) {
+            if text
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>'))
+            {
+                return Err("invalid YAML tag".into());
+            }
+            node.annotate(text.to_owned(), false);
+            return Ok(());
+        }
         if matches!(self, Self::Anchor | Self::Alias) {
             if text
                 .chars()
@@ -131,7 +153,7 @@ impl Property {
                 }
                 notes.line = lines.into_iter().next();
             }
-            Self::Anchor | Self::Alias | Self::Style => unreachable!(),
+            Self::Anchor | Self::Alias | Self::Style | Self::Tag => unreachable!(),
         }
         Ok(())
     }

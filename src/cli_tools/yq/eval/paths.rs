@@ -52,7 +52,9 @@ impl Row {
                 ));
             }
         }
-        ops::binary(op, &self.node, &right.node)
+        ops::binary(op, &self.node, &right.node, || {
+            [self.display_path(), right.display_path()]
+        })
     }
 
     // Assignments already preserve comments and styles on the target node.
@@ -187,7 +189,7 @@ impl Context<'_> {
     }
 
     pub(super) fn with(&self, mut row: Row, select: &Expr, body: &Expr) -> Result<Row> {
-        if matches!(select, Expr::Binary(",", _, _)) {
+        if matches!(select, Expr::Binary(op, _, _) if op == ",") {
             return Err("with must be given a block (;), got UNION instead".into());
         }
         // Lookups and RHS expressions within the block see absolute paths.
@@ -213,11 +215,15 @@ impl Context<'_> {
         base: &[Step],
         tree: &mut Node,
     ) -> Result<Vec<Row>> {
-        if let Expr::Binary("|", a, b) = expr {
+        if let Expr::Binary(op, a, b) = expr
+            && op == "|"
+        {
             let rows = self.block(a, rows, base, tree)?;
             return self.block(b, rows, base, tree);
         }
-        if let Expr::Binary(",", left, right) = expr {
+        if let Expr::Binary(op, left, right) = expr
+            && op == ","
+        {
             let mut next = rows.clone();
             let mut results = self.block(left, rows, base, tree)?;
             for input in &mut next {

@@ -116,23 +116,11 @@ impl Row {
         {
             return Ok(self.key(text, create));
         }
-        let index: isize = text.parse().map_err(|_|format!(
-            "cannot index array with '{text}' (strconv.ParseInt: parsing {text:?}: invalid syntax)"
-        ))?;
         let items = match &self.node.kind {
             Kind::Seq(items) => items.as_slice(),
             _ => &[],
         };
-        let offset = if index < 0 {
-            items.len().checked_add_signed(index).ok_or_else(|| {
-                format!(
-                    "index [{index}] out of range, array size is {}",
-                    items.len()
-                )
-            })?
-        } else {
-            index as usize
-        };
+        let offset = key.array_index(items.len())?;
         if !create && offset >= items.len() {
             return Ok(None);
         }
@@ -270,8 +258,10 @@ impl Context<'_> {
                 return Ok(result);
             }
             Expr::Input => return Ok(rows),
-            Expr::Binary("|", left, right) => return self.eval(right, self.eval(left, rows)?),
-            Expr::Binary(",", left, right) => {
+            Expr::Binary(op, left, right) if op == "|" => {
+                return self.eval(right, self.eval(left, rows)?);
+            }
+            Expr::Binary(op, left, right) if op == "," => {
                 let mut result = self.eval(left, rows.clone())?;
                 result.extend(self.eval(right, rows)?);
                 check_count(result.len())?;
@@ -296,8 +286,10 @@ impl Context<'_> {
                 };
                 return Ok(vec![Row::standalone(Node::seq(items))]);
             }
-            Expr::Binary(op @ ("*" | "+" | "*+" | "*?" | "*n" | "*d"), left, right)
-                if self.options.all && rows.len() > 1 =>
+            Expr::Binary(op, left, right)
+                if self.options.all
+                    && rows.len() > 1
+                    && (op == "+" || op.starts_with('*') && op != "*=") =>
             {
                 let lhs = self.eval(left, rows.clone())?;
                 let rhs = self.eval(right, rows)?;
@@ -380,11 +372,20 @@ impl Context<'_> {
                     result.push(row.value(Node::map(map)));
                 }
                 Expr::Call(name, args) => self.call(name, args, row, &mut result)?,
-                Expr::SetProperty(property, base, value) => {
+                Expr::SetProperty {
+                    property,
+                    target,
+                    value,
+                    relative,
+                } => {
                     let mut updated = row;
                     let outer = Row::input(updated.doc, updated.node.clone());
-                    let value = self.one(value, &outer)?;
-                    for item in self.eval(base, vec![outer])? {
+                    let absolute = (!relative).then(|| self.one(value, &outer)).transpose()?;
+                    for item in self.eval(target, vec![outer])? {
+                        let value = match &absolute {
+                            Some(v) => v.clone(),
+                            None => self.one(value, &item)?,
+                        };
                         match target_mut(&mut updated.node, &item) {
                             Ok(node) => property.set(node, &value)?,
                             Err(error) => {
@@ -399,10 +400,12 @@ impl Context<'_> {
                     }
                     result.push(updated);
                 }
-                Expr::Binary(op @ ("=" | "|=" | "+=" | "-=" | "*="), lhs, rhs) => {
+                Expr::Binary(op, lhs, rhs)
+                    if matches!(op.as_ref(), "=" | "|=" | "+=" | "-=" | "*=") =>
+                {
                     result.push(self.update(row, lhs, Some((op, rhs)))?);
                 }
-                Expr::Binary("//", left, right) => {
+                Expr::Binary(op, left, right) if op == "//" => {
                     let values = self.eval(left, vec![row.clone()])?;
                     if values.is_empty() {
                         result.extend(self.eval(right, vec![row])?);
@@ -419,7 +422,7 @@ impl Context<'_> {
                 Expr::Binary(op, left, right) => {
                     let mut lhs = self.eval(left, vec![row.clone()])?;
                     let mut rhs = self.eval(right, vec![row.clone()])?;
-                    if self.read_only && matches!(*op, "==" | "!=") {
+                    if self.read_only && matches!(op.as_ref(), "==" | "!=") {
                         if lhs.is_empty() {
                             lhs.push(row.value(Node::null()));
                         }
@@ -427,7 +430,7 @@ impl Context<'_> {
                             rhs.push(row.value(Node::null()));
                         }
                     }
-                    if *op == "+" && rhs.is_empty() {
+                    if op == "+" && rhs.is_empty() {
                         check_count(result.len().saturating_add(lhs.len()))?;
                         result.extend(lhs);
                         continue;
@@ -814,7 +817,7 @@ impl Context<'_> {
                     Some(match operand {
                         Some(right) => target.binary(&op[..1], &right)?,
                         None if op == "+=" => target.node.clone(),
-                        None => ops::binary(&op[..1], &target.node, &Node::null())?,
+                        None => target.binary(&op[..1], &Row::standalone(Node::null()))?,
                     })
                 }
             };

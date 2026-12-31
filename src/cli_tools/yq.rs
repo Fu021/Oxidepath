@@ -102,8 +102,13 @@ fn execute(args: &[String]) -> Result<()> {
             } else {
                 &text
             };
-            let parsed = input::source(input, format, options.in_place, options.header_preprocess)
-                .map_err(|error| format!("bad file '{path}': {error}"))?;
+            let parsed = input::source(
+                input,
+                format,
+                options.in_place && output != Format::Yaml,
+                options.header_preprocess,
+            )
+            .map_err(|error| format!("bad file '{path}': {error}"))?;
             if options.in_place
                 && parsed.has_anchors
                 && !matches!(output, Format::Yaml | Format::Json)

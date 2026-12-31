@@ -1,5 +1,7 @@
 //! The expression syntax used by the configuration editor. A path is a
 //! pipeline of traversals, also used to locate the targets of an update.
+use std::borrow::Cow;
+
 use super::{Result, metadata::Property, node::Node};
 
 pub(super) enum Expr {
@@ -27,8 +29,13 @@ pub(super) enum Expr {
     Collect(Option<Box<Expr>>),
     Object(Vec<(Expr, Expr)>),
     Call(String, Vec<Expr>),
-    SetProperty(Property, Box<Expr>, Box<Expr>),
-    Binary(&'static str, Box<Expr>, Box<Expr>),
+    SetProperty {
+        property: Property,
+        target: Box<Expr>,
+        value: Box<Expr>,
+        relative: bool,
+    },
+    Binary(Cow<'static, str>, Box<Expr>, Box<Expr>),
 }
 
 struct Parser<'a> {
@@ -147,7 +154,7 @@ impl Parser<'_> {
             }
             if self.eat(".") {
                 self.step()?;
-                lhs = Expr::Binary("|", Box::new(lhs), Box::new(self.field()?));
+                lhs = Expr::Binary("|".into(), Box::new(lhs), Box::new(self.field()?));
                 continue;
             }
             if minimum <= 3 && self.rest.starts_with(char::is_alphabetic) {
@@ -158,9 +165,18 @@ impl Parser<'_> {
                 if let Some(property) = Property::named(&self.rest[..end]) {
                     self.step()?;
                     self.rest = &self.rest[end..];
-                    self.expect("=")?;
+                    self.skip();
+                    let relative = self.eat("|=");
+                    if !relative {
+                        self.expect("=")?;
+                    }
                     let value = self.expr(4)?;
-                    lhs = Expr::SetProperty(property, Box::new(lhs), Box::new(value));
+                    lhs = Expr::SetProperty {
+                        property,
+                        target: Box::new(lhs),
+                        value: Box::new(value),
+                        relative,
+                    };
                     continue;
                 }
             }
@@ -171,8 +187,19 @@ impl Parser<'_> {
                 break;
             }
             self.eat(op);
-            if op == "//" && self.rest.starts_with('=') {
-                return Err("'//' expects 2 args but there is 1".into());
+            let op = if op == "*" && self.rest.starts_with(['+', '?', 'n', 'd', 'c']) {
+                let rest = self.rest.trim_start_matches(['+', '?', 'n', 'd', 'c']);
+                let flags = &self.rest[..self.rest.len() - rest.len()];
+                self.rest = rest;
+                Cow::Owned(format!("*{flags}"))
+            } else {
+                Cow::Borrowed(op)
+            };
+            self.skip();
+            if (op == "//" || op.starts_with('*') && op != "*=")
+                && (self.rest.is_empty() || self.rest.starts_with('='))
+            {
+                return Err(format!("'{op}' expects 2 args but there is 1"));
             }
             let rhs = self.expr(level + 1)?;
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
@@ -201,10 +228,6 @@ impl Parser<'_> {
             ("<", 7),
             ("+", 8),
             ("-", 8),
-            ("*+", 9),
-            ("*?", 9),
-            ("*n", 9),
-            ("*d", 9),
             ("*", 9),
             ("/", 9),
             ("%", 9),
@@ -470,7 +493,11 @@ impl Parser<'_> {
         self.expect("[")?;
         self.skip();
         if self.eat("]") {
-            return Ok(Expr::Binary("|", Box::new(base), Box::new(Expr::Each)));
+            return Ok(Expr::Binary(
+                "|".into(),
+                Box::new(base),
+                Box::new(Expr::Each),
+            ));
         }
         if self.rest.starts_with("*]") {
             return Err("'*' expects 2 args but there is 1".into());

@@ -123,8 +123,6 @@ fn failed_edits_leave_the_original_file_intact() {
         // 删除最近的同名锚点后 YAML 仍合法，但别名会改指向第一个模板。
         ("one: &x 1\ntwo: &x 2\na: *x\n", "del(.two)"),
         ("one: &x 1\ntwo: &x 1\na: *x\n", "del(.two)"),
-        ("a: !!str 1\n", ".b = 2"),
-        ("a: !!map {name: item}\n", ".b = 2"),
         ("a: \"false\"\n", ".a"),
     ] {
         fs::write(&file, source).unwrap();
@@ -467,4 +465,136 @@ fn in_place_json_compares_the_expanded_merge_instead_of_the_yaml_tokens() {
         fs::read_to_string(&file).unwrap(),
         "{\"base\":{\"port\":81},\"node\":{\"port\":81}}\n"
     );
+}
+
+#[test]
+fn merge_modifiers_work_together_on_profile_lists() {
+    let input = "a: [{name: base, port: 9}, end]\nb: [{port: 10, extra: a}, new, three]\n";
+    for (flags, expected) in [
+        ("d?", "[{name: base, port: 10}, new, three]"),
+        ("?d", "[{name: base, port: 10}, new, three]"),
+        ("nd", "[{name: base, port: 9, extra: a}, end, three]"),
+        ("?n", "[{name: base, port: 9}, end]"),
+        (
+            "+d",
+            "[{name: base, port: 10, extra: a}, new, three, new, three]",
+        ),
+    ] {
+        let expr = format!(".a *{flags} .b");
+        assert_eq!(
+            query(&[&expr], input).unwrap(),
+            format!("{expected}\n"),
+            "{expr}"
+        );
+    }
+    assert_eq!(
+        query(&[".a *d?= .b"], input).unwrap_err(),
+        "'*d?' expects 2 args but there is 1"
+    );
+}
+
+#[test]
+fn merge_only_fills_absent_or_null_fields_when_requested() {
+    let input = "a: {dns: {enable: false}, port: null}\nb: {dns: {enable: true, ttl: 3}, port: 80, extra: yes}\n";
+    assert_eq!(
+        query(&[".a *n .b"], input).unwrap(),
+        "{dns: {enable: false, ttl: 3}, port: 80, extra: yes}\n"
+    );
+    assert_eq!(
+        query(&[".a *?n .b"], input).unwrap(),
+        "{dns: {enable: false}, port: 80}\n"
+    );
+    assert_eq!(
+        query(
+            &[".a *+ .b"],
+            "a: {dns: {servers: no}}\nb: {dns: {servers: [one]}}\n"
+        )
+        .unwrap_err(),
+        "!!seq (b.dns.servers) cannot be added to a !!str (a.dns.servers)"
+    );
+}
+
+#[test]
+fn merge_accepts_negative_indexes_and_bounds_total_sparse_growth() {
+    let input = "a: {x: [{port: 80}, {port: 90}]}\nb: {x: {'-1': {tls: true}}}\n";
+    assert_eq!(
+        query(&[".a *n .b"], input).unwrap(),
+        "{x: [{port: 80}, {port: 90, tls: true}]}\n"
+    );
+    let input = format!(
+        "a: {{x: [], y: []}}\nb: {{x: {{'1': 1}}, y: {{'{}': 2}}}}\n",
+        super::MAX_ITEMS - 1
+    );
+    assert_eq!(
+        query(&[".a *n .b"], &input).unwrap_err(),
+        "sequence result is too large"
+    );
+}
+
+#[test]
+fn merge_retains_quoting_and_uses_incoming_comments_when_present() {
+    let input = "a:\n  # left\n  key: 'old' # first\nb:\n  # right\n  key: \"new\" # second\n";
+    assert_eq!(
+        query(&[".a * .b"], input).unwrap(),
+        "# right\nkey: 'new' # second\n"
+    );
+    assert_eq!(
+        query(&[".a *n .b"], input).unwrap(),
+        "# left\nkey: 'old' # first\n"
+    );
+}
+
+#[test]
+fn explicit_tags_keep_their_kind_and_can_be_replaced_during_merge() {
+    let input = "a: !left {key: !one old}\nb: !right {key: !two fresh}\n";
+    assert_eq!(
+        query(&[".a * .b"], input).unwrap(),
+        "!left {key: !one fresh}\n"
+    );
+    assert_eq!(
+        query(&[".a *c .b"], input).unwrap(),
+        "!right {key: !two fresh}\n"
+    );
+    assert_eq!(query(&[".a | kind"], input).unwrap(), "map\n");
+    assert_eq!(query(&[".a.key | tag"], input).unwrap(), "!one\n");
+    assert_eq!(query(&[".a | type"], input).unwrap(), "!left\n");
+}
+
+#[test]
+fn annotations_on_anchors_are_distinct_from_the_alias() {
+    let input = "name: &n !node base\nref: *n\nvalues: &v !list [a, b]\nitems: *v\n";
+    assert_eq!(query(&["."], input).unwrap(), input);
+    assert_eq!(query(&[".ref | tag"], input).unwrap(), "\n");
+    assert_eq!(query(&[".name | style"], input).unwrap(), "tagged\n");
+    assert_eq!(
+        query(
+            &["-o=json", "-I=0", "."],
+            "x: !!str 23\ny: !!int '42'\nz: !flag false\n"
+        )
+        .unwrap(),
+        "{\"x\":\"23\",\"y\":42,\"z\":false}\n"
+    );
+    assert!(query(&[".name tag = \"!node\\nhello\""], input).is_err());
+}
+
+#[test]
+fn editing_yaml_checks_explicit_tags_before_replacing_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.yaml");
+    for source in [
+        "a: !!str 1\n",
+        "a: !!map {name: item}\n",
+        "a: !node &n {name: node}\nref: *n\n",
+        "a: !server # old\n  key: value\n",
+    ] {
+        fs::write(&file, source).unwrap();
+        execute(&arguments(&["-i", ".b = 2", file.to_str().unwrap()])).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert_eq!(text, source.replace("!node &n", "&n !node") + "b: 2\n");
+        assert!(execute(&arguments(&["-i", "-o=json", ".", file.to_str().unwrap()])).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    }
+    fs::write(&file, "a: !!str 1\n").unwrap();
+    assert!(execute(&arguments(&["-i", "-P", ".", file.to_str().unwrap()])).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a: !!str 1\n");
 }

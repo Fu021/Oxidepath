@@ -56,7 +56,10 @@ pub(super) fn same_yaml(expected: &Node, parsed: &Node) -> bool {
         parsed: &Node,
         visible: &mut HashMap<&'a str, &'a Node>,
     ) -> bool {
-        if expected.anchor() != parsed.anchor() || expected.alias() != parsed.alias() {
+        if expected.anchor() != parsed.anchor()
+            || expected.alias() != parsed.alias()
+            || expected.explicit_tag() != parsed.explicit_tag()
+        {
             return false;
         }
         if let Some(alias) = expected.alias() {

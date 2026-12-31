@@ -32,7 +32,15 @@ MULTI = "v: 1\n---\nv: 2\n"
 # Preserve the edited comments on block values, avoid logging the input on
 # type errors and keep nested substitutions literal. Check the whole document.
 _OUTPUT = CONFIG.replace("rule  # current", "rule # current")
+TAG_COMMENT = "name: !node playground # tag\ndns: !custom # interface\n  fallback: []\n"
 YQ_DEVIATIONS = {
+    "yq-tag-false": [0, '{"name":false}\n', ""],
+    "yq-tag-quoted-false": [0, '{"name":false}\n', ""],
+    "yq-tag-comment-read": [0, TAG_COMMENT, ""],
+    "yq-tag-comment-pretty": [0, TAG_COMMENT, ""],
+    "yq-tag-comment-edit": [0, TAG_COMMENT.replace("playground", "new"), ""],
+    **{f"yq-product-index-key-{suffix}": [0, "{x: [{name: first, type: http}, {name: after}]}\n", ""]
+       for suffix in ("n", "dn", "+n")},
     # A copy of an ancestor must not recursively include the field being assigned.
     "yq-path-copy-parent": [
         0, "nodes: [{name: a, copy: [{name: a}, {name: b}]}, {name: b, copy: [{name: a}, {name: b}]}]\n", "",
@@ -888,6 +896,157 @@ PATH_QUERIES = {
 }
 
 
+def check_products(check):
+    """合并代理列表与 DNS 配置。检查字段筛选、数组下标和追加操作的组合顺序。"""
+    base = """mode: rule
+proxies:
+  - {name: a, port: 80}
+  - {name: b, port: 8080}
+dns:
+  enable: true
+  nameserver: [1.1.1.1, localhost]
+  fallback: []
+hosts: {}
+rules: [MATCH]
+"""
+    patch = """mode: direct
+allow-lan: true
+proxies:
+  - {port: 443, type: http}
+  - {name: c}
+  - {name: d}
+dns:
+  nameserver: [9.9.9.9]
+  ipv6: false
+  fallback: [9.9.9.9]
+hosts: {new: localhost}
+"""
+    lists = "[{name: base, port: 9}, end]\n---\n[{port: 10, extra: a}, new, three]\n"
+    flags = {
+        "replace": "", "append": "+", "index": "d", "new": "n", "existing": "?",
+        "append-existing": "+?", "index-existing": "d?", "index-new": "dn",
+        "append-new": "+n", "existing-new": "?n", "index-append": "d+",
+    }
+    for label, suffix in flags.items():
+        name = "product-" + label
+        expr = f"select(di == 0) *{suffix} select(di == 1)"
+        check(name + "-profiles", "ea", expr, data=base + "---\n" + patch)
+        check(name + "-lists", "ea", expr, data=lists)
+        if len(suffix) == 2:
+            check(name + "-reversed", "ea", expr.replace(suffix, suffix[::-1]), data=base + "---\n" + patch)
+            check(name + "-compact", "-o=json", "-I=0", f".a *{suffix} .b",
+                  data="a: {cfg: [1, 2], top: {k: a}}\nb: {cfg: [3], top: {k: c, u: d}, e: true}\n")
+        if suffix:
+            check(name + "-invalid-update", f".a *{suffix}= .b", data="a: [a, b]\nb: [x]\n")
+        check(name + "-edit", "-i", f".dns = (.dns *{suffix} .patch)", "in.yaml",
+              original="dns:\n  enable: true\n  nameserver: [localhost]\npatch: {nameserver: [a, b], fallback: []}\n")
+
+    for label, data in {
+        "empty": "{}\n---\n{dns: {enable: true}, list: [a]}\n",
+        "null": "{dns: {enable: true}, proxies: [old], key: null}\n---\n{dns: null, proxies: null, key: new}\n",
+        "seq": "[a, b]\n---\n[]\n",
+        "scalar": "20\n---\n5\n",
+    }.items():
+        for mode in ("replace", "index-new", "existing-new", "append-existing"):
+            expr = f"select(di == 0) *{flags[mode]} select(di == 1)"
+            check(f"product-{label}-{mode}", "ea", expr, data=data)
+    for mode in ("replace", "index", "append", "new", "existing", "index-new"):
+        expr = f". as $cfg ireduce ({{}}; . *{flags[mode]} $cfg)"
+        check("product-reduce-" + mode, "ea", expr, data=base + "---\n" + patch)
+
+    # 已有注释和引号、空集合与别名在合并后可能留在不同的节点上。
+    for label, data in {
+        "empty-map": "a: {}\nb: {x: new, ext: y}\n",
+        "empty-list": "a: []\nb: [a, b]\n",
+        "flow-block": "a: {tag: old, x: old}\nb:\n  x: new\n  ext: y\n",
+        "flow-list": "a:\n  - first\n  - second\nb: [new]\n",
+        "names": "a: {'key': plain, port: 80}\nb: {key: after, port: '443'}\n",
+        "comment-old": "a:\n  # old comment\n  k: old # old line\nb:\n  k: new\n",
+        "comment-new": "a:\n  # left\n  k: 'old' # first\nb:\n  # right\n  k: \"new\" # second\n",
+        "missing": "a: {x: null, y: null, z: ~}\nb: {x: [1, 2], y: {a: x}, z: hello}\n",
+        "numeric-keys": "a: {base: a}\nb: {'abc': x, false: b, 123: c, '9': 9, 'true': x}\n",
+        "duplicate": "a: {port: 1, port: 2}\nb: {port: 42}\n",
+        "alias": "base: &base {name: base}\na: {z: *base}\nb: {z: {port: 22}}\n",
+        "incoming-alias": "base: &base {name: base}\na: {z: {port: 22}}\nb: {z: *base}\n",
+        "merge-key": "base: &base {name: base}\na: {<<: *base, port: 22}\nb: {name: changed}\n",
+        "mixed-list": "a: [a, {x: old}, [3, 2], end]\nb: [{key: v}, new, [4], null]\n",
+        "heterogeneous": "a: {z: {name: base}}\nb: {z: [a, b]}\n",
+        "bad-index": "a: {z: [a]}\nb: {z: {port: 22}}\n",
+    }.items():
+        for mode in ("replace", "index-existing", "index-new", "append"):
+            check(f"product-{label}-{mode}", f".a *{flags[mode]} .b", data=data)
+    for label, data in {
+        "bool": "a: false\nb: true\n",
+        "string": "a: yes\nb: no\n",
+        "seq-map": "a: [a]\nb: {port: 22}\n",
+        "map-seq": "a: {port: 22}\nb: [a]\n",
+        "seq-number": "a: [a]\nb: 3\n",
+        "null-int": "a: null\nb: 2\n",
+        "int-null": "a: 0\nb: null\n",
+    }.items():
+        check("product-kinds-" + label, ".a * .b", data=data)
+    for key, label in (("-1", "last"), ("-2", "first"), ("-3", "outside"), ("+1", "plus"),
+                       ("01", "zero"), ("name", "invalid")):
+        check("product-index-" + label, ".a *n .b",
+              data="a: {x: [{a: 0}, {a: 1}]}\nb: {x: {'" + key + "': {added: 7}}}\n")
+
+
+def check_tags(check):
+    """显式标签、常规样式、锚点和合并。空值、布尔值、数字和字符串分别核验。"""
+    documents = {
+        "local": "name: !node edge\ndns: !profile\n  enable: !flag true\ntargets: !group\n  - !node edge\n  - !node local\n",
+        "root": "!cfg\nname: !node edge\nhosts: !record {example.org: !host localhost}\n",
+        "numbers": "name: !!str 3\nint: !!int '42'\ntext: !!str 3\nbool: !!bool 'true'\nfloat: !!float 2\nnull: !!null null\n",
+        "collections": "seq: !!seq [1, 2]\nmap: !!map {one: 1}\nname: !!str edge\n",
+        "anchors": "name: &n !node base\nref: *n\nvalues: &v !list [a, b]\nitems: *v\ndns: &d !server\n  enable: true\ncopy: *d\n",
+        "order": "name: !node &n base\nagain: *n\n",
+        "uri": "name: !<tag:example.org,2026:cfg> custom\n",
+        "core": "name: !<tag:yaml.org,2002:str> 23\n",
+        "blank": "name: !node\nmissing: !!str\nblank: !blank ''\n",
+        "key": "!key name: !node demo\nlist: [!str 1, !val x]\n",
+        "literal": "name: !text |-\n  hello\n",
+        "quoted": "name: !label \"true\"\nquota: !count 42\nnone: !custom null\n",
+        "plain": "name: upstream\nvalues: [a, b]\n",
+    }
+    for label, source in documents.items():
+        for mode, args in (
+            ("read", ["."]), ("raw", [".name"]), ("quoted", ["-r=false", ".name"]),
+            ("info", [".name | tag, type, kind, style"]), ("all", [".. | tag"]),
+            ("pretty", ["-P", "."]), ("json", ["-o=json", "-I=0", "."]),
+            ("update", ['.name = "new"']),
+        ):
+            check(f"tag-{label}-{mode}", *args, data=source)
+        check(f"tag-{label}-edit", "-i", ".port = 7890", "in.yaml", original=source)
+    for label, data in {
+        "left": "a: !old {key: !one value}\nb: {key: fresh}\n",
+        "right": "a: {key: value}\nb: !new {key: !two fresh}\n",
+        "both": "a: !old {key: !one value}\nb: !new {key: !two fresh}\n",
+        "list": "a: !old [!one x, y]\nb: !new [!two z]\n",
+        "empty": "a: {}\nb: !new {key: !two fresh}\n",
+        "nested": "a: {inner: !left {port: 8}}\nb: {inner: !right {tls: true}}\n",
+    }.items():
+        for mode, suffix in (("default", ""), ("right", "c"), ("index", "d"), ("index-right", "dc"),
+                             ("existing", "?c"), ("new", "nc"), ("append", "+")):
+            check(f"tag-product-{label}-{mode}", f".a *{suffix} .b", data=data)
+    for label, expr in {
+        "local": '.name tag = "!alias"', "string": '.name tag = "!!str"', "int": '.name tag="!!int"',
+        "remove": '.name tag=""', "uri": '.name tag="abc"', "explicit": '.name tag="!!bool"',
+        "seq": '.labels tag="!array"', "profile": '. tag="!profile"', "relative": '.name tag |= . + "rule"',
+        "lookup": '.name tag="!custom" | .name | tag',
+    }.items():
+        check("tag-set-" + label, expr, data="name: 12\nlabels: [a, b]\n")
+    check("tag-edit-string", "-i", ".b = 2", "in.yaml", original="a: !!str 1\n")
+    # 固定版会把带自定义标签的 false 转成 true。转换 JSON 时保留输入的布尔值。
+    check("tag-false", "-o=json", "-I=0", ".", data="name: !str false\n")
+    check("tag-quoted-false", "-o=json", "-I=0", ".", data="name: !flag \"false\"\n")
+    for mode, args in (("read", ["."]), ("pretty", ["-P", "."]), ("edit", ['.name = "new"'])):
+        check("tag-comment-" + mode, *args, data=TAG_COMMENT)
+    # 新增下标 1 时检查是否保留该节点的内容。
+    for suffix in ("n", "dn", "+n"):
+        check("product-index-key-" + suffix, f".a *{suffix} .b",
+              data="a: {x: [{name: first}]}\nb: {x: {'0': {type: http}, '1': {name: after}}}\n")
+
+
 def check_paths(check):
     check("path-copy-parent", "with(.nodes[]; .copy = parent)", data="nodes: [{name: a}, {name: b}]\n")
     for name, expression in PATH_QUERIES.items():
@@ -1196,6 +1355,8 @@ def exercise_yq(binary):
 
         check_anchors(check)
         check_anchor_updates(check)
+        check_tags(check)
+        check_products(check)
         check_paths(check)
         check_headers(check)
         for name, expression in QUERIES.items():

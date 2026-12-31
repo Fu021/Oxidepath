@@ -20,6 +20,13 @@ impl Serialize for Node {
         match &self.kind {
             Kind::Scalar("!!null", _) => serializer.serialize_none(),
             Kind::Scalar("!!bool", _) => serializer.serialize_bool(self.truthy()),
+            Kind::Scalar("!!float", _) if self.explicit_tag() == Some("!!float") => {
+                let value = self
+                    .number()
+                    .and_then(|n| n.as_f64())
+                    .ok_or_else(|| serde::ser::Error::custom("invalid JSON number"))?;
+                serializer.serialize_f64(value)
+            }
             Kind::Scalar("!!int" | "!!float", _) => self
                 .number()
                 .ok_or_else(|| serde::ser::Error::custom("invalid JSON number"))?
@@ -79,7 +86,9 @@ fn scalar(node: &Node, pretty: bool, flow: bool) -> String {
     if flow && text.contains([',', '[', ']', '{', '}']) && !text.chars().any(char::is_control) {
         return format!("'{}'", text.replace(char::from(39), "''"));
     }
-    if node.tag() != "!!str" {
+    if node.tag() != "!!str"
+        || tag(node, pretty).is_some() && (node.style == Style::Plain || pretty && text.is_empty())
+    {
         return text.into();
     }
     if text.is_empty()
@@ -106,15 +115,46 @@ fn alias(node: &Node) -> Option<&str> {
     node.notes.as_ref()?.alias.as_deref()
 }
 
-fn inline_anchor(output: &mut String, node: &Node) {
-    if let Some(anchor) = node.anchor()
-        && node.alias().is_none()
-    {
+fn tag(node: &Node, pretty: bool) -> Option<&str> {
+    node.explicit_tag()
+        .filter(|tag| !pretty || !tag.starts_with("!!"))
+}
+
+// An anchor precedes the tag on both block and flow nodes. A tag directive
+// may no longer be present in the selected output, so print the resolved URI.
+fn prefix(output: &mut String, node: &Node, pretty: bool, block: bool) {
+    if node.alias().is_some() {
+        return;
+    }
+    let start = output.len();
+    if let Some(anchor) = node.anchor() {
         output.push('&');
         output.push_str(anchor);
-        if !matches!(&node.kind, Kind::Scalar("!!null", s) if s.is_empty()) {
+    }
+    if let Some(tag) = tag(node, pretty) {
+        if output.len() != start {
             output.push(' ');
         }
+        let verbatim = !tag.starts_with('!');
+        if verbatim {
+            output.push_str("!<");
+        }
+        const ESCAPED: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+            .add(b' ')
+            .add(b'<')
+            .add(b'>')
+            .add(b'%');
+        let encoded = percent_encoding::utf8_percent_encode(tag, ESCAPED);
+        output.extend(encoded);
+        if verbatim {
+            output.push('>');
+        }
+    }
+    let empty = node.text() == Some("")
+        && (node.style == Style::Plain || pretty)
+        && (node.is_null() || tag(node, pretty).is_some());
+    if output.len() != start && !block && !empty {
+        output.push(' ');
     }
 }
 
@@ -125,11 +165,11 @@ fn flow(node: &Node, pretty: bool, indent: usize, depth: usize) -> String {
     let mut output = String::new();
     let mut item = |key: Option<&Node>, value: &Node, last: bool| {
         if let Some(key) = key {
-            inline_anchor(&mut output, key);
+            prefix(&mut output, key, pretty, false);
             output.push_str(&flow(key, pretty, indent, depth + 1));
             output.push_str(": ");
         }
-        inline_anchor(&mut output, value);
+        prefix(&mut output, value, pretty, false);
         output.push_str(&flow(value, pretty, indent, depth + 1));
         if !last {
             output.push(',');
@@ -205,9 +245,11 @@ impl Yaml {
     }
 
     // parent is a map key or a sequence dash, already written.
-    fn node(&mut self, node: &Node, depth: usize, parent: Option<char>) {
+    fn node(&mut self, node: &Node, depth: usize, parent: Option<char>, key_comment: Option<&str>) {
         let mut same_line = parent == Some('-');
         let block = self.block(node);
+        let annotated =
+            node.alias().is_none() && (node.anchor().is_some() || tag(node, self.pretty).is_some());
         let scalar_value = parent == Some(':') && node.text().is_some();
         let tagged_sequence = block && matches!(node.kind, Kind::Seq(_)) && node.tag() != "!!seq";
         if let Some(info) = &node.notes
@@ -220,13 +262,9 @@ impl Yaml {
             }
             self.comments(&info.head, depth);
         } else if parent.is_some() {
-            if block
-                && !same_line
-                && !tagged_sequence
-                && node.notes.as_ref().is_none_or(|n| n.anchor.is_none())
-            {
+            if block && !same_line && !tagged_sequence && !annotated {
                 self.line(node);
-            } else if node.anchor().is_some()
+            } else if annotated
                 || node.alias().is_some()
                 || !matches!(&node.kind, Kind::Scalar("!!null",s) if s.is_empty())
             {
@@ -239,16 +277,17 @@ impl Yaml {
             self.out.push('\n');
             same_line = false;
         }
-        if let Some(anchor) = node.notes.as_ref().and_then(|n| n.anchor.as_ref()) {
+        if annotated {
             if self.out.ends_with('\n') {
                 self.out.push_str(&padding);
             }
+            prefix(&mut self.out, node, self.pretty, block);
             if block {
-                self.out.push('&');
-                self.out.push_str(anchor);
+                if let Some(comment) = key_comment {
+                    self.out.push(' ');
+                    self.out.push_str(comment);
+                }
                 self.out.push('\n');
-            } else {
-                inline_anchor(&mut self.out, node);
             }
             same_line = false;
         }
@@ -259,7 +298,8 @@ impl Yaml {
             if let Some(alias) = alias(node) {
                 self.out.push_str(alias);
             } else if let Some(text) = node.text() {
-                if (text.contains('\n') || matches!(node.style, Style::Literal | Style::Folded))
+                if (text.contains('\n')
+                    || !self.pretty && matches!(node.style, Style::Literal | Style::Folded))
                     && node.tag() == "!!str"
                 {
                     let folded = node.style == Style::Folded && !text.contains('\n');
@@ -301,25 +341,33 @@ impl Yaml {
                             self.out.push_str(&padding);
                         }
                         same_line = false;
-                        inline_anchor(&mut self.out, k);
+                        prefix(&mut self.out, k, self.pretty, false);
                         if let Some(alias) = k.alias() {
                             self.out.push_str(alias);
                         } else {
                             self.out.push_str(&scalar(k, self.pretty, false));
                         }
                         self.out.push(':');
-                        if let Some(comment) = k.notes.as_ref().and_then(|info| info.line.as_ref())
+                        let comment = k.notes.as_ref().and_then(|info| info.line.as_deref());
+                        if let Some(comment) = comment
+                            && !(self.block(v)
+                                && (v.anchor().is_some() || tag(v, self.pretty).is_some()))
                         {
                             self.out.push(' ');
                             self.out.push_str(comment);
                             if !self.block(v) {
                                 self.out.push('\n');
-                                self.node(v, depth + self.indent, None);
+                                self.node(v, depth + self.indent, None, None);
                                 continue;
                             }
                         }
                         let compact = self.compact && matches!(v.kind, Kind::Seq(_));
-                        self.node(v, depth + if compact { 0 } else { self.indent }, Some(':'));
+                        self.node(
+                            v,
+                            depth + if compact { 0 } else { self.indent },
+                            Some(':'),
+                            comment,
+                        );
                         if index + 1 < entries.len()
                             && v.text().is_some()
                             && v.notes.as_deref().is_some_and(|n| !n.foot.is_empty())
@@ -335,7 +383,7 @@ impl Yaml {
                         }
                         same_line = false;
                         self.out.push('-');
-                        self.node(v, depth + 2, Some('-'));
+                        self.node(v, depth + 2, Some('-'), None);
                     }
                 }
                 _ => unreachable!(),
@@ -422,7 +470,7 @@ pub(super) fn encode(
     }
     let mut writer = Yaml::new(options);
     writer.indent = indent.clamp(2, 9);
-    writer.node(node, 0, None);
+    writer.node(node, 0, None, None);
     Ok(Node::string(writer.out))
 }
 
@@ -488,7 +536,7 @@ pub(super) fn render(
             }
             Format::Yaml => {
                 let mut writer = Yaml::new(options);
-                writer.node(node, 0, None);
+                writer.node(node, 0, None, None);
                 if options.nul {
                     writer.out.pop();
                     writer.out.push(end);

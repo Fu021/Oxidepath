@@ -102,7 +102,7 @@ struct EnvOptions {
 impl EnvOptions {
     fn apply(&mut self, expr: &Expr) -> Result<()> {
         match expr {
-            Expr::Binary(",", a, b) => {
+            Expr::Binary(op, a, b) if op == "," => {
                 self.apply(a)?;
                 self.apply(b)?;
             }

@@ -61,10 +61,10 @@ pub(super) fn front_matter(text: &str) -> &str {
 pub(super) fn source(
     text: &str,
     format: Format,
-    writing: bool,
+    reject_tags: bool,
     preprocess: bool,
 ) -> Result<Parsed> {
-    let mut docs = parse(text, format, writing)?;
+    let mut docs = parse(text, format, reject_tags)?;
     if format != Format::Yaml {
         return Ok(docs);
     }
@@ -112,11 +112,15 @@ pub(super) fn source(
     Ok(docs)
 }
 
-pub(super) fn documents(text: &str, format: Format, writing: bool) -> Result<Vec<(Node, bool)>> {
-    parse(text, format, writing)?.complete()
+pub(super) fn documents(
+    text: &str,
+    format: Format,
+    reject_tags: bool,
+) -> Result<Vec<(Node, bool)>> {
+    parse(text, format, reject_tags)?.complete()
 }
 
-fn parse(text: &str, format: Format, writing: bool) -> Result<Parsed> {
+fn parse(text: &str, format: Format, reject_tags: bool) -> Result<Parsed> {
     if text.len() > super::MAX_BYTES {
         return Err("input is too large".into());
     }
@@ -150,7 +154,7 @@ fn parse(text: &str, format: Format, writing: bool) -> Result<Parsed> {
         }
     } else {
         crate::config::yaml::with_alias_keys(text, |text, split| {
-            yaml_documents(text, writing, split)
+            yaml_documents(text, reject_tags, split)
         })?
     };
     let mut budget = Budget::default();
@@ -221,6 +225,7 @@ impl<'de> serde::Deserialize<'de> for Node {
 
 #[derive(Default)]
 struct Collection {
+    explicit_tag: Option<String>,
     nodes: Vec<Node>,
     flow: bool,
     column: usize,
@@ -228,7 +233,7 @@ struct Collection {
     anchor: usize,
 }
 
-fn yaml_documents(text: &str, writing: bool, split: &mut Option<usize>) -> Result<Parsed> {
+fn yaml_documents(text: &str, reject_tags: bool, split: &mut Option<usize>) -> Result<Parsed> {
     let mut trailing_error = None;
     let mut stack = Vec::new();
     let mut current = Collection::default();
@@ -254,13 +259,21 @@ fn yaml_documents(text: &str, writing: bool, split: &mut Option<usize>) -> Resul
         })?;
         let anchor = event.anchor_id().unwrap_or_default();
         let closing = matches!(event, Event::SequenceEnd | Event::MappingEnd);
-        if writing && event.tag().is_some() {
+        if reject_tags && event.tag().is_some() {
             return Err("cannot safely edit explicit YAML tags in place".into());
         }
         if anchor != 0 && !matches!(event, Event::Alias(_)) {
             has_anchors = true;
             labels.insert(anchor, names.next().ok_or("missing anchor")?);
         }
+        let mut explicit_tag = event.tag().map(|tag| {
+            let uri = format!("{}{}", tag.handle(), tag.suffix());
+            if let Some(core) = uri.strip_prefix("tag:yaml.org,2002:") {
+                format!("!!{core}")
+            } else {
+                uri
+            }
+        });
         let (mut node, anchor) = match event {
             Event::StreamStart | Event::StreamEnd => continue,
             Event::DocumentStart(marked, _) => {
@@ -327,6 +340,7 @@ fn yaml_documents(text: &str, writing: bool, split: &mut Option<usize>) -> Resul
                     return Err("document is too deeply nested".into());
                 }
                 let next = Collection {
+                    explicit_tag,
                     nodes: Vec::new(),
                     flow: style == StructureStyle::Flow,
                     column: span.start.col(),
@@ -345,7 +359,10 @@ fn yaml_documents(text: &str, writing: bool, split: &mut Option<usize>) -> Resul
                     let mut items = block.nodes.into_iter();
                     let mut entries = Vec::new();
                     while let Some(mut key) = items.next() {
-                        if key.text() == Some("<<") && key.style == Style::Plain {
+                        if key.text() == Some("<<")
+                            && key.style == Style::Plain
+                            && key.explicit_tag().is_none()
+                        {
                             key.kind = super::node::Kind::Scalar("!!merge", "<<".into());
                         }
                         let value = items.next().ok_or("missing map value")?;
@@ -369,9 +386,10 @@ fn yaml_documents(text: &str, writing: bool, split: &mut Option<usize>) -> Resul
                         .foot
                         .extend(head.drain(..count).map(|(_, comment)| comment));
                 }
+                explicit_tag = block.explicit_tag;
                 (result, block.anchor)
             }
-            Event::Scalar(text, style, _, tag) => {
+            Event::Scalar(text, style, _, _) => {
                 let mut result = match style {
                     ScalarStyle::Plain if span.start.index() == span.end.index() => {
                         Node::scalar("!!null", "")
@@ -386,13 +404,13 @@ fn yaml_documents(text: &str, writing: bool, split: &mut Option<usize>) -> Resul
                     ScalarStyle::Literal => Style::Literal,
                     ScalarStyle::Folded => Style::Folded,
                 };
-                if tag.is_some_and(|tag| tag.suffix() == "str") {
-                    result = Node::string(result.text().unwrap());
-                }
                 (result, anchor)
             }
             _ => return Err("unsupported YAML event".into()),
         };
+        if let Some(tag) = explicit_tag {
+            node.annotate(tag, true);
+        }
         if !closing && !head.is_empty() {
             node.notes_mut()
                 .head
