@@ -22,6 +22,8 @@
 | Oxidepath | [5cfd4d8](https://github.com/Fu021/Oxidepath/actions/runs/53022082495) | `adc4b221b9088b408a3dd9a91043143aeda1595a0b5637c66065d5214748fdd4` |
 | Oxidepath | [f5d14db](https://github.com/Fu021/Oxidepath/actions/runs/53026522527) | `7e6dc0fab4d09635c67bd24725c1468fdaea1d8999d184dd216b7f635a0954d4` |
 | Oxidepath | [6a86522](https://github.com/Fu021/Oxidepath/actions/runs/53037964041) | `91c190bb26c879cc61f1585c9a20ac18fd56ba7e4a2b691bf6c1a7329dc0bdcf` |
+| Oxidepath | [2e7da51](https://github.com/Fu021/Oxidepath/actions/runs/53045285828) | `69f78587f320f0818fbd10558ebae3ac573524683de67b44f6f55f3a534d53ca` |
+| Oxidepath | [819ccee](https://github.com/Fu021/Oxidepath/actions/runs/53047773228) | `9ce5656eac1654b8b17c1f74e9ec184863c12f82011bd675edcf292298a39a19` |
 
 ## Naive 与 Sudoku v2
 
@@ -495,3 +497,66 @@ python3 -B benchmarks/bench_tunnel.py "mihomo=$mihomo" "d5601d5=$before" "f5d14d
 | 保留卸载 | f5d14db | 15.59 / 1.97 | 26.8 / 29.1 / 28.4 | 46.5 |
 
 逐包和保留卸载的下载配对比值几何均值分别为原版 Oxidepath 的 95.2% 和 96.5%，三轮中各有两轮、一轮较快。单向诊断包观察到的收益没有稳定复现。保留卸载时 `f5d14db` 三轮上传分别为 1.97、2.53、1.52 Mbit/s，均低于同轮 mihomo 的 4.24、7.10、3.44 Mbit/s。
+
+## 隧道内 TCP 长连接的发送记录
+
+使用 819ccee 的 [bench_tunnel_memory.py](../../bench_tunnel_memory.py) 与锁定的 ZeroTier 对端。每个样本在新的 Linux 网络命名空间内完成，各检查点核对累计字节数和分段 SHA-256，断开前核对半关闭后的最后一次回复。内存均为 MiB。每次开头先发一个字节的标记并等到回执，`probe` 场景在写入标记时临时丢弃该命名空间的 UDP 25 ms，随后恢复。该场景要求有实际丢包，未要求特定的重传定时器。内核接收端通过 TCP_INFO 核对 SACK 协商。meow-rs 无法运行相同的 ZeroTier 配置，见[试跑](meow-tunnels.json)。
+
+```sh
+python3 -B benchmarks/bench_tunnel_memory.py "mihomo=$mihomo" "2e7da51=$before" "819ccee=$after" \
+  --mib 128 --settle 28 --rounds 2 > tmp/zt-history-verified.jsonl
+python3 -B benchmarks/bench_tunnel_memory.py --summarize tmp/zt-history-verified.jsonl
+```
+
+### 初次复现
+
+[原始记录](zt-history-base.jsonl)由脚本整理前的同一负载产生。对照 6a86522，四段各 128 MiB，等待 8 秒，一轮。
+
+| 场景 | 程序 | 负载前 | 四个检查点 | 峰值 | 回落 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| sack | mihomo | 49.7 | 63.9 / 67.4 / 69.1 / 69.3 | 71.6 | 69.3 |
+| sack | 6a86522 | 23.6 | 41.1 / 43.1 / 44.9 / 44.9 | 47.1 | 25.7 |
+| no-sack | mihomo | 50.1 | 63.8 / 63.0 / 66.6 / 68.0 | 71.3 | 68.0 |
+| no-sack | 6a86522 | 23.7 | 39.0 / 39.3 / 40.3 / 41.9 | 42.5 | 37.7 |
+| bbr3 | mihomo | 49.9 | 59.2 / 59.1 / 59.2 / 61.3 | 61.3 | 61.3 |
+| bbr3 | 6a86522 | 23.6 | 27.3 / 27.3 / 27.4 / 27.4 | 27.7 | 27.4 |
+| probe | mihomo | 49.9 | 59.8 / 59.9 / 60.1 / 60.9 | 61.9 | 60.9 |
+| probe | 6a86522 | 23.6 | 31.9 / 36.1 / 39.8 / 43.6 | 43.6 | 28.7 |
+
+无丢包时，BBRv3 的四个读数接近。触发重传后，6a86522 的 RSS 在后面三段又增加了 11.7 MiB。回落时 TCP 连接已关闭，单看回落值容易漏掉仍在使用的长连接。
+
+### 同版 CUBIC 的修复前后对照
+
+[两轮记录](zt-history-verified.jsonl)包含 24 条各传输 512 MiB 的连接。2e7da51 与 819ccee 使用相同的 CUBIC 实现。后者仅改变发送记录的管理并增加测试。每轮先后顺序轮换，断开后等待 28 秒。表中各列为两轮中位数。
+
+| 场景 | 程序 | 负载前 | 四个检查点 | 峰值 | 回落 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| sack | mihomo | 49.9 | 63.3 / 64.1 / 64.8 / 63.5 | 65.5 | 63.4 |
+| sack | 2e7da51 | 24.1 | 35.7 / 37.2 / 37.2 / 37.2 | 38.8 | 25.6 |
+| sack | 819ccee | 24.0 | 35.2 / 35.2 / 35.8 / 35.8 | 38.5 | 25.2 |
+| no-sack | mihomo | 49.7 | 61.8 / 62.8 / 61.5 / 62.8 | 67.5 | 61.4 |
+| no-sack | 2e7da51 | 24.1 | 36.4 / 38.2 / 39.7 / 41.2 | 42.0 | 25.4 |
+| no-sack | 819ccee | 23.9 | 37.9 / 37.9 / 38.5 / 38.7 | 39.6 | 25.4 |
+| bbr3 | mihomo | 49.8 | 60.6 / 61.2 / 61.6 / 60.5 | 62.8 | 60.5 |
+| bbr3 | 2e7da51 | 24.1 | 27.6 / 28.2 / 28.3 / 28.2 | 29.0 | 25.1 |
+| bbr3 | 819ccee | 23.9 | 27.2 / 27.7 / 27.6 / 28.2 | 28.5 | 24.9 |
+| probe | mihomo | 50.4 | 59.3 / 61.2 / 60.5 / 60.5 | 63.8 | 60.5 |
+| probe | 2e7da51 | 24.1 | 31.6 / 35.2 / 39.0 / 42.9 | 42.9 | 25.1 |
+| probe | 819ccee | 23.9 | 27.4 / 27.9 / 28.1 / 28.1 | 28.9 | 24.9 |
+
+两轮中，同组的三个程序在 `probe` 中均各丢 1 包。到第四个检查点时，BBRv3 重传组从 42.9 降到 28.1 MiB，基本等于修复后无丢包时的 28.2 MiB。未协商 SACK 的连接从 41.2 降到 38.7 MiB。对应的单元测试发送并确认 1,024 段后直接检查队列，覆盖未协商 SACK、尾包重传和 MTU 变小三种情况。
+
+### 同一条连接上传 2 GiB
+
+[原始数据](zt-history-long.jsonl)使用同一组二进制和 `--modes no-sack,probe --mib 512 --settle 28`，各一轮。每 512 MiB 校验一次，四段总计 2 GiB。
+
+| 场景 | 程序 | 负载前 | 四个检查点 | 峰值 | 回落 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| no-sack | mihomo | 50.2 | 66.0 / 66.6 / 68.3 / 65.4 | 71.1 | 65.4 |
+| no-sack | 2e7da51 | 24.1 | 39.2 / 45.1 / 56.7 / 70.6 | 72.9 | 26.1 |
+| no-sack | 819ccee | 23.9 | 35.5 / 31.1 / 32.9 / 34.1 | 37.2 | 25.5 |
+| probe | mihomo | 49.9 | 61.4 / 61.5 / 61.0 / 61.1 | 63.8 | 61.1 |
+| probe | 2e7da51 | 24.1 | 42.3 / 57.2 / 72.0 / 86.9 | 86.9 | 25.2 |
+| probe | 819ccee | 24.0 | 27.9 / 27.9 / 28.0 / 28.0 | 28.2 | 25.1 |
+
+旧版在未协商 SACK 时由首个检查点的 39.2 增至 70.6 MiB，修复版由 35.5 变为 34.1 MiB。BBRv3 触发重传后旧版由 42.3 增至 86.9 MiB，修复版四个读数均在 27.9 至 28.0 MiB 之间。两组均已消除本次复现的持续增长。这里只测了 ZeroTier 内的 TCP 和一次受控丢包，不能外推到所有隧道的所有报文序列。
