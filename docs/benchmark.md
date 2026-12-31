@@ -877,6 +877,15 @@ python3 -B benchmarks/bench_tunnel.py --summarize tunnel.jsonl --require-direct
 
 用 `--netem-seed 20261231` 可让同一轮的各个程序从相同的伪随机序列开始丢包。需要内核和 `tc` 都支持 [netem 的 seed 参数](https://man7.org/linux/man-pages/man8/tc-netem.8.html)与 JSON 查询。每次下载、上传开始前分别重设实验队列并读回种子，避免预热或下载时的包数影响下一次传输。每轮预留四个连续种子，Tailscale 的两条单向队列各用一个，ZeroTier 的共享队列每次使用首个。未指定时仍按系统默认行为测试。汇总时核对每轮的 `netem_seeds`。控制报文、批量分段和发送速率会改变哪一个数据报命中丢包位置，仍需结合实际丢包计数比较多轮结果。
 
+`bench_tunnel_memory.py` 单独检查 ZeroTier 内的长连接。需要与上面相同的 ZeroTier 环境。每次用 `unshare -rnm` 建立新命名空间，核对它与父进程不同且只有回环接口后才设置该空间内的 `tcp_sack`。在内核接收端用 `TCP_INFO` 读取协商结果。`sack` 与 `no-sack` 使用 CUBIC，`bbr3` 与 `probe` 使用 BBRv3 和 SACK。`probe` 在发送开头的单字节标记时丢弃该空间内的 UDP 25 毫秒，要求有实际丢包且标记得到应答。四次写入共用一条连接，各自校验 SHA-256，最后半关闭并核对对端的收讫消息。每次传输后读取 RSS，峰值取所有检查点 RSS 和 VmHWM 的最大读数，回落从断开后开始计时。多轮轮换起始程序，汇总表按列取中位数。
+
+```sh
+"$HOME/.local/bin/build-queue" --exclusive python3 -B benchmarks/bench_tunnel_memory.py \
+    mihomo=/path/to/mihomo previous=/path/to/previous candidate=target/release/oxidepath \
+    --mib 128 --settle 28 --rounds 2 > tmp/history.jsonl
+python3 -B benchmarks/bench_tunnel_memory.py --summarize tmp/history.jsonl
+```
+
 2026-12-29 在四核 ARM64 主机上测量，各取三轮中位数。每格为下载 / 上传（Mbit/s）/ 峰值 RSS（MiB）。前四行每个方向 8 秒，后两行 20 秒。[原始数据](../benchmarks/results/2026-12-29-linux-aarch64-alpha13/)
 
 | 隧道 | 往返时延 | 每向丢包 | mihomo | alpha.12 | alpha.13 |

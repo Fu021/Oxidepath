@@ -91,6 +91,12 @@ impl Control {
         }
     }
 
+    pub(super) fn on_replaced(&mut self, packet: u64) {
+        if let Self::Bbr3(bbr) = self {
+            bbr.forget(packet);
+        }
+    }
+
     pub(super) fn on_settled(&mut self, settled: &Settled) {
         match self {
             Self::Window(window) => window.on_acked(settled),

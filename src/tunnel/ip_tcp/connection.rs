@@ -1113,11 +1113,13 @@ impl Connection {
                 sent.lost = false;
                 self.lost.remove(&sent.start);
                 self.in_flight += sent.size();
-                self.order.push_back(Transmission {
-                    packet: sent.packet,
-                    start: sent.start,
-                    at: sent.at,
-                });
+                if self.selective {
+                    self.order.push_back(Transmission {
+                        packet: sent.packet,
+                        start: sent.start,
+                        at: sent.at,
+                    });
+                }
             }
         }
         self.order
@@ -1524,6 +1526,9 @@ impl Connection {
     fn retransmit(&mut self, index: usize, now: Instant) -> Vec<u8> {
         let mss = self.mss as u32;
         let sent = &mut self.sent[index];
+        // A tail probe or PMTU change replaces the transmission without
+        // reporting congestion. No future ACK will name the old packet.
+        self.control.on_replaced(sent.packet);
         if sent.length > mss {
             // The path became narrower since this was first sent.
             let rest = Sent {
@@ -1559,11 +1564,15 @@ impl Connection {
         sent.at = now;
         sent.lost = false;
         let (start, length, fin, size) = (sent.start, sent.length, sent.fin, sent.size());
-        self.order.push_back(Transmission {
-            packet: number,
-            start,
-            at: now,
-        });
+        // Only RACK consumes this queue. Without SACK we use NewReno
+        // and process cumulative acknowledgements directly from sent.
+        if self.selective {
+            self.order.push_back(Transmission {
+                packet: number,
+                start,
+                at: now,
+            });
+        }
         self.in_flight += size;
         self.control.on_sent(now, number, size, self.in_flight);
         let mut flags = ACK;
@@ -1605,3 +1614,6 @@ impl Connection {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -217,6 +217,18 @@ impl Bbr3 {
         }));
     }
 
+    // Losing or replacing a packet can happen before a retransmission.
+    // Removing an already settled sample is safe and must not count it
+    // as another loss or delivery.
+    pub(super) fn forget(&mut self, number: u64) {
+        self.take(number);
+    }
+
+    #[cfg(test)]
+    pub(super) fn history_len(&self) -> usize {
+        self.packets.len()
+    }
+
     fn take(&mut self, number: u64) -> Option<Packet> {
         let index = number.checked_sub(self.first_packet)?;
         let packet = self.packets.get_mut(index as usize)?.take();
