@@ -135,7 +135,7 @@ class RecordingTests(unittest.TestCase):
         [raw] = golden["leniency-share-76"]
         for key, name in (("leniency-share-01", "ss-legacy"), ("leniency-share-77", "ss-legacy-padded")):
             with self.subTest(key=key):
-                self.assertEqual(golden[key], [])
+                self.assertEqual(golden[key], [raw | {"name": name}])
                 self.assertTrue(same_value(candidate[key], [raw | {"name": name}]))
 
     def test_final_comparison_also_checks_types_and_unplanned_groups(self):

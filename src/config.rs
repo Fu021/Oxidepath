@@ -218,7 +218,7 @@ fn configure_quic((gso, ecn): (bool, bool)) {
     }
 }
 
-pub(crate) const DEFAULT_USER_AGENT: &str = "clash.meta/v1.19.35";
+pub(crate) const DEFAULT_USER_AGENT: &str = "clash.meta/v1.19.36";
 
 /// A boolean where null reads as `false`.
 /// Like mihomo, does without IPv6 in the TUN and in fake-ip if no interface has a public address.

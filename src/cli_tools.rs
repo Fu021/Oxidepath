@@ -7,7 +7,7 @@ use base64::{
 use curve25519_dalek::{EdwardsPoint, Scalar, montgomery::MontgomeryPoint};
 use ml_kem::{KeyExport, MlKem768, kem::Kem};
 
-const USAGE: &str = "Using: generate uuid/ss-password/reality-keypair/wg-keypair/ech-keypair/vless-mlkem768/vless-x25519/sudoku-keypair";
+const USAGE: &str = "Using: generate uuid/ss-password/reality-keypair/wg-keypair/ech-keypair/vless-mlkem768/vless-x25519/sudoku-keypair/sudoku-v2-keypair/sudoku-v2-user";
 
 /// Runs `generate` with the arguments after the subcommand and returns the
 /// exit status. Misuse ends like a Go panic: a message on stderr and status 2.
@@ -212,6 +212,30 @@ fn run(args: &[String]) -> Result<String, String> {
                 hex(r.as_bytes()),
                 hex(k.as_bytes()),
                 hex(public.as_bytes())
+            )
+        }
+        "sudoku-v2-keypair" | "sudoku-v2-user" => {
+            use sha2::{Digest, Sha256};
+
+            let private = random();
+            let public = x25519_public(private);
+            let secret = URL_SAFE_NO_PAD.encode(private);
+            let (label, value, server, client) = if command == "sudoku-v2-user" {
+                // The credential includes the UID derived from the original, unclamped bytes.
+                let mut credential = [0; 40];
+                credential[..8].copy_from_slice(&Sha256::digest(private)[..8]);
+                credential[8..].copy_from_slice(&public);
+                let value = URL_SAFE_NO_PAD.encode(credential);
+                let users = format!("users: [{{key: \"{value}\"}}]");
+                ("Credential", value, users, format!("key: \"{secret}\""))
+            } else {
+                let value = URL_SAFE_NO_PAD.encode(public);
+                let client = format!("server-key: \"{value}\"");
+                ("PublicKey", value, format!("key: \"{secret}\""), client)
+            };
+            format!(
+                "PrivateKey: {secret}\n{label}: {value}\n-----------------------\n      Lazy-Config      \n-----------------------\n\
+                 [Server] {server}\n[Client] {client}\n"
             )
         }
         // mihomo prints nothing for other names.

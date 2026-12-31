@@ -58,6 +58,7 @@ def exercise_named_listeners(binary, running_service, check_config, socks_addres
         ("invalid-address", [listeners[0] | {"listen": "localhost"}]),
         ("invalid-port", [listeners[0] | {"port": "invalid"}]),
         ("wrapped-port", [listeners[0] | {"port": "65536"}]),
+        ("numeric-overflow", [listeners[0] | {"port": 65536}]),
     ):
         results[f"named-listener-{name}"] = check_config(
             binary, common + f"listeners: {json.dumps(invalid)}\n",

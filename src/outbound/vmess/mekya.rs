@@ -155,7 +155,7 @@ impl Client {
             kcp: Arc::new(opts.kcp),
             pool_size: opts.h2_pool_size.clamp(1, 16) as usize,
             delay: Duration::from_millis(opts.max_write_delay.max(0) as u64),
-            // 固定版缺省时间隔为零，会不停发出空请求。上游随后改为缺省 200 毫秒（#3678）。
+            // 与固定版一样，省略时使用 200 毫秒，避免不停发出空请求。
             poll: Duration::from_millis(match opts.polling_interval_initial {
                 ..=0 => 200,
                 interval => interval as u64,

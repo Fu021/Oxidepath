@@ -210,8 +210,7 @@ fn convert_link(
     ports: Option<&str>,
 ) -> Option<Map<String, Value>> {
     if scheme == "ss" && parsed.port().is_empty() {
-        // The reference decodes the legacy whole-link form with unpadded standard Base64 only and
-        // drops links that are padded or URL-safe (#3649).
+        // The legacy whole-link form also accepts padded and URL-safe Base64.
         let decoded = decode_bytes(&parsed.host, true)?;
         parsed = Url::parse(&format!("ss://{}", String::from_utf8_lossy(&decoded)))?;
     }
@@ -633,7 +632,6 @@ fn parse_trojan(url: &Url, node: &mut Map<String, Value>) {
         "ws" | "httpupgrade" => {
             node.insert("network".into(), "ws".into());
             let mut headers = json!({"User-Agent": disguise::user_agent()});
-            // 固定版忽略 `host`，经 CDN 的节点会用错虚拟主机（#3674）。
             let host = query("host");
             if !host.is_empty() {
                 headers["Host"] = host.into_owned().into();

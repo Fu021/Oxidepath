@@ -47,8 +47,10 @@ pub(crate) struct SudokuOptions {
     port: i64,
     key: String,
     aead_method: String,
-    padding_min: Option<i64>,
-    padding_max: Option<i64>,
+    padding_rate: f64,
+    server_key: String,
+    udp_mode: String,
+    conns: i64,
     table_type: String,
     enable_pure_downlink: Option<bool>,
     http_mask: Option<bool>,
@@ -124,8 +126,16 @@ impl Sudoku {
         if options.key.is_empty() {
             return Err(invalid("key is required"));
         }
+        if !options.server_key.is_empty() {
+            return Err(invalid("sudoku v2 is not supported"));
+        }
+        if !options.udp_mode.is_empty() || options.conns != 0 {
+            return Err(invalid(
+                "udp-mode and conns are for sudoku v2, which takes server-key",
+            ));
+        }
         table::normalize_table_type(&options.table_type)?;
-        let padding = (options.padding_min, options.padding_max);
+        let padding = sudoku::padding(options.padding_rate)?;
         let mut mask_enabled = options.http_mask.unwrap_or(true);
         let mut mode = if options.http_mask_mode.is_empty() {
             "legacy".to_owned()
@@ -164,7 +174,6 @@ impl Sudoku {
         )
         .map_err(|error| invalid(format!("build table(s) failed: {error}")))?;
         let aead = Aead::parse(&options.aead_method)?;
-        let padding = sudoku::padding(padding.0, padding.1)?;
         let tunnel = match mode.trim().to_ascii_lowercase().as_str() {
             "" | "legacy" => false,
             "stream" | "poll" | "auto" | "ws" => true,

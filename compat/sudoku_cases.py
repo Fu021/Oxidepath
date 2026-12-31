@@ -35,10 +35,10 @@ WORKING = (
      {"aead-method": "aes-128-gcm", "table-type": "prefer_ascii", "enable-pure-downlink": False}),
     ("directional-custom", {
         "aead-method": "none", "table-type": "up_ascii_down_entropy", "custom-table": "xpxvvpvv",
-        "padding-min": 0, "padding-max": 0, "http-mask": False,
+        "padding-rate": 0.25, "http-mask": False,
     }, {
         "aead-method": "none", "table-type": "up_ascii_down_entropy", "custom-table": "xpxvvpvv",
-        "padding-min": 0, "padding-max": 0, "disable-http-mask": True,
+        "padding-rate": 0.25, "disable-http-mask": True,
     }),
     ("rotation", {"table-type": "up_entropy_down_ascii", "custom-tables": ["xpxvvpvv", "vxpvxvvp"]},
      {"table-type": "up_entropy_down_ascii", "custom-tables": ["xpxvvpvv", "vxpvxvvp"]}),
@@ -301,6 +301,9 @@ def exercise_sudoku(binary, reference, running_service, check_config, socks_addr
         ("default", {}), ("ed25519", {"key": SPLIT_KEY}), ("missing-key", {"key": ""}), ("port-zero", {"port": 0}),
         ("aead-invalid", {"aead-method": "aes-256-gcm"}), ("padding-order", {"padding-min": 50, "padding-max": 20}),
         ("padding-range", {"padding-min": 101}), ("padding-max-only", {"padding-max": 5}),
+        ("rate-negative", {"padding-rate": -0.01}), ("rate-too-large", {"padding-rate": 1.01}),
+        ("rate-max", {"padding-rate": 1}), ("rate-string", {"padding-rate": "0.125"}),
+        ("v1-udp-mode", {"udp-mode": "force"}), ("v1-conns", {"conns": 2}),
         ("table-type-invalid", {"table-type": "ascii_only"}), ("custom-table-invalid", {"custom-table": "xxpp"}),
         ("custom-tables-invalid", {"custom-tables": ["xpxvvpvv", "xxxxvvvv"]}),
         ("mask-mode-invalid", {"http-mask-mode": "quic"}), ("mask-mode-stream", {"http-mask-mode": "stream"}),
@@ -312,6 +315,7 @@ def exercise_sudoku(binary, reference, running_service, check_config, socks_addr
     for label, options in (
         ("default", {}), ("missing-key", {"key": ""}), ("table-type-invalid", {"table-type": "ascii_only"}),
         ("aead-invalid", {"aead-method": "aes-256-gcm"}), ("fallback", {"fallback": f"{LOOPBACK}:80"}),
+        ("v1-udp-mode", {"udp-mode": "force"}),
         ("nested-mask", {"httpmask": {"disable": True, "mode": "legacy", "path-root": "edge"}}),
     ):
         config = {"listeners": [listener("Check", 443, **options)]}

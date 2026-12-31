@@ -136,7 +136,7 @@ def exercise(binary, reference):
                     or actual["process"] not in (owners if shared else {None})):
                 failed.append(name)
     results["ipv4-mapped"] = mapped_client(binary)
-    if not reference and results["ipv4-mapped"] != "client":
+    if results["ipv4-mapped"] != "client":
         failed.append("ipv4-mapped")
     print(json.dumps({"reference": reference, "results": results, "failed": failed}, sort_keys=True))
     return bool(failed)

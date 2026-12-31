@@ -1,6 +1,7 @@
 """Command-line tools: `generate` keys and secrets, flag parsing and post-up/post-down scripts."""
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -181,6 +182,22 @@ def check_generate(binary):
         "lengths": [len(split), len(public)], "canonical": r < L and k < L,
         "matches": _encode(_multiply((r + k) % L)) == public,
     }
+
+    for action in ("sudoku-v2-keypair", "sudoku-v2-user"):
+        result = run_tool(binary, "generate", action)
+        lines = result.stdout.splitlines()
+        private = lines[0].removeprefix("PrivateKey: ")
+        secret = raw_url(private)
+        public = x25519_public(secret)
+        if action == "sudoku-v2-user":
+            public = hashlib.sha256(secret).digest()[:8] + public
+        encoded = base64.urlsafe_b64encode(public).decode().rstrip("=")
+        results[f"generate-{action}"] = {
+            "exit": result.returncode,
+            "layout": result.stdout.replace(private, "<private>").replace(encoded, "<public>"),
+            "private-format": len(secret) == 32 and "=" not in private,
+            "matches": lines[1].split(": ", 1)[1] == encoded,
+        }
 
     for label, arguments in (("none", ()), ("unknown", ("unknown",))):
         result = run_tool(binary, "generate", *arguments)

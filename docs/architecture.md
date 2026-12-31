@@ -18,7 +18,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 ## 与 mihomo 的对应关系
 
-参考范围为 [mihomo v1.19.35 源码树](https://github.com/MetaCubeX/mihomo/tree/af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0)。
+参考范围为 [mihomo v1.19.36 源码树](https://github.com/MetaCubeX/mihomo/tree/d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0)。
 
 | mihomo 目录 | Oxidepath 对应模块 |
 | --- | --- |

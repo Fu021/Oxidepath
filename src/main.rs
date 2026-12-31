@@ -68,7 +68,8 @@ const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      age keygen|keygen-pq|convert|decrypt|encrypt  Manage age keys and encrypted files\n\
                      convert-ruleset <behavior> <format> <source> <target>  Convert a rule set to or from MRS\n\
                      generate <kind>  Print new keys (uuid, ss-password, reality-keypair, wg-keypair,\n\
-                     \x20                ech-keypair, vless-mlkem768, vless-x25519, sudoku-keypair)";
+                     \x20                ech-keypair, vless-mlkem768, vless-x25519, sudoku-keypair,\n\
+                     \x20                sudoku-v2-keypair, sudoku-v2-user)";
 
 #[derive(Default)]
 struct Options {

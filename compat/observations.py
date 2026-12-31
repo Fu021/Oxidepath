@@ -1,9 +1,5 @@
 """回环实测和 CI 分片回放使用相同的 JSON 比较规则。"""
 
-TROJAN_LINK = {
-    "network": "ws", "ws-opts.max-early-data": "null", "ws-opts.early-data-header-name": "null",
-    "ws-opts.v2ray-http-upgrade-fast-open": "null",
-}
 # 固定版在这些场景中有缺陷，Oxidepath 不照搬，原因见兼容性矩阵。固定版的观测值仍在 `expected.json`，
 # 这里只写候选应有的结果。
 DEVIATIONS = {
@@ -28,23 +24,6 @@ DEVIATIONS = {
     },
     # #3262：跳过解析失败的 STUN 服务器。
     "hysteria2-realm-client-unresolved-stun-tcp": True,
-    # #3649：与 share_link_url_cases 一样，接受整段 Base64 带补位的旧式 SS 链接。
-    **{
-        f"leniency-share-{index}": [{
-            "name": name, "type": "Shadowsocks", "udp": True, "uot": False, "xudp": False,
-            "tfo": False, "mptcp": False, "smux": False, "interface": "", "routing-mark": 0,
-            "dialer-proxy": "",
-        }]
-        for index, name in (("01", "ss-legacy"), ("77", "ss-legacy-padded"))
-    },
-    # #3674：Trojan 分享链接保留 `host`。
-    **{
-        f"provider-link-fields-trojan-{network}-{label}": TROJAN_LINK | {
-            "ws-opts.path": path, "ws-opts.headers.Host": host, "ws-opts.v2ray-http-upgrade": upgrade,
-        }
-        for network, upgrade in (("ws", "null"), ("httpupgrade", "true"))
-        for label, path, host in (("host", "/relay", "s.test"), ("both", "", "h.test"))
-    },
 }
 
 

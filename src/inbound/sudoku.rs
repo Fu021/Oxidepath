@@ -44,8 +44,7 @@ pub(crate) struct HttpMaskOptions {
 pub(crate) struct Options {
     pub key: String,
     pub aead_method: String,
-    pub padding_min: Option<i64>,
-    pub padding_max: Option<i64>,
+    pub padding_rate: f64,
     pub table_type: String,
     pub handshake_timeout: Option<i64>,
     pub enable_pure_downlink: Option<bool>,
@@ -93,7 +92,7 @@ impl Server {
         let mode = options.http_mask_mode.trim().to_ascii_lowercase();
         let validated = (|| {
             let aead = Aead::parse(&options.aead_method)?;
-            let padding = sudoku::padding(options.padding_min, options.padding_max)?;
+            let padding = sudoku::padding(options.padding_rate)?;
             if timeout < 0 {
                 return Err(invalid(format!(
                     "handshake-timeout must be >= 0, got {timeout}"

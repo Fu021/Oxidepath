@@ -28,7 +28,7 @@ Oxidepath is an open-source proxy core written in Rust. It reads mihomo configur
 
 - **Keep your configuration.** Proxies, proxy groups, rules, DNS, subscriptions, and the controller API follow mihomo's formats, so existing dashboards can connect to it.
 - **Use less memory.** It suits small VPSes, home routers, and always-on devices, and returns memory to the system after large numbers of connections close.
-- **Tested against the real thing.** The official mihomo `v1.19.35` binary is the reference. More than ten thousand black-box scenarios compare the two, including handshake details on the wire, connection shutdown, and camouflage fallback.
+- **Tested against the real thing.** The official mihomo `v1.19.36` binary is the reference. More than ten thousand black-box scenarios compare the two, including handshake details on the wire, connection shutdown, and camouflage fallback.
 - **Run it on its own.** It is a single executable that needs neither Go nor mihomo at runtime.
 
 ## Memory and Performance
@@ -74,7 +74,7 @@ Across 48 tests covering 12 protocols, the geometric mean of Oxidepath's through
 Main limitations today:
 
 - TUN is supported on Linux, Windows, macOS, and Android, while FreeBSD has no TUN support. TPROXY requires Linux or Android. See the [platform notes](docs/usage.md#其他平台的系统接入) for permissions and limitations.
-- Some less common protocol options and transport combinations are not covered yet.
+- Naive, Sudoku v2 forwarding, Tailscale `advertise-tags`, and the standalone `yq` command are not yet supported. Some less common protocol options and transport combinations are not covered yet.
 
 The [compatibility matrix](compat/README.md) lists tested combinations and remaining differences for each protocol. The [usage guide](docs/usage.md) shows how to configure them. Both are in Chinese.
 

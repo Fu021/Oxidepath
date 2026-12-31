@@ -96,7 +96,7 @@ YAML 按 mihomo 所用的 go-yaml v3 规则读取。只有第一个文档生效�
 
 `REJECT` 拒绝连接：TCP 握手仍会成功，随后立即断开，UDP 数据报被丢弃。`REJECT-DROP` 同样不连接目标，但让 TCP 连接保持约 60 秒无响应后再断开，可减少客户端的快速重试。期间客户端发过数据时，到期后连接完全关闭；一直空闲时只关闭下行方向，客户端再发数据才断开。两者都可作为代理组成员，被拒绝的 TCP 连接会出现在控制器的连接列表中。
 
-与 mihomo v1.19.35 相同，`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD` 及域名规则集按小写的目标域名匹配，客户端请求 `Routing.TEST` 也会命中 `DOMAIN,routing.test`。
+与 mihomo v1.19.36 相同，`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD` 及域名规则集按小写的目标域名匹配，客户端请求 `Routing.TEST` 也会命中 `DOMAIN,routing.test`。
 
 `DST-PORT`、`SRC-PORT` 和 `IN-PORT` 分别匹配目的端口、客户端源端口和入站监听端口。可用 `DST-PORT,53/8000-8100,DIRECT` 匹配多个端口和范围。`NETWORK,TCP,DIRECT` 或 `NETWORK,UDP,DIRECT` 按传输类型匹配。这些规则也可用于逻辑条件和 `classical` 规则集。
 
@@ -127,7 +127,9 @@ oxidepath -f config.yaml -post-up 'ip rule add fwmark 1 table 100' -post-down 'i
 | `generate ech-keypair <服务器名>` | ECH 配置列表和 PEM 格式的 `ECH KEYS`，可分别用于客户端 `ech-opts.config` 和服务端 `ech-key` |
 | `generate vless-mlkem768 [种子]` | VLESS 加密的 ML-KEM-768 种子与客户端公钥，以及对应的服务端和客户端配置片段 |
 | `generate vless-x25519 [私钥]` | VLESS 加密的 X25519 私钥与公钥，以及对应配置片段 |
-| `generate sudoku-keypair` | Sudoku 的私钥与公钥 |
+| `generate sudoku-keypair` | Sudoku v1 的私钥与公钥 |
+| `generate sudoku-v2-keypair` | Sudoku v2 的服务端密钥对和配置片段 |
+| `generate sudoku-v2-user` | Sudoku v2 的用户私钥、服务端凭据和配置片段 |
 
 `convert-ruleset` 的用法见[加载规则集](#加载规则集)，`age` 子命令见[加密配置和订阅](#加密配置和订阅)。`vless-mlkem768` 和 `vless-x25519` 传入已有的种子或私钥时会重新推导公钥。参数无法解码或长度错误时，程序打印 `panic:` 开头的错误并以状态 `2` 退出。
 
@@ -232,7 +234,7 @@ Hysteria、Hysteria2、TUIC 和 WireGuard 将节点的 `interface-name` 和 `rou
 
 `DIRECT`、`COMPATIBLE`、命名直连节点，以及 Shadowsocks、ShadowsocksR、Trojan、VMess、VLESS、Snell、AnyTLS、Mieru、Sudoku、TrustTunnel 和 SSH 节点的 TCP 拨号失败（例如端口拒绝连接，或带握手的协议在握手中被对端关闭）时，同样按 10 毫秒起、逐次翻倍、上限 1 秒的随机间隔重试，含首次最多 10 次，总时长不超过 5 秒。域名解析不到、地址族不可用或被回环检测拒绝时不重试。以 TCP 承载 UDP 的节点建立 UDP 会话时同样重试。HTTP CONNECT 与 SOCKS5 入站先回成功应答，重试用尽后才断开；HTTP 正向代理在此之后返回 `502`。
 
-TCP 连接经规则选中 HTTP CONNECT 或 SOCKS5 出站时，如果上游在握手完成前断开或回复无法解析，Oxidepath 会在拨号超时范围内重试，含首次拨号最多尝试 10 次。HTTP 上游返回 `200` 以外的状态也会触发重试。与 mihomo v1.19.35 相同，GOST Relay 写完中继请求即视为拨号完成，回复在首次读取时处理，拒绝或断开只结束该连接，不会重拨。与 mihomo 相同，SOCKS5 上游的方法协商版本不是 5、选择了未配置的认证方法时会重试；CONNECT 回复的版本号和状态码不做检查，拒绝回复也视为握手完成，连接在随后转发时失败。上游选择无需认证时，即使节点配置了用户名和密码也直接继续。
+TCP 连接经规则选中 HTTP CONNECT 或 SOCKS5 出站时，如果上游在握手完成前断开或回复无法解析，Oxidepath 会在拨号超时范围内重试，含首次拨号最多尝试 10 次。HTTP 上游返回 `200` 以外的状态也会触发重试。与 mihomo v1.19.36 相同，GOST Relay 写完中继请求即视为拨号完成，回复在首次读取时处理，拒绝或断开只结束该连接，不会重拨。与 mihomo 相同，SOCKS5 上游的方法协商版本不是 5、选择了未配置的认证方法时会重试；CONNECT 回复的版本号和状态码不做检查，拒绝回复也视为握手完成，连接在随后转发时失败。上游选择无需认证时，即使节点配置了用户名和密码也直接继续。
 
 HTTP CONNECT、SOCKS5 CONNECT 和 SOCKS5 UDP ASSOCIATE 的首次拨号和后续重试共用 5 秒，含重试间隔。GOST Relay 的中继回复没有单独的超时，可以随目标的首批数据一起到达。如果上游保持连接却一直不回复，该连接可能长期占用资源。UDP 关联仍受会话空闲时限约束。
 
@@ -573,7 +575,7 @@ rules:
 
 配置证书后，可用 `ech-key` 接受加密 ClientHello（ECH）。该字段填 `oxidepath generate ech-keypair <公开名称>` 输出的 `ECH KEYS` PEM，或配置目录内保存该 PEM 的文件，客户端在 `ech-opts.config` 填对应的配置列表。服务端依次尝试每个密钥解密，成功后按内层 ClientHello 的 SNI 和 ALPN 握手，并在 ServerHello 中确认接受，包括 HelloRetryRequest 之后的第二次握手。解密失败时按外层 ClientHello 继续握手，不下发重试配置，因此客户端会拒绝按公开名称完成的握手。未配置 ECH 的客户端照常连接。Trojan、VLESS、VMess、AnyTLS、TrustTunnel、Hysteria2、TUIC 以及 HTTP、SOCKS 和混合监听器均可配置此字段。与 mihomo 相同，`ech-key` 内容或文件无效时能通过 `-t` 检查，但监听器不会启动；未配置证书时忽略该字段。`ech-key` 为文件时，文件更新后的新密钥用于后续握手，内容无效时保留上一组密钥。
 
-在监听器中设置 `ws-path: /vless` 后，客户端可通过对应路径使用 WebSocket 或 HTTP Upgrade。配置证书后使用 WSS。监听器可以接收 `Sec-WebSocket-Protocol` 请求头中的 early data。与 mihomo v1.19.35 相同，VLESS、VMess 和 Trojan 监听器对缺少 `Upgrade: websocket` 的请求返回 `400 Bad Request`，`Upgrade` 头不区分大小写；路径不匹配时返回 `404 page not found`。
+在监听器中设置 `ws-path: /vless` 后，客户端可通过对应路径使用 WebSocket 或 HTTP Upgrade。配置证书后使用 WSS。监听器可以接收 `Sec-WebSocket-Protocol` 请求头中的 early data。与 mihomo v1.19.36 相同，VLESS、VMess 和 Trojan 监听器对缺少 `Upgrade: websocket` 的请求返回 `400 Bad Request`，`Upgrade` 头不区分大小写；路径不匹配时返回 `404 page not found`。
 
 设置 `grpc-service-name: GunService` 可监听 VLESS gRPC。服务名对应 `/GunService/Tun`，也可填写以 `/` 开头的完整路径。gRPC 和 WebSocket 可共用一个监听端口。监听器配置证书时，gRPC 通过 TLS 协商 HTTP/2。明文测试需设置 `allow-insecure: true`。
 
@@ -1314,7 +1316,7 @@ rules:
 
 TrustTunnel 通过 TLS 上的 HTTP/2 发送 `CONNECT`，用 `Proxy-Authorization: Basic` 携带 `username` 和 `password`。`quic: true` 改用 HTTP/3。`alpn` 默认是 `h2`，启用 QUIC 时为 `h3`，自定义列表必须包含对应协议。`udp: true` 时，全部 UDP 数据报共用一条 `_udp2` 流。连接池默认最多 8 条连接，最空闲的连接已有 5 条流时才新建，可用 `max-connections`、`min-streams` 和 `max-streams` 调整。与 mihomo 一致，客户端半关闭 TCP 时会关闭整条隧道。`health-check: true` 时，连接空闲 7 秒会发送一次 `_check`，失败的连接会被丢弃。支持节点级拨号选项和 `dialer-proxy`；HTTP/3 需经支持 UDP 的代理串联。
 
-普通 TLS 连接的 `client-fingerprint`（适用于 AnyTLS、Trojan、VMess 和 VLESS）支持 `chrome`、`chrome120`、`chrome_psk_shuffle`、`chrome_pq`、`firefox`、`firefox120`、`safari`、`safari16`、`ios`、`android`、`edge`、`360` 和 `qq`。`random` 在进程内首次使用时与 mihomo v1.19.35 一样按 6:3:1 的权重从 Chrome、Safari 和 Firefox 中选择一种，`randomized` 在进程内生成并复用一套随机化的 TLS 1.3 指纹。`chrome_psk`、`chrome_padding_psk_shuffle` 和 `chrome_pq_psk` 与 mihomo 一致通过 `-t` 配置检查，但在无客户端会话缓存时建连会失败。WebSocket 传输使用 `http/1.1` ALPN，其余传输发送自带的 `h2` 和 `http/1.1` ALPN（`android` 为纯 TLS 1.2 且省略 ALPN），实际协商使用 TLS 1.2 或 TLS 1.3；Chrome 和 Firefox 指纹可与 `ech-opts` 组合使用。两种指纹在 WebSocket 启用 ECH 时，外层 ClientHello 保留 `h2` 和 `http/1.1`，内层只提供 `http/1.1`。留空、填 `none` 或使用无法识别的名称时，客户端发送与 mihomo 相同的 Go 默认握手，这种握手没有浏览器特征，需要伪装时应设置指纹。`360` 是旧版浏览器的 TLS 1.2 指纹，只提供 CBC 和 RC4 套件，服务端须接受 ECDHE 加 AES-CBC（SHA-1，或 AES-128 加 SHA-256），新服务端可能拒绝。证书入站与 mihomo 一样默认接受 ECDHE 加 AES-CBC-SHA1。
+普通 TLS 连接的 `client-fingerprint`（适用于 AnyTLS、Trojan、VMess 和 VLESS）支持 `chrome`、`chrome120`、`chrome_psk_shuffle`、`chrome_pq`、`firefox`、`firefox120`、`safari`、`safari16`、`ios`、`android`、`edge`、`360` 和 `qq`。`random` 在进程内首次使用时与 mihomo v1.19.36 一样按 6:3:1 的权重从 Chrome、Safari 和 Firefox 中选择一种，`randomized` 在进程内生成并复用一套随机化的 TLS 1.3 指纹。`chrome_psk`、`chrome_padding_psk_shuffle` 和 `chrome_pq_psk` 与 mihomo 一致通过 `-t` 配置检查，但在无客户端会话缓存时建连会失败。WebSocket 传输使用 `http/1.1` ALPN，其余传输发送自带的 `h2` 和 `http/1.1` ALPN（`android` 为纯 TLS 1.2 且省略 ALPN），实际协商使用 TLS 1.2 或 TLS 1.3；Chrome 和 Firefox 指纹可与 `ech-opts` 组合使用。两种指纹在 WebSocket 启用 ECH 时，外层 ClientHello 保留 `h2` 和 `http/1.1`，内层只提供 `http/1.1`。留空、填 `none` 或使用无法识别的名称时，客户端发送与 mihomo 相同的 Go 默认握手，这种握手没有浏览器特征，需要伪装时应设置指纹。`360` 是旧版浏览器的 TLS 1.2 指纹，只提供 CBC 和 RC4 套件，服务端须接受 ECDHE 加 AES-CBC（SHA-1，或 AES-128 加 SHA-256），新服务端可能拒绝。证书入站与 mihomo 一样默认接受 ECDHE 加 AES-CBC-SHA1。
 
 普通 TLS 连接可启用 `ech-opts.enable: true`。在 `config` 填写 Base64 编码的 ECH 配置列表。省略 `config` 时，客户端通过 DNS HTTPS 记录查询 `sni`，也可用 `query-server-name` 指定查询名称。启用内置 DNS 时，可通过 `dns.proxy-server-nameserver` 和 `dns.proxy-server-nameserver-policy` 指定代理服务器的 DNS 上游和域名策略。未启用内置 DNS 时，Linux 使用系统 DNS 服务器。ECH 要求 TLS 1.3，可配合 `chrome`、`chrome120`、`firefox` 和 `firefox120` 指纹使用。Safari、iOS、Edge 和 QQ 指纹与 ECH 同时启用时连接会失败。`random` 能否连接取决于进程选中的指纹。
 
@@ -1374,11 +1376,13 @@ rules:
   - MATCH,REJECT
 ```
 
-`key` 可以是任意共享字符串，也可以是 Ed25519 公钥（64 位十六进制）；客户端使用对应的分割私钥或主私钥。`aead-method`、`padding-min`、`padding-max`、`table-type`、`custom-table`、`custom-tables` 和 `enable-pure-downlink` 需与客户端一致。配置多张表时，服务端会自动识别客户端选用的那张。默认接受带或不带 legacy HTTP 伪装头的客户端，`disable-http-mask: true` 时只接受不带伪装头的连接。握手失败时，若设置了 `fallback`，已读字节会按规则转发到该地址，否则直接断开。监听器能自动接受普通 TCP、复用 TCP 和 UoT 会话，每条 TCP 流按各自的目标匹配规则。`handshake-timeout` 默认 5 秒。
+`key` 可以是任意共享字符串，也可以是 Ed25519 公钥（64 位十六进制）；客户端使用对应的分割私钥或主私钥。`aead-method`、`table-type`、`custom-table`、`custom-tables` 和 `enable-pure-downlink` 需与客户端一致。配置多张表时，服务端会自动识别客户端选用的那张。默认接受带或不带 legacy HTTP 伪装头的客户端，`disable-http-mask: true` 时只接受不带伪装头的连接。握手失败时，若设置了 `fallback`，已读字节会按规则转发到该地址，否则直接断开。监听器能自动接受普通 TCP、复用 TCP 和 UoT 会话，每条 TCP 流按各自的目标匹配规则。`handshake-timeout` 默认 5 秒。
 
 入站 `http-mask-mode` 可选 `ws`、`stream` 或 `poll`。设为 `auto` 时，同一监听端口接受这三种隧道。若设置 `path-root: edge`，WebSocket 升级路径是 `/edge/ws`，HTTP 会话、上传和下行路径分别为 `/edge/session`、`/edge/api/v1/upload` 和 `/edge/stream`。反向代理需要把同一会话的所有请求送到同一个监听器，并允许分块响应。配置 `fallback` 后，被拒绝的握手或未知令牌请求会连同预读到的后续数据一起转发。使用 WSS 或 HTTPS 时，需要在监听器前终止 TLS。
 
 ## 配置 Sudoku 出站
+
+目前出入站只转发 Sudoku v1。两个 v2 密钥生成命令供配置支持该版本的其他程序使用。
 
 ```yaml
 proxies:
@@ -1395,7 +1399,7 @@ rules:
   - MATCH,DIRECT
 ```
 
-Sudoku 把每个字节编码为 4×4 数独谜题的提示，再在其上运行带重放保护的 AEAD 记录层，并通过 X25519 协商会话密钥。`aead-method` 默认 `chacha20-poly1305`，也可用 `aes-128-gcm` 或 `none`。`table-type` 默认 `prefer_entropy`；`prefer_ascii` 使线缆字节全为可打印字符，`up_ascii_down_entropy` 和 `up_entropy_down_ascii` 分别设置上下行。`custom-table` 用 8 个 `x`、`p`、`v` 字符（各 2、2、4 个）自定义高熵布局，`custom-tables` 列出多个布局供每条连接随机选用。`padding-min` 和 `padding-max` 设置填充比例（0–100，默认 10–30）。`enable-pure-downlink: false` 改用更省带宽的 packed 下行。默认先发送一个随机 HTTP/1.1 请求头作为伪装，`http-mask: false` 关闭，`path-root` 为伪装路径加一级前缀。
+Sudoku 把每个字节编码为 4×4 数独谜题的提示，再在其上运行带重放保护的 AEAD 记录层，并通过 X25519 协商会话密钥。`aead-method` 默认 `chacha20-poly1305`，也可用 `aes-128-gcm` 或 `none`。`table-type` 默认 `prefer_entropy`；`prefer_ascii` 使线缆字节全为可打印字符，`up_ascii_down_entropy` 和 `up_entropy_down_ascii` 分别设置上下行。`custom-table` 用 8 个 `x`、`p`、`v` 字符（各 2、2、4 个）自定义高熵布局，`custom-tables` 列出多个布局供每条连接随机选用。出入站各自用 `padding-rate`（0 到 1，默认 0）设置填充概率的上限。旧字段 `padding-min` 和 `padding-max` 被忽略。`enable-pure-downlink: false` 改用更省带宽的 packed 下行。默认先发送一个随机 HTTP/1.1 请求头作为伪装，`http-mask: false` 关闭，`path-root` 为伪装路径加一级前缀。
 
 设置 `multiplex: "on"` 后，同一节点的多条 TCP 流共用一条 Sudoku 连接。首次成功打开数据流后，客户端会在共享连接断开时尝试重建。UDP 关联仍单独建立 UoT 连接。使用传统 HTTP 伪装或关闭伪装时，`multiplex: "auto"` 与默认的 `"off"` 都为每条 TCP 流单独拨号。可通过 `dialer-proxy` 指定 HTTP 或 SOCKS5 前置代理。
 
@@ -1996,7 +2000,7 @@ TUIC 链接同时支持 v5（`UUID:密码`）与 v4（单个 `token`）；查询
 
 HTTP(S) 订阅可通过 `Subscription-Userinfo` 响应头上报流量和到期时间。控制器在 `GET /providers/proxies` 和 `GET /providers/proxies/{name}` 的 `subscriptionInfo` 中显示 `Upload`、`Download`、`Total` 和 `Expire`。用量按订阅名称保存，离线重启时可随已缓存的节点恢复。
 
-顶层 `global-ua` 设置 HTTP(S) 代理订阅和规则集下载的默认 `User-Agent`，省略时使用 `clash.meta/v1.19.35`，设为空字符串时省略请求头。单个订阅或规则集的 `header.User-Agent` 优先，重载后新请求使用更新后的配置。
+顶层 `global-ua` 设置 HTTP(S) 代理订阅和规则集下载的默认 `User-Agent`，省略时使用 `clash.meta/v1.19.36`，设为空字符串时省略请求头。单个订阅或规则集的 `header.User-Agent` 优先，重载后新请求使用更新后的配置。
 
 订阅可使用 `health-check` 定期探测节点，代理组可使用 `url-test` 或 `fallback`。例如：
 
@@ -2022,7 +2026,7 @@ rules:
   - MATCH,Egress
 ```
 
-健康检查使用 HTTP HEAD，`interval` 以秒计、`timeout` 以毫秒计。`lazy: true` 时，首次检查后仅在近期有流量使用该组或订阅时定期检查。`fallback` 优先选择第一个健康成员；`url-test` 依据测速结果选择，并支持 `tolerance`（毫秒，默认 0）：当前节点仍可用且延迟不超过最快节点加容差时保持不变。mihomo 对组内第一个成员不适用容差，Oxidepath 对所有成员都适用。选择结果缓存 10 秒，`GET /group/{name}/delay` 会清空缓存和固定选择。可通过 `GET /proxies/{name}/delay`、`GET /group/{name}/delay` 和订阅的 `healthcheck` 接口手动触发检查。当前已验证的范围和仍待实现的边界见[兼容性矩阵](../compat/README.md)。
+健康检查使用 HTTP HEAD，`interval` 以秒计、`timeout` 以毫秒计。`lazy: true` 时，首次检查后仅在近期有流量使用该组或订阅时定期检查。`fallback` 优先选择第一个健康成员；`url-test` 依据测速结果选择，并支持 `tolerance`（毫秒，默认 0）：当前节点仍可用且延迟不超过最快节点加容差时保持不变。mihomo 对组内第一个成员不适用容差，Oxidepath 对所有成员都适用。选择结果缓存 10 秒，`GET /group/{name}/delay` 默认清除自动组的固定选择，附加 `keep-fixed=true` 可保留。测速参数无效时原选择不变。可通过 `GET /proxies/{name}/delay`、`GET /group/{name}/delay` 和订阅的 `healthcheck` 接口手动触发检查。当前已验证的范围和仍待实现的边界见[兼容性矩阵](../compat/README.md)。
 
 同一订阅的主测速地址和各组附加的地址共用 10 个并发名额。多个组共用同一个附加地址时，匹配任意一组非空 `filter` 表达式的节点只测一次。测速时会去掉每项前后的空白并忽略空项，所有表达式都为空时检查全部节点。组内成员排序仍按原始表达式处理。新一轮检查与上一轮结束至少间隔 1 秒，期间更新订阅或手动触发整个订阅的检查都不会重复请求。需要立即查看新节点的测速结果时，可在冷却结束后调用 `GET /providers/proxies/{name}/healthcheck`。
 

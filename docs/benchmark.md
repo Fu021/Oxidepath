@@ -561,7 +561,7 @@ python3 -B benchmarks/summarize_field_downloads.py --clients B-shadowquic-10.jso
 
 ### 加密协议单流吞吐
 
-[`bench_transports.py`](../benchmarks/bench_transports.py) 让被测程序依次担任客户端和服务端，另一端固定为 mihomo `v1.19.35`，每个方向在回环上传输 1 GiB。每行输出吞吐、被测进程的 CPU 秒数和 RSS。
+[`bench_transports.py`](../benchmarks/bench_transports.py) 让被测程序依次担任客户端和服务端，另一端使用 [当前固定版](../compat/reference.json) mihomo，每个方向在回环上传输 1 GiB。每行输出吞吐、被测进程的 CPU 秒数和 RSS。
 
 ```sh
 python3 benchmarks/bench_transports.py meow=<meow 路径> main=<基线路径> candidate=<候选路径> > transports.jsonl
@@ -635,7 +635,7 @@ python3 benchmarks/bench_transports.py --protocols vless-xhttp-stream-up,vless-x
 
 ```sh
 python3 benchmarks/bench_transports.py --protocols hysteria2,tuic-bbr,tuic-cubic \
-    --reference-archive .cache/mihomo/mihomo-linux-arm64-v1.19.35.gz \
+    --reference-archive .cache/mihomo/mihomo-linux-arm64-v1.19.36.gz \
     --udp-rtt-ms 50 --mib 64 --rounds 3 --settle-seconds 3 \
     meow=/path/to/meow main=/path/to/previous candidate=target/release/oxidepath > rtt50.jsonl
 python3 benchmarks/bench_transports.py --summarize rtt50.jsonl --relative-to mihomo \
@@ -658,7 +658,7 @@ python3 benchmarks/bench_transports.py --summarize rtt50.jsonl --relative-to mih
 python3 -B compat/backpressure_cases.py --candidate target/release/oxidepath \
     --only shadowquic shadowquic-bbr shadowquic-cubic shadowquic-new_reno
 python3 -B benchmarks/bench_transports.py --protocols shadowquic \
-    --reference-archive .cache/mihomo/mihomo-linux-arm64-v1.19.35.gz \
+    --reference-archive .cache/mihomo/mihomo-linux-arm64-v1.19.36.gz \
     --udp-rtt-ms 170 --mib 16 --rounds 3 --settle-seconds 3 \
     alpha10=/path/to/previous candidate=target/release/oxidepath > shadowquic-rtt170.jsonl
 python3 -B benchmarks/bench_transports.py --summarize shadowquic-rtt170.jsonl \

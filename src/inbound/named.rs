@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{
     config::structure,
+    ranges::U16Ranges,
     tunnel::{vless::parse_uuid, vmess::ServerUser},
 };
 
@@ -47,13 +48,6 @@ enum Kind {
     Tunnel,
     Redir,
     Tproxy,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Ports {
-    Number(u64),
-    Text(String),
 }
 
 /// A listener user. mihomo ignores fields a listener type does not use, so the user is read as one
@@ -154,7 +148,7 @@ pub(crate) struct StandardListener {
     #[serde(rename = "type")]
     kind: Kind,
     listen: Option<String>,
-    port: Option<Ports>,
+    port: Option<String>,
     udp: Option<bool>,
     users: Option<Users>,
     cipher: Option<String>,
@@ -229,8 +223,8 @@ pub(crate) struct StandardListener {
     target: Option<String>,
     key: Option<String>,
     aead_method: Option<String>,
-    padding_min: Option<i64>,
-    padding_max: Option<i64>,
+    padding_rate: Option<f64>,
+    udp_mode: Option<String>,
     table_type: Option<String>,
     handshake_timeout: Option<i64>,
     enable_pure_downlink: Option<bool>,
@@ -327,11 +321,13 @@ impl NamedListener {
                 .map_err(|_| format!("invalid listen address {listen:?}"))?,
             None => Ipv4Addr::UNSPECIFIED.into(),
         };
-        let mut ports = match &raw.port {
-            Some(Ports::Number(port)) => vec![*port as u16],
-            Some(Ports::Text(text)) => parse_ports(text)?,
-            None => vec![0],
-        };
+        let ranges = U16Ranges::parse(raw.port.as_deref().unwrap_or_default())
+            .map_err(|error| error.to_string())?;
+        let mut seen = HashSet::new();
+        let mut ports: Vec<_> = ranges.values().filter(|port| seen.insert(*port)).collect();
+        if ports.is_empty() {
+            ports.push(0);
+        }
         let mut start_error = None;
         let protocol = match raw.kind {
             Kind::Http => Protocol::HttpConnect,
@@ -876,11 +872,13 @@ impl NamedListener {
             if key.is_empty() {
                 return Err("sudoku inbound requires key".into());
             }
+            if raw.udp_mode.is_some_and(|mode| !mode.is_empty()) {
+                return Err("udp-mode is for sudoku v2, which takes users".into());
+            }
             let options = sudoku::Options {
                 key,
                 aead_method: raw.aead_method.unwrap_or_default(),
-                padding_min: raw.padding_min,
-                padding_max: raw.padding_max,
+                padding_rate: raw.padding_rate.unwrap_or_default(),
                 table_type: raw.table_type.unwrap_or_default(),
                 handshake_timeout: raw.handshake_timeout,
                 enable_pure_downlink: raw.enable_pure_downlink,
@@ -1339,38 +1337,4 @@ impl NamedListener {
                     if current.revision == previous.revision
             )
     }
-}
-
-fn parse_ports(text: &str) -> Result<Vec<u16>, String> {
-    let text = text.trim();
-    if text.is_empty() || text == "*" {
-        return Ok(vec![0]);
-    }
-    let ranges = text.split([',', '/']);
-    if ranges.clone().count() > 28 {
-        return Err("too many port ranges".into());
-    }
-    let mut ports = Vec::new();
-    let mut seen = HashSet::new();
-    for range in ranges.filter(|range| !range.is_empty()) {
-        let range = range.trim();
-        let (start, end) = range.split_once('-').unwrap_or((range, range));
-        let parse = |value: &str| {
-            let value = value.trim_matches(['[', ']', ' ']);
-            value
-                .parse::<u64>()
-                .map(|port| port as u16)
-                .map_err(|_| format!("invalid port range {range:?}"))
-        };
-        let (start, end) = if range.is_empty() {
-            (0, 0)
-        } else {
-            (parse(start)?, parse(end)?)
-        };
-        ports.extend((start.min(end)..=start.max(end)).filter(|port| seen.insert(*port)));
-    }
-    if ports.is_empty() {
-        ports.push(0);
-    }
-    Ok(ports)
 }

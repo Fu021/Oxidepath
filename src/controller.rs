@@ -294,6 +294,7 @@ struct Proxies {
 }
 
 struct DelayQuery {
+    keep_fixed: bool,
     url: String,
     expected: ExpectedStatus,
     timeout: Duration,
@@ -315,6 +316,7 @@ impl DelayQuery {
             get("timeout").parse::<i32>().ok()?
         };
         Some(Self {
+            keep_fixed: get("keep-fixed") == "true",
             url: get("url").to_owned(),
             expected: ExpectedStatus::parse(get("expected")).ok()?,
             timeout: Duration::from_millis(milliseconds.max(0) as u64),
@@ -368,12 +370,12 @@ async fn group_delay(
     let Some(group) = outbounds.group(&name) else {
         return error(StatusCode::NOT_FOUND, "Resource not found");
     };
-    if group.options.kind().can_pin() {
-        clear_group_selection(Arc::clone(&snapshot), name).await;
-    }
     let Some(mut query) = DelayQuery::parse(&request, false) else {
         return error(StatusCode::BAD_REQUEST, "Body invalid");
     };
+    if group.options.kind().can_pin() && !query.keep_fixed {
+        clear_group_selection(Arc::clone(&snapshot), name).await;
+    }
     if group.options.kind() == GroupType::UrlTest {
         query.url = group.test_url().to_owned();
     }

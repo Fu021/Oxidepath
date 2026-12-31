@@ -18,8 +18,6 @@ pub(super) enum Kind {
     Bool,
     Int,
     Uint,
-    // No option of the pinned mihomo version is a float, but the generator emits it for one.
-    #[allow(dead_code)]
     Float,
     Str,
     Struct(usize),
@@ -36,8 +34,7 @@ struct Decoder {
     underscore: bool,
 }
 
-/// Normalizes a proxy node like mihomo's `adapter.ParseProxy`.
-/// The types `adapter.ParseProxy` accepts.
+/// Proxy types supported by the runtime, a subset of the generated schema.
 const PROXY_TYPES: &[&str] = &[
     "ss",
     "ssr",

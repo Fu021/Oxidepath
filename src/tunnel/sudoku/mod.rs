@@ -87,32 +87,12 @@ pub(crate) struct Settings {
     pub pure_downlink: bool,
 }
 
-/// `ResolvePadding` plus mihomo's 0–100 and min ≤ max validation.
-pub(crate) fn padding(minimum: Option<i64>, maximum: Option<i64>) -> io::Result<(u8, u8)> {
-    let mut low = minimum.unwrap_or(10);
-    let mut high = maximum.unwrap_or(30);
-    if minimum.is_none() && maximum.is_some() && high < low {
-        low = high;
+/// Sudoku v1 chooses a per-connection probability between zero and this upper bound.
+pub(crate) fn padding(rate: f64) -> io::Result<(u8, u8)> {
+    if !(0.0..=1.0).contains(&rate) {
+        return Err(invalid(format!("padding-rate {rate} is outside [0, 1]")));
     }
-    if maximum.is_none() && minimum.is_some() && high < low {
-        high = low;
-    }
-    if !(0..=100).contains(&low) {
-        return Err(invalid(format!(
-            "padding-min must be between 0 and 100, got {low}"
-        )));
-    }
-    if !(0..=100).contains(&high) {
-        return Err(invalid(format!(
-            "padding-max must be between 0 and 100, got {high}"
-        )));
-    }
-    if high < low {
-        return Err(invalid(format!(
-            "padding-max ({high}) must be >= padding-min ({low})"
-        )));
-    }
-    Ok((low as u8, high as u8))
+    Ok((0, (rate * 100.0 + 0.5) as u8))
 }
 
 /// `ClientAEADSeed`: Ed25519 private material becomes its public key; PSKs stay as-is.

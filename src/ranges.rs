@@ -1,28 +1,4 @@
-use std::{fmt, io, ops::RangeInclusive};
-
-/// An integer accepted by mihomo's unsigned range lists, which parse each
-/// bound as a 64-bit value and then convert it to the target width.
-pub(crate) trait Bound: Copy + Ord + fmt::Display {
-    fn truncate(value: u64) -> Self;
-}
-
-impl Bound for u16 {
-    fn truncate(value: u64) -> Self {
-        value as u16
-    }
-}
-
-impl Bound for u8 {
-    fn truncate(value: u64) -> Self {
-        value as u8
-    }
-}
-
-impl Bound for u32 {
-    fn truncate(value: u64) -> Self {
-        value as u32
-    }
-}
+use std::{fmt, io, ops::RangeInclusive, str::FromStr};
 
 #[derive(Clone)]
 pub(crate) struct Ranges<T>(Vec<RangeInclusive<T>>);
@@ -37,7 +13,7 @@ impl<T> Default for Ranges<T> {
     }
 }
 
-impl<T: Bound> Ranges<T> {
+impl<T: Copy + Ord + Default + FromStr> Ranges<T> {
     pub fn parse(input: &str) -> io::Result<Self> {
         let input = input.trim();
         if input.is_empty() || input == "*" {
@@ -64,7 +40,7 @@ impl<T: Bound> Ranges<T> {
             };
             let bounds: Vec<_> = segment.split('-').collect();
             let (start, end) = match bounds[..] {
-                _ if segment.is_empty() => (T::truncate(0), T::truncate(0)),
+                _ if segment.is_empty() => (T::default(), T::default()),
                 [value] => {
                     let value = parse_bound(value).map_err(|_| invalid())?;
                     (value, value)
@@ -99,9 +75,9 @@ impl U16Ranges {
     }
 }
 
-impl<T: Bound> fmt::Display for Ranges<T> {
+impl<T: fmt::Display> fmt::Display for Ranges<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.is_empty() {
+        if self.0.is_empty() {
             return formatter.write_str("*");
         }
         for (index, range) in self.0.iter().enumerate() {
@@ -117,13 +93,11 @@ impl<T: Bound> fmt::Display for Ranges<T> {
     }
 }
 
-fn parse_bound<T: Bound>(bound: &str) -> io::Result<T> {
+fn parse_bound<T: FromStr>(bound: &str) -> Result<T, ()> {
     let bound = bound.trim_matches(['[', ']', ' ']);
     if bound.starts_with('+') {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid range"));
+        return Err(());
     }
-    bound
-        .parse::<u64>()
-        .map(T::truncate)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    // Parse at the requested width so an out-of-range bound cannot wrap.
+    bound.parse().map_err(|_| ())
 }

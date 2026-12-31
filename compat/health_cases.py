@@ -235,6 +235,14 @@ def exercise_automatic_health(binary, running_service):
                 "status": fixed["status"], "now": group_state("Failover")["now"],
                 "fixed": group_state("Failover")["fixed"],
             }
+            for label, extra in (("keep", "&keep-fixed=true"), ("default", ""),
+                                 ("case", "&keep-fixed=True"), ("overflow", "")):
+                request(controller, "/proxies/Failover", method="PUT", value={"name": "COMPATIBLE"})
+                expected = "65536" if label == "overflow" else "204"
+                response = request(controller, "/group/Failover/delay" + delay_query(url, expected) + extra)
+                results[f"health-delay-fixed-{label}"] = {
+                    "status": response["status"], "fixed": group_state("Failover")["fixed"],
+                }
             unfixed = request(controller, "/proxies/Failover", method="DELETE")
             results["health-automatic-unfixed"] = {
                 "status": unfixed["status"], "now": group_state("Failover")["now"],
