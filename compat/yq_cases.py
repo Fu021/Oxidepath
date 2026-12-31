@@ -471,6 +471,233 @@ QUERIES = {
 }
 
 
+MERGE = """base: &base
+  type: ss
+  udp: true
+  port: 1234
+alt: &alt
+  port: 4321
+  flag: 7
+proxies:
+  - name: alpha
+    <<: *base
+    port: 1080
+  - name: beta
+    port: 7890
+    <<: *base
+  - name: gamma
+    <<: [*base, *alt]
+copy: *base
+"""
+
+MERGE_EXPRESSIONS = {
+    "base-anchor": '.base | anchor',
+    "alias-name": '.copy | alias',
+    "base-alias": '.base | alias',
+    "copy-anchor": '.copy | anchor',
+    "copy": '.copy',
+    "copy-field": '.copy.type',
+    "copy-tag": '.copy | tag',
+    "copy-kind": '.copy | kind',
+    "copy-keys": '.copy | keys',
+    "copy-length": '.copy | length',
+    "all": '.',
+    "alias-type": '.proxies[].type',
+    "merge": '.proxies[].port',
+    "unique": '.proxies[2].flag',
+    "select": '.proxies[] | select(.udp == true) | .name',
+    "has": '.proxies[] | has("type")',
+    "raw-keys": '.proxies[0] | keys',
+    "expanded": '.proxies[0] | explode(.)',
+    "expanded-all": 'explode(.)',
+    "expanded-copy": 'explode(.copy)',
+    "fields": '.proxies[0][]',
+    "json": '.',
+    "json-copy": '.copy',
+    "json-proxies": '.proxies',
+    "set-copy": '.copy.type = "direct"',
+    "set-base": '.base.port = 2020 | .copy.port',
+    "set-merged": '.proxies[0].type = "direct"',
+    "set-explicit": '.proxies[0].port = 2020',
+    "add-missing": '.proxies[0].flag = 3',
+    "path-merged": '.proxies[].type | path',
+    "lookup-key": '.proxies[].type | key',
+    "alias-dot": '.proxies[0].<<',
+    "merge-field": '.proxies[0]["<<"].type',
+    "copy-path": '.copy.port | path',
+    "anchor-select": '.. | select(anchor != "") | anchor',
+    "alias-select": '.. | select(alias != "") | alias',
+}
+
+ALIAS = """str: &string hello
+ref: *string
+list: &seq [a, b]
+copy: *seq
+x: &first {k: 1, x: 3}
+y: &second {k: 2, y: 4}
+both:
+  k: 0
+  <<: [*first, *second]
+  z: 5
+next:
+  <<: *first
+  k: 0
+last:
+  <<: *second
+literal:
+  "<<": test
+"""
+
+ALIAS_EXPRESSIONS = {
+    "scalar-ref": '.ref',
+    "scalar-tag": '.ref | tag',
+    "scalar-length": '.ref | length',
+    "scalar-alias": '.ref | alias',
+    "scalar-anchor": '.str | anchor',
+    "str-alias": '.str | alias',
+    "copy": '.copy',
+    "copy-index": '.copy[1]',
+    "copy-index-path": '.copy[0] | path',
+    "copy-all": '.copy[]',
+    "recursive": '.. | kind',
+    "all-fields": '.both[]',
+    "all-paths": '.both[] | path',
+    "both-k": '.both.k',
+    "next-k": '.next.k',
+    "literal": '.literal["<<"]',
+    "expanded": '.both | explode(.)',
+    "expand-next": '.next | explode(.)',
+    "expanded-scalar": 'explode(.ref) | .ref',
+    "literal-explode": '.literal | explode(.)',
+    "anchor-assign": '.x anchor="fresh" | .x',
+    "alias-assign": '.both alias="first" | .both',
+    "key-tag": '.next | keys | .[] | tag',
+    "style-alias": '.copy | style',
+    "parent": '.both.y | parent | anchor',
+    "nested-merge": '.both.<<[].k',
+    "select-alias": '.. | select(kind == "alias") | alias',
+    "copy-keys": '.copy | keys',
+    "copy-has": '.copy | has(1)',
+    "ref-bool": '.ref == "hello"',
+    "ref-value": '.str = "world" | .ref',
+    "ref-value-full": '.str = "world" | explode(.ref) | .ref',
+    "ref-update": '.ref = "world" | .ref',
+    "deleting": 'del(.last.k) | .y',
+    "set-merge": '.last.k = 7 | .y.k',
+    "propagate": '.x.k = 9 | .last.k',
+    "changing": '.copy[1] = "c" | .list',
+    "json": '@json',
+    "key-literal": '.last["<<"] | alias',
+    "label": '.x | alias',
+    "first-merge": '.last.k',
+    "array-explode": '.copy | explode(.)',
+}
+
+
+TEMPLATES = """templates:
+  - &basic
+    type: ss
+    udp: true
+    port: 1234
+  - &layer
+    <<: *basic
+    tag: layer
+nodes:
+  - name: a
+    <<: *layer
+  - name: b
+    <<: *basic
+  - name: c
+    <<: *layer
+"""
+
+TEMPLATES_EXPRESSIONS = {
+    "path": '.nodes[].port | path',
+    "get": '.nodes[].port',
+    "update": '.nodes[0].port = 88 | .nodes[].port',
+    "explode": 'explode(.) | .nodes[0]',
+    "json": '.nodes | @json',
+    "iterate": '.nodes[0][]',
+    "delete": 'del(.nodes[0].port) | .nodes[].port',
+    "meta": '.templates[1] | anchor',
+    "var": '.nodes[] | select(.udp) | .name',
+}
+
+DUPLICATE_NAMES = """one: &id {x: 1}
+a: *id
+two: &id {x: 2}
+b: *id
+"""
+
+DUPLICATE_NAMES_EXPRESSIONS = {
+    "dup-ids": '[.a.x, .b.x]',
+    "dup-update": '.a.x = 42 | [.one.x, .a.x, .two.x, .b.x]',
+    "dup-path": '.b.x | path',
+    "dup-shift": 'del(.a) | .b.x = 33 | .two.x',
+}
+
+SIMPLE_LINK = """base: &current {name: 1}
+copy: *current
+"""
+
+SIMPLE_LINK_EXPRESSIONS = {
+    "replace": '.base.name = 9 | .copy.name',
+    "json-after": '.base.name = 9 | @json',
+    "explode-after": '.base.name = 9 | explode(.)',
+    "replace-copy": '.copy = {"name": 2} | [.base.name, .copy.name]',
+    "copy-delete": 'del(.copy.name) | .base',
+    "delete-base": 'del(.base) | .copy.name',
+    "rename-anchor": '.base anchor="new" | .copy.name',
+    "nested-op": '.copy | .name',
+    "deep-copy": '.copy | explode(.)',
+    "var-ref": '.copy as $c | $c.name',
+}
+
+DETACHED = """base: &a {type: ss, port: 8}
+layer: &b
+  <<: *a
+  sub: *a
+item:
+  <<: *b
+  tag: item
+copy: *b
+"""
+
+
+def check_anchors(check):
+    for name, expr in MERGE_EXPRESSIONS.items():
+        flags = ("-o=json", "-I=0") if name.startswith("json") else ()
+        check("merge-" + name, *flags, expr, data=MERGE)
+        if name in {
+            "merge", "alias-type", "expanded", "expanded-all", "json-proxies", "set-merged",
+            "alias-dot", "path-merged", "raw-keys",
+        }:
+            for mode in ("true", "false"):
+                check(f"merge-{mode}-{name}", "--yaml-fix-merge-anchor-to-spec=" + mode, *flags, expr, data=MERGE)
+    for name, expr in ALIAS_EXPRESSIONS.items():
+        check("links-" + name, expr, data=ALIAS)
+        if name in {
+            "all-fields", "all-paths", "both-k", "next-k", "literal-explode", "expanded",
+            "expand-next", "json", "deleting", "set-merge", "key-tag", "nested-merge",
+        }:
+            check("links-spec-" + name, "--yaml-fix-merge-anchor-to-spec", expr, data=ALIAS)
+    for name, expr in TEMPLATES_EXPRESSIONS.items():
+        check("links-nested-" + name, expr, data=TEMPLATES)
+        check("links-nested-spec-" + name, "--yaml-fix-merge-anchor-to-spec", expr, data=TEMPLATES)
+    for name, expr in DUPLICATE_NAMES_EXPRESSIONS.items():
+        check("links-reused-" + name, expr, data=DUPLICATE_NAMES)
+    for name, expr in SIMPLE_LINK_EXPRESSIONS.items():
+        check("links-edit-" + name, expr, data=SIMPLE_LINK)
+    for name, select in (
+        ("layer", ".layer"), ("item", ".item"), ("copy", ".copy"), ("all", "."),
+        ("siblings", "[.item,.copy]"), ("copy-layer", "[.copy,.layer]"), ("layer-item", "[.layer,.item]"),
+    ):
+        for operation, expression in (("json", "@json"), ("explode", "explode(.)")):
+            expr = f"{select} | {expression}"
+            check(f"links-detached-{operation}-{name}", expr, data=DETACHED)
+            check(f"links-detached-spec-{operation}-{name}", "--yaml-fix-merge-anchor-to-spec", expr, data=DETACHED)
+
+
 def exercise_yq(binary):
     results = {}
     program = Path(binary).resolve()
@@ -496,6 +723,8 @@ def exercise_yq(binary):
                 env=env,
             )
             stderr = process.stderr
+            if name.startswith(("merge-", "links-")):
+                stderr = re.sub(r'^time=\S+ (?=level=WARN msg="--yaml-fix-merge-anchor-to-spec )', 'time=<time> ', stderr)
             if name == "env-num":
                 stderr = re.sub(r'^time=\S+ (?=level=WARN msg="EnvSubstOperator, )', 'time=<time> ', stderr)
             observed = [process.returncode, process.stdout, stderr]
@@ -504,6 +733,7 @@ def exercise_yq(binary):
             assert "yq-" + name not in results
             results["yq-" + name] = observed
 
+        check_anchors(check)
         for name, expression in QUERIES.items():
             check(name, expression)
         check("merge-reduce", "ea", ". as $item ireduce ({}; . * $item)", "in.yaml", "other.yaml")

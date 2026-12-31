@@ -264,3 +264,45 @@ fn styles_and_comments_survive_edits_and_validation() {
     );
     assert!(query(&[r#".mode style="other""#], source).is_err());
 }
+
+#[test]
+fn merge_order_is_distinct_for_queries_and_expansion() {
+    let source = "a: &one {port: 1}\nb: &two {port: 2}\nnode:\n  port: 3\n  <<: [*one, *two]\n";
+    assert_eq!(query(&[".node.port"], source).unwrap(), "2\n");
+    assert_eq!(query(&["explode(.) | .node.port"], source).unwrap(), "1\n");
+    let flag = "--yaml-fix-merge-anchor-to-spec";
+    for expr in [".node.port", "explode(.) | .node.port"] {
+        assert_eq!(query(&[flag, expr], source).unwrap(), "3\n");
+    }
+}
+
+#[test]
+fn alias_updates_follow_the_anchor_even_when_a_name_is_reused() {
+    let source = "one: &id {x: 1}\na: *id\ntwo: &id {x: 2}\nb: *id\n";
+    assert_eq!(
+        query(&[".a.x = 42 | [.one.x, .a.x, .two.x, .b.x]"], source).unwrap(),
+        "- 42\n- 42\n- 2\n- 2\n"
+    );
+    assert_eq!(
+        query(&["del(.a) | .b.x = 33 | .two.x"], source).unwrap(),
+        "33\n"
+    );
+    assert!(input::documents(source, Format::Yaml, true).is_err());
+}
+
+#[test]
+fn json_expands_the_current_value_and_recursive_descent_stops_at_aliases() {
+    let source = "base: &current {name: 1}\ncopy: *current\n";
+    assert_eq!(
+        query(&[".base.name = 9 | @json"], source).unwrap(),
+        "{\"base\":{\"name\":9},\"copy\":{\"name\":9}}\n"
+    );
+    assert_eq!(
+        query(&[".. | kind"], source).unwrap(),
+        "map\nmap\nscalar\nalias\n"
+    );
+    assert_eq!(
+        query(&[".copy.name | path"], source).unwrap(),
+        "- base\n- name\n"
+    );
+}

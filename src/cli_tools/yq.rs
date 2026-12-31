@@ -1,4 +1,5 @@
 //! YAML and JSON command-line queries and edits, independent of the proxy runtime.
+mod anchors;
 mod eval;
 mod expression;
 mod input;
@@ -38,6 +39,7 @@ Read YAML or JSON from files or standard input. Use - for standard input.
   -n, --null-input     Evaluate without reading input
   -N, --no-doc         Suppress YAML document separators
   -0, --nul-output     Separate values with NUL
+      --yaml-fix-merge-anchor-to-spec  Give explicit keys and earlier maps precedence
       --expression     Explicit expression
       --from-file      Read the expression from a file
 

@@ -7,6 +7,8 @@ use super::{
 #[derive(Clone, Copy)]
 pub(super) enum Property {
     Style,
+    Anchor,
+    Alias,
     Head,
     Line,
     Foot,
@@ -16,6 +18,8 @@ impl Property {
     pub fn named(name: &str) -> Option<Self> {
         Some(match name {
             "style" => Self::Style,
+            "anchor" => Self::Anchor,
+            "alias" => Self::Alias,
             "head_comment" | "headComment" => Self::Head,
             "line_comment" | "lineComment" => Self::Line,
             "foot_comment" | "footComment" => Self::Foot,
@@ -23,7 +27,21 @@ impl Property {
         })
     }
     pub fn get(self, node: &Node) -> Node {
+        if matches!(self, Self::Anchor) {
+            return Node::string(node.anchor().unwrap_or_default());
+        }
+        if matches!(self, Self::Alias) {
+            return Node::string(
+                node.alias()
+                    .and_then(|a| a.strip_prefix('*'))
+                    .or_else(|| node.text())
+                    .unwrap_or_default(),
+            );
+        }
         if matches!(self, Self::Style) {
+            if node.alias().is_some() {
+                return Node::string("");
+            }
             return Node::string(match node.style {
                 Style::Plain => "",
                 Style::Double => "double",
@@ -40,7 +58,7 @@ impl Property {
             Self::Head => notes.head.as_slice(),
             Self::Line => notes.line.as_slice(),
             Self::Foot => notes.foot.as_slice(),
-            Self::Style => unreachable!(),
+            Self::Anchor | Self::Alias | Self::Style => unreachable!(),
         };
         Node::string(
             lines
@@ -57,6 +75,22 @@ impl Property {
 
     pub fn set(self, node: &mut Node, value: &Node) -> Result<()> {
         let text = value.text().ok_or("expected a string")?;
+        if matches!(self, Self::Anchor | Self::Alias) {
+            if text
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || ",[]{}".contains(c))
+            {
+                return Err("invalid YAML anchor name".into());
+            }
+            let notes = node.notes_mut();
+            if matches!(self, Self::Anchor) {
+                notes.anchor = (!text.is_empty()).then(|| text.to_owned());
+            } else {
+                notes.alias = (!text.is_empty()).then(|| format!("*{text}"));
+                notes.anchor_path = None;
+            }
+            return Ok(());
+        }
         if matches!(self, Self::Style) {
             node.style = match text {
                 "" => Style::Plain,
@@ -92,7 +126,7 @@ impl Property {
                 }
                 notes.line = lines.into_iter().next();
             }
-            Self::Style => unreachable!(),
+            Self::Anchor | Self::Alias | Self::Style => unreachable!(),
         }
         Ok(())
     }

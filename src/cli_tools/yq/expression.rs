@@ -300,6 +300,7 @@ impl Parser<'_> {
                     | "key"
                     | "path"
                     | "parent"
+                    | "explode"
                     | "kind"
                     | "type"
                     | "tag"
@@ -411,6 +412,9 @@ impl Parser<'_> {
         }
         if self.rest.starts_with('[') {
             return self.index(Expr::Input);
+        }
+        if self.eat("<<") {
+            return Ok(Expr::Key("<<".into()));
         }
         if self.eat("*") {
             return Ok(Expr::Each);

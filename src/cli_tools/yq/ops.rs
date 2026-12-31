@@ -78,6 +78,9 @@ pub(super) fn order(left: &Node, right: &Node) -> Ordering {
 }
 
 fn matches(left: &Node, right: &Node) -> Result<bool> {
+    if left.alias().is_some() || right.alias().is_some() {
+        return Ok(left.alias() == right.alias());
+    }
     match (left.text(), right.text()) {
         (Some(text), Some(pattern)) if pattern.contains('*') => {
             let expression = regex::escape(pattern).replace("\\*", ".*");
@@ -408,6 +411,13 @@ pub(super) fn function(name: &str, node: &Node, args: &[Node]) -> Result<Node> {
             }
             n
         }
+        ("length", []) if node.alias().is_some() => Node::int(0),
+        ("type" | "tag", []) if node.alias().is_some() => Node::string(""),
+        ("kind", []) if node.alias().is_some() => Node::string("alias"),
+        ("has", [_]) if node.alias().is_some() => Node::bool(false),
+        ("keys", []) if node.alias().is_some() => {
+            return Err("cannot get keys of , keys only works for maps and arrays".into());
+        }
         ("length", []) => Node::int(node.length()),
         ("type" | "tag", []) => Node::string(node.tag()),
         ("kind", []) => Node::string(match node.kind {
@@ -469,7 +479,6 @@ pub(super) fn function(name: &str, node: &Node, args: &[Node]) -> Result<Node> {
                 .map_err(|e| e.to_string())?;
             Node::string(String::from_utf8(bytes).map_err(|e| e.to_string())?)
         }
-        ("@json", []) => Node::string(super::output::json(node, 0)?),
         ("trim", []) => Node::string(text(node)?.trim()),
         ("sort" | "reverse" | "unique", []) => {
             let mut node = node.clone();

@@ -21,6 +21,8 @@ pub(super) struct Notes {
     pub slice_tag: Option<&'static str>,
     pub anchor: Option<String>,
     pub alias: Option<String>,
+    /// Raw collection offsets in the source document, shared by aliases of one anchor.
+    pub anchor_path: Option<Rc<[usize]>>,
     pub head: Vec<String>,
     pub line: Option<String>,
     pub foot: Vec<String>,
@@ -152,6 +154,10 @@ impl Node {
         }
     }
 
+    pub fn same_node(&self, other: &Node) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn equal(&self, other: &Node) -> bool {
         match (&self.kind, &other.kind) {
             (Kind::Scalar("!!null", _), Kind::Scalar("!!null", _)) => true,
@@ -170,6 +176,14 @@ impl Node {
         }
     }
 
+    pub fn alias(&self) -> Option<&str> {
+        self.notes.as_ref()?.alias.as_deref()
+    }
+
+    pub fn anchor(&self) -> Option<&str> {
+        self.notes.as_ref()?.anchor.as_deref()
+    }
+
     pub fn notes_mut(&mut self) -> &mut Notes {
         self.notes.get_or_insert_with(Box::default)
     }
@@ -177,6 +191,11 @@ impl Node {
     pub fn replace(&mut self, mut other: Self) {
         if self.notes.is_some() {
             other.notes = self.notes.clone();
+            if self.alias().is_some() {
+                let notes = other.notes_mut();
+                notes.alias = None;
+                notes.anchor_path = None;
+            }
         }
         if other.style == Style::Plain && self.tag() == other.tag() {
             other.style = self.style;
@@ -190,6 +209,7 @@ impl Node {
 #[derive(Default)]
 pub(super) struct Budget {
     nodes: usize,
+    pub has_aliases: bool,
     bytes: usize,
 }
 
@@ -203,8 +223,16 @@ impl Budget {
             return Err("too many nodes in expanded document".into());
         }
         if let Some(notes) = &node.notes {
-            for comment in notes.head.iter().chain(&notes.line).chain(&notes.foot) {
-                self.bytes = self.bytes.saturating_add(comment.len());
+            self.has_aliases |= notes.alias.is_some();
+            for text in notes
+                .head
+                .iter()
+                .chain(&notes.line)
+                .chain(&notes.foot)
+                .chain(&notes.anchor)
+                .chain(&notes.alias)
+            {
+                self.bytes = self.bytes.saturating_add(text.len());
             }
         }
         match &node.kind {

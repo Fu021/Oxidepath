@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 use granit_parser::{
     Event, Parser, Placement, ScalarStyle, Scanner, StrInput, StructureStyle, TokenType,
@@ -142,7 +142,7 @@ fn yaml_documents(text: &str, writing: bool) -> Result<Vec<(Node, bool)>> {
     // Keep their columns until the owning collection or sibling is known.
     let mut head = Vec::<(usize, String)>::new();
     let mut explicit = false;
-    let mut anchors = HashMap::<usize, Node>::new();
+    let mut anchors = HashMap::<usize, (Node, Rc<[usize]>)>::new();
     // The parser assigns numeric IDs. Read anchor spellings lazily for display.
     let mut names =
         Scanner::new(StrInput::new(text)).filter_map(|token| match token.ok()?.into_parts().1 {
@@ -197,12 +197,13 @@ fn yaml_documents(text: &str, writing: bool) -> Result<Vec<(Node, bool)>> {
                 continue;
             }
             Event::Alias(id) => {
-                let mut value = anchors
+                let (mut value, path) = anchors
                     .get(&id)
                     .cloned()
                     .ok_or("unknown or recursive alias")?;
                 expanded.visit(&value, stack.len())?;
                 value.notes = None;
+                value.notes_mut().anchor_path = Some(path);
                 let start = span.start.byte_offset().unwrap_or(0);
                 let end = span.end.byte_offset().unwrap_or(start);
                 value.notes_mut().alias = text
@@ -233,7 +234,10 @@ fn yaml_documents(text: &str, writing: bool) -> Result<Vec<(Node, bool)>> {
                 } else {
                     let mut items = block.nodes.into_iter();
                     let mut entries = Vec::new();
-                    while let Some(key) = items.next() {
+                    while let Some(mut key) = items.next() {
+                        if key.text() == Some("<<") && key.style == Style::Plain {
+                            key.kind = super::node::Kind::Scalar("!!merge", "<<".into());
+                        }
                         let value = items.next().ok_or("missing map value")?;
                         entries.push((key, value));
                     }
@@ -286,7 +290,14 @@ fn yaml_documents(text: &str, writing: bool) -> Result<Vec<(Node, bool)>> {
         }
         if anchor != 0 {
             node.notes_mut().anchor = labels.remove(&anchor);
-            anchors.insert(anchor, node.clone());
+            let path: Rc<[usize]> = stack
+                .iter()
+                .skip(1)
+                .chain(std::iter::once(&current))
+                .map(|parent| parent.nodes.len())
+                .collect();
+            node.notes_mut().anchor_path = Some(path.clone());
+            anchors.insert(anchor, (node.clone(), path));
         }
         current.nodes.push(node);
     }

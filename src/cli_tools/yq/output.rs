@@ -388,7 +388,7 @@ pub(super) fn encode(
     indent: usize,
 ) -> Result<Node> {
     if format == Format::Json {
-        let mut text = json(node, indent)?;
+        let mut text = json(&super::anchors::expanded(node, options)?, indent)?;
         if indent > 0 {
             text.push('\n');
         }
@@ -422,7 +422,9 @@ pub(super) fn render(
         let unwrap = options.unwrap.unwrap_or(format == Format::Yaml);
         let end = if options.nul { '\0' } else { '\n' };
         match format {
-            Format::Yaml | Format::Json if unwrap && node.text().is_some() => {
+            Format::Yaml | Format::Json
+                if unwrap && node.text().is_some() && node.alias().is_none() =>
+            {
                 let text = node.text().unwrap();
                 if options.nul && text.contains('\0') {
                     return Err("cannot print scalar containing NUL".into());
@@ -431,7 +433,10 @@ pub(super) fn render(
                 output.push(end);
             }
             Format::Json => {
-                output.push_str(&json(node, options.indent)?);
+                output.push_str(&json(
+                    &super::anchors::expanded(node, options)?,
+                    options.indent,
+                )?);
                 output.push(end);
             }
             Format::Yaml => {

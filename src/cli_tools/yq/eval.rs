@@ -1,5 +1,6 @@
 //! Evaluation keeps each match tied to its source document and path. Updates
 //! use those paths on a copy-on-write tree after selection has finished.
+mod traversal;
 use std::collections::HashMap;
 
 use super::{
@@ -147,6 +148,10 @@ impl Row {
         if out.len() >= MAX_ITEMS {
             return Err("too many matching nodes".into());
         }
+        if self.node.alias().is_some() {
+            out.push(self);
+            return Ok(());
+        }
         let children = self.children()?;
         out.push(self);
         for child in children {
@@ -237,7 +242,18 @@ impl Context<'_> {
             Expr::Collect(body) => {
                 let doc = rows[0].doc;
                 let items = if let Some(body) = body {
-                    self.eval(body, rows)?.into_iter().map(|v| v.node).collect()
+                    self.eval(body, rows)?
+                        .into_iter()
+                        .map(|v| {
+                            let mut item = v.node;
+                            // Collect copies values into a new sequence. A copied declaration
+                            // cannot redefine aliases that still point at the original document.
+                            if item.anchor().is_some() {
+                                item.notes_mut().anchor_path = None;
+                            }
+                            item
+                        })
+                        .collect()
                 } else {
                     Vec::new()
                 };
@@ -280,11 +296,7 @@ impl Context<'_> {
                     result.push(row.value(Node::string(self.interpolate(text, &row)?)))
                 }
                 Expr::Key(key) => {
-                    if matches!(row.node.kind, Kind::Seq(_)) {
-                        result.extend(row.index(&Node::string(key), !self.read_only)?);
-                    } else {
-                        result.extend(row.key(key, !self.read_only));
-                    }
+                    result.extend(row.lookup(&Node::string(key), !self.read_only, self.options)?);
                 }
                 Expr::Subscript(base, expr) => {
                     let targets = self.eval(base, vec![row.clone()])?;
@@ -296,7 +308,11 @@ impl Context<'_> {
                     )?;
                     for target in targets {
                         for key in &keys {
-                            result.extend(target.index(&key.node, !self.read_only)?);
+                            result.extend(target.lookup(
+                                &key.node,
+                                !self.read_only,
+                                self.options,
+                            )?);
                         }
                     }
                 }
@@ -322,7 +338,7 @@ impl Context<'_> {
                         result.push(target.value(node));
                     }
                 }
-                Expr::Each => result.extend(row.children()?),
+                Expr::Each => result.extend(row.values(self.options)?),
                 Expr::Descendants => row.walk(&mut result)?,
                 Expr::Object(entries) => {
                     let mut map = Vec::new();
@@ -337,18 +353,7 @@ impl Context<'_> {
                     let outer = Row::input(updated.doc, updated.node.clone());
                     let value = self.one(value, &outer)?;
                     for item in self.eval(base, vec![outer])? {
-                        let mut node = &mut updated.node;
-                        for step in item.path.as_deref().ok_or("expected an update path")? {
-                            node = match (step, &mut node.kind) {
-                                (Step::Key(key), Kind::Map(entries)) => entries
-                                    .iter_mut()
-                                    .find(|(k, _)| k.text() == Some(key))
-                                    .map(|(_, v)| v),
-                                (Step::Index(index), Kind::Seq(items)) => items.get_mut(*index),
-                                _ => None,
-                            }
-                            .ok_or("property target does not exist")?;
-                        }
+                        let node = target_mut(&mut updated.node, &item)?;
                         property.set(node, &value)?;
                     }
                     result.push(updated);
@@ -424,6 +429,20 @@ impl Context<'_> {
         }
         let doc = &self.docs[row.doc];
         let value = match (name, args) {
+            ("@json", []) => Node::string(output::json(
+                &super::anchors::expanded(&row.node, self.options)?,
+                0,
+            )?),
+            ("explode", [expr]) => {
+                let outer = Row::input(row.doc, row.node.clone());
+                let mut updated = row;
+                for target in self.eval(expr, vec![outer])? {
+                    let node = target_mut(&mut updated.node, &target)?;
+                    *node = super::anchors::expanded(&target.node, self.options)?;
+                }
+                out.push(updated);
+                return Ok(());
+            }
             ("fileIndex" | "fi", []) => Node::int(doc.file_index),
             ("documentIndex" | "di", []) => Node::int(doc.index),
             ("filename", []) => Node::string(doc.name),
@@ -731,7 +750,7 @@ impl Context<'_> {
             };
             edit(&mut row.node, path, value)?;
         }
-        super::node::Budget::default().visit(&row.node, 0)?;
+        super::anchors::after_edit(&mut row.node)?;
         Ok(row)
     }
 }
@@ -741,6 +760,21 @@ fn check_count(count: usize) -> Result<()> {
         return Err("too many matching nodes".into());
     }
     Ok(())
+}
+
+fn target_mut<'a>(mut node: &'a mut Node, item: &Row) -> Result<&'a mut Node> {
+    for step in item.path.as_deref().ok_or("expected an update path")? {
+        node = match (step, &mut node.kind) {
+            (Step::Key(key), Kind::Map(entries)) => entries
+                .iter_mut()
+                .find(|(k, _)| k.text() == Some(key))
+                .map(|(_, v)| v),
+            (Step::Index(index), Kind::Seq(items)) => items.get_mut(*index),
+            _ => None,
+        }
+        .ok_or("property target does not exist")?;
+    }
+    Ok(node)
 }
 
 fn edit(input: &mut Node, path: &[Step], value: Option<Node>) -> Result<()> {
