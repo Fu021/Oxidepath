@@ -815,3 +815,195 @@ fn string_encoders_and_empty_separators() {
     assert_eq!(query(&[r#"split("")"#], "名字\n").unwrap(), "- 名\n- 字\n");
     assert_eq!(query(&[r#"split("")"#], "\"\"\n").unwrap(), "[]\n");
 }
+
+#[test]
+fn references_follow_edits_but_copies_keep_their_value() {
+    let data = "port: 80\nnodes: [{name: first, port: 81}, {name: last, port: 82}]\n";
+    assert_eq!(
+        query(
+            &[".port ref $p | $p as $old | $p += 1 | [$old, $p, .port]"],
+            data
+        )
+        .unwrap(),
+        "- 80\n- 81\n- 81\n"
+    );
+    assert_eq!(
+        query(
+            &[".nodes ref $a | $a[1] ref $n | $n.port=443 | .port | $n.port"],
+            data
+        )
+        .unwrap(),
+        "443\n"
+    );
+    assert_eq!(
+        query(&[".nodes[].port ref $p | $p += 1 | .nodes[].port"], data).unwrap(),
+        "82\n83\n82\n83\n"
+    );
+    assert_eq!(
+        query(&[".nodes[0].port | root | .port"], data).unwrap(),
+        "80\n"
+    );
+}
+
+#[test]
+fn unbound_references_do_not_create_missing_fields() {
+    let data = "mode: rule\nport: null\n";
+    assert_eq!(
+        query(&[".dns ref $d | $d.enable = true"], data).unwrap(),
+        data
+    );
+    assert_eq!(
+        query(&[".dns ref $d | $d // .mode"], data).unwrap(),
+        "rule\n"
+    );
+    assert_eq!(
+        query(&[".port ref $p | $p = 7890"], data).unwrap(),
+        "mode: rule\nport: 7890\n"
+    );
+}
+
+#[test]
+fn array_to_map_skips_nulls_and_keeps_the_existing_indices() {
+    let data = "[0, null, false]\n";
+    assert_eq!(query(&["array_to_map"], data).unwrap(), "0: 0\n2: false\n");
+    assert_eq!(
+        query(&["arraytomap | keys | .[] | tag"], data).unwrap(),
+        "!!int\n!!int\n"
+    );
+}
+
+#[test]
+fn encoded_files_and_errors_respect_file_flags_and_the_write_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("file.txt");
+    let file = dir.path().join("config.yaml");
+    let source = "mode: rule\n";
+    fs::write(&sub, "bW9kZTogcnVsZQo=\r\n").unwrap();
+    fs::write(&file, source).unwrap();
+    let path = serde_json::to_string(&sub).unwrap();
+    let expr = format!("load_base64({path}) | from_yaml | .mode");
+    assert_eq!(query(&[&expr], source).unwrap(), "rule\n");
+    assert_eq!(
+        query(&["--security-disable-file-ops", &expr], source).unwrap_err(),
+        "file operations have been disabled"
+    );
+    assert_eq!(
+        execute(&arguments(&[
+            "-i",
+            r#".mode = "changed" | error("stop")"#,
+            file.to_str().unwrap()
+        ]))
+        .unwrap_err(),
+        "stop"
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), source);
+}
+
+#[test]
+fn final_comments_belong_to_the_key_unless_a_blank_line_separates_them() {
+    let data = "mode: rule # active\nnodes:\n  - first # note\n# final\n";
+    assert_eq!(
+        query(&["(.nodes | key) | foot_comment"], data).unwrap(),
+        "final\n"
+    );
+    assert_eq!(
+        query(&[r#"... comments = """#], data).unwrap(),
+        "mode: rule\nnodes:\n  - first\n"
+    );
+    assert_eq!(
+        query(&["foot_comment"], "mode: rule\n\n# document\n").unwrap(),
+        "document\n"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.yaml");
+    fs::write(&file, "mode: rule\n# listener\nport: 80\n").unwrap();
+    execute(&arguments(&[
+        "-i",
+        r#".mode comments = "test""#,
+        file.to_str().unwrap(),
+    ]))
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "mode: rule # test\n# test\n\n# listener\nport: 80\n"
+    );
+}
+
+#[test]
+fn dates_preserve_the_offset_and_keep_layouts_lexically_scoped() {
+    let data = "t: 2025-03-01T05:31:00+05:30\nlocal: '02/01/1970'\n";
+    assert_eq!(query(&[".t | to_unix"], data).unwrap(), "1740787260\n");
+    assert_eq!(
+        query(&[".t | tounix | fromunix"], data).unwrap(),
+        "2025-03-01T00:01:00Z\n"
+    );
+    assert_eq!(
+        query(
+            &[r#".t | format_datetime("02 Jan 2006 15:04 -0700")"#],
+            data
+        )
+        .unwrap(),
+        "01 Mar 2025 05:31 +0530\n"
+    );
+    assert_eq!(
+        query(
+            &[r#"[(.local | with_dtf("02/01/2006"; to_unix)), (.t | to_unix)]"#],
+            data
+        )
+        .unwrap(),
+        "- 86400\n- 1740787260\n"
+    );
+    assert_eq!(
+        query(&["from_unix"], "-1.5\n").unwrap(),
+        "1969-12-31T23:59:58Z\n"
+    );
+    assert!(query(&["to_unix"], "2027-02-29\n").is_err());
+    assert!(query(&["to_unix"], "时间\n").is_err());
+}
+
+#[test]
+fn named_zones_follow_clock_changes_and_layout_scope() {
+    let input = "before: 2024-03-10T06:59:59Z\nafter: 2024-03-10T07:00:00Z\n";
+    assert_eq!(
+        query(&[r#".[] | tz("America/New_York")"#], input).unwrap(),
+        "2024-03-10T01:59:59-05:00\n2024-03-10T03:00:00-04:00\n"
+    );
+    assert_eq!(
+        query(&[r#".after | tz("Asia/Kathmandu") | to_unix"#], input).unwrap(),
+        "1710054000\n"
+    );
+    assert_eq!(
+        query(
+            &[r#"with_dtf("02/01/2006 15:04"; tz("America/New_York"))"#],
+            "'01/08/2024 02:00'\n"
+        )
+        .unwrap(),
+        "31/07/2024 22:00\n"
+    );
+    assert!(query(&[r#".after | tz("NoSuch/Zone")"#], input).is_err());
+}
+
+#[test]
+fn eval_all_uses_each_documents_keys_without_redirecting_edits() {
+    let data = "nodes: [{name: a}, {name: b}]\nkey: 0\n---\nnodes: [{name: c}]\nkey: 1\n";
+    assert_eq!(
+        query(&["ea", ".nodes[.key].name"], data).unwrap(),
+        "a\nb\n---\nc\nnull\n"
+    );
+    assert_eq!(
+        query(&["ea", ".nodes[0] as $n | $n.name"], data).unwrap(),
+        "a\na\n---\nc\nc\n"
+    );
+    assert_eq!(
+        query(&["ea", ".nodes[] | .name ref $n | $n |= upcase | $n"], data).unwrap(),
+        "A\nB\n---\nC\n"
+    );
+    assert_eq!(
+        query(
+            &[".nodes[].port ref $p | $p += 1 | [$p, .nodes[0].port]"],
+            "nodes: [{port: 1}, {port: 2}]\n"
+        )
+        .unwrap(),
+        "- 2\n- 2\n- 3\n- 2\n"
+    );
+}

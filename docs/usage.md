@@ -150,6 +150,9 @@ oxidepath yq '.proxies | group_by(.type)' config.yaml
 oxidepath yq '.proxies[] | if .udp then .name else select(false) end' config.yaml
 FIELD='.dns.enable' oxidepath yq 'eval(strenv(FIELD)) = true' config.yaml
 oxidepath yq '.proxies[] | split_doc' config.yaml
+oxidepath yq '.proxies[0] ref $node | $node.port = 8443' config.yaml
+oxidepath yq '.proxies[] | root | .mode' config.yaml
+oxidepath yq '.expires | from_unix | tz("Asia/Shanghai") | format_datetime("2006-01-02 15:04:05")' profile.yaml
 oxidepath yq '.proxies | pivot | .name' config.yaml
 oxidepath yq 'with(.proxies[] | select(.type == "ss"); .udp = true | .port = 443)' config.yaml
 oxidepath yq 'setpath(["dns", "nameserver", 0]; "1.1.1.1")' config.yaml
@@ -165,6 +168,9 @@ oxidepath yq -i '.mixed-port = 7890 | .dns.enable = true' config.yaml
 
 - `-n` 从空值开始，`-N` 隐藏文档分隔符，`-P` 展开行内集合，`-e` 在结果为空或所有值均为 `false` 或 `null` 时返回 1。
 - `line`、`column` 返回 YAML 节点的行、列，从 1 开始。读取 JSON 格式输入或新建的字段时返回 0。`parent` 取上一级，`parents` 从近到远列出所有父节点。`document_index`（`di`）和 `file_index`（`fi`）从 0 开始。
+- `root` 返回当前文档的根节点。`.dns as $d` 保存取值时的副本，`.dns ref $d` 让 `$d` 指向原文档里的位置。要在多个节点上修改同一个属性并输出一份配置，优先用 `with`。对多个匹配项使用 `ref` 可能输出多份结果。
+- `to_unix` 把日期或时间戳换成 Unix 秒，`from_unix` 将秒数转成时间戳。`tz("Asia/Shanghai")` 按命名时区换算。格式字符串使用 Go 的参考时间，例为 `2006-01-02 15:04:05`。不同输入格式可用 `with_dtf("02/01/2006"; to_unix)`，仅影响括号内的表达式。
+- `array_to_map` 用原数组下标作键，跳过空值但保留 `false` 和零。`load_base64("data.txt")` 读取文件并解码，受 `--security-disable-file-ops` 限制。可以用 `error("缺少端口")` 在条件不满足时中止修改。
 - `delpaths` 按给定顺序删除。若要删除同一列表中的多个原始下标，请先删较大的下标。对不存在的较大下标执行删除可能会在末尾补 `null`。
 - 查询支持动态键、多个下标、切片、父节点、筛选、分组、数组映射、正则捕获、排序和去重。使用 `del(.proxies[1,0])` 可一次删除前两项。`*` 递归合并映射，`*+` 追加数组，`*d` 按下标递归合并数组，`*n` 只补缺失或为空的项，`*?` 只更新已有项。`--from-file` 从文件读取表达式。
 - `if 条件 then 表达式 elif 条件 then 表达式 else 表达式 end` 只计算选中的分支。`elif` 和 `else` 可省略。没有分支匹配且没有 `else` 时保留当前输入。
@@ -178,7 +184,7 @@ oxidepath yq -i '.mixed-port = 7890 | .dns.enable = true' config.yaml
 - 默认保留 YAML 文件开头的注释、空行和文档分隔符。`--header-preprocess=false` 关闭头部预处理。对带 YAML 前置配置的 Markdown，`-f process` 修改头部并原样保留分隔符及其后的正文，`-f extract` 仅输出头部。**`-i -f extract` 会移除正文。** 预览结果后再用 `-i` 写回。
 - `env` 按 YAML 值解析环境变量，`strenv` 保留字符串。`envsubst` 替换字符串中的环境变量，可用 `nu`、`ne`、`ff` 分别检查未设置、空值和在首次错误时停止。请使用单层默认值，如 `${MODE:-rule}`。`load` 和 `load_str` 读取本地文件。处理来自他人的表达式时可同时传入 `--security-disable-env-ops` 和 `--security-disable-file-ops` 禁用这些操作。
 - `anchor` 和 `alias` 读取或设置锚点和别名。查询可以沿别名和 `<<` 读取继承的字段。`explode(.)` 展开当前节点，输出 JSON 时会自动展开。默认沿用 mihomo v1.19.36 的合并顺序，写在显式字段后面的 `<<` 可能覆盖它。需要显式字段优先、合并列表中靠前的模板优先时，传入 `--yaml-fix-merge-anchor-to-spec`。要完整展开多层模板，先在根节点执行 `explode(.)`，再选择子树。
-- `style` 读取或设置引号和集合样式。`head_comment`、`line_comment` 和 `foot_comment` 分别编辑前置、行内和尾部注释。块状集合的注释位置及环境替换的差异见[兼容性矩阵](../compat/README.md)。
+- `style` 读取或设置引号和集合样式。`head_comment`、`line_comment` 和 `foot_comment` 分别编辑前置、行内和尾部注释。`.mode comments = ""` 一次删除该字段的三种注释。块状集合的注释位置及环境替换的差异见[兼容性矩阵](../compat/README.md)。
 - `-i` 替换第一个输入文件。程序重新解析输出，写回 YAML 时还会核对显式标签、注释、锚点名称和别名指向。写回 JSON 时按展开模板后的结构核对。遇到空结果、标签无法按预期回读、别名丢失或意外改指向同名模板、原文件在编辑期间已变化等情况，程序会报错并保留原文件。可先去掉 `-i` 查看输出。
 - 例如 `base: &tpl {port: 80}` 和 `copy: *tpl` 共用同一份模板。`oxidepath yq -i '.copy.port = 8080' config.yaml` 会修改模板中的端口并保留引用。要让各份副本独立，可先用 `explode(.)` 展开模板。
 - 目前覆盖日常配置编辑所需的表达式和格式。完整的上游运算符、其他格式、特殊标签与复杂排版仍有差异。可用 `oxidepath yq --help` 查看支持的选项。

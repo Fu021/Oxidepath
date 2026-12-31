@@ -383,11 +383,21 @@ impl Yaml {
                             Some(':'),
                             comment,
                         );
-                        if index + 1 < entries.len()
-                            && v.text().is_some()
-                            && v.notes.as_deref().is_some_and(|n| !n.foot.is_empty())
+                        let key_foot = k.notes.as_deref().map_or(&[][..], |n| n.foot.as_slice());
+                        self.comments(key_foot, depth);
+                        let value_notes = v.notes.as_deref().filter(|_| v.text().is_some());
+                        if (index + 1 < entries.len() && !key_foot.is_empty())
+                            || value_notes.is_some_and(|n| {
+                                !n.foot.is_empty()
+                                    && (index + 1 < entries.len() || !n.head.is_empty())
+                            })
                         {
                             self.out.push('\n');
+                        }
+                        if let Some(notes) = value_notes
+                            && !Node::has_header(entries.get(index + 1))
+                        {
+                            self.comments(&notes.head, depth);
                         }
                     }
                 }
@@ -407,12 +417,11 @@ impl Yaml {
         if let Some(info) = &node.notes {
             let comment_depth = if parent == Some(':') && (scalar_value || info.foot_edited) {
                 depth.saturating_sub(self.indent)
+            } else if parent == Some('-') && !info.foot_edited {
+                depth.saturating_sub(2)
             } else {
                 depth
             };
-            if scalar_value {
-                self.comments(&info.head, comment_depth);
-            }
             if block && parent == Some(':') && info.foot_edited && !info.foot.is_empty() {
                 self.out.push('\n');
             }

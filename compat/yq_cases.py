@@ -7,6 +7,11 @@ import stat
 import subprocess
 import tempfile
 
+from yq_dates import check_dates
+from yq_references import (
+    check_all_comments, check_document_indices, check_encoded_files, check_list_mapping,
+    check_raised_errors, check_references, check_roots,
+)
 from yq_streams import check_codecs, check_conditions, check_dynamic_paths, check_interpolations, check_partitions
 
 
@@ -1557,6 +1562,7 @@ def exercise_yq(binary):
     results = {}
     program = Path(binary).resolve()
     env = os.environ | {
+        "TZ": "UTC",
         "OXIDE_YQ_TEST": "123", "OXIDE_YQ_TEST_EMPTY": "", "OXIDE_YQ_KEY": "mode",
         "OXIDE_YQ_NS": "nameserver", "OXIDE_YQ_ID": "1", "OXIDE_YQ_MINUS": "-1",
         "OXIDE_YQ_BIG": "4000", "OXIDE_YQ_EMPTY": "",
@@ -1588,6 +1594,14 @@ def exercise_yq(binary):
             assert "yq-" + name not in results
             results["yq-" + name] = observed
 
+        check_roots(check)
+        check_references(check)
+        check_document_indices(check)
+        check_list_mapping(check)
+        check_raised_errors(check)
+        check_encoded_files(check, directory)
+        check_all_comments(check)
+        check_dates(check)
         check_conditions(check)
         check_dynamic_paths(check)
         check_interpolations(check)

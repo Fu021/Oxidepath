@@ -69,7 +69,7 @@ impl Row {
         Node::seq(nodes)
     }
 
-    fn display_path(&self) -> String {
+    pub(super) fn display_path(&self) -> String {
         let mut out = String::new();
         for step in &self.path {
             match step {

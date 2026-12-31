@@ -8,7 +8,7 @@ use granit_parser::{
 
 use super::{
     Format, Result,
-    node::{Budget, Location, Node, Style},
+    node::{Budget, Kind, Location, Node, Style},
 };
 
 pub(super) struct Document<'a> {
@@ -131,7 +131,9 @@ fn parse(text: &str, format: Format, reject_tags: bool, preprocess: bool) -> Res
             } else {
                 crate::go_base64::URL
             };
-            let data = scheme.decode(text.as_bytes()).map_err(|e| e.to_string())?;
+            let data = scheme
+                .decode_go(text.as_bytes())
+                .map_err(|(_, at)| format!("illegal base64 data at input byte {at}"))?;
             Some(String::from_utf8(data).map_err(|e| e.to_string())?)
         }
         Format::Uri => Some(
@@ -247,7 +249,7 @@ fn yaml_documents(
     let mut docs = Vec::new();
     // Comments before a dedent are delivered before the collection ends.
     // Keep their columns until the owning collection or sibling is known.
-    let mut head = Vec::<(usize, String)>::new();
+    let mut head = Vec::<(usize, String, bool)>::new();
     let mut explicit = false;
     let mut inline_marker = None;
     let mut skipped_header = false;
@@ -261,11 +263,14 @@ fn yaml_documents(
     let mut labels = HashMap::new();
     let mut has_anchors = false;
     let mut expanded = Budget::default();
+    let mut previous_line = 0;
     for event in Parser::new_from_str(text) {
         let (event, span) = event.map_err(|error| {
             *split = crate::config::yaml::alias_key_colon(text, &error);
             error.to_string()
         })?;
+        let separated = span.start.line() > previous_line + 1;
+        previous_line = span.end.line();
         let anchor = event.anchor_id().unwrap_or_default();
         let closing = matches!(event, Event::SequenceEnd | Event::MappingEnd);
         if reject_tags && event.tag().is_some() {
@@ -342,7 +347,9 @@ fn yaml_documents(
                             .foot
                             .push(comment);
                     }
-                    _ => head.push((span.start.col(), comment)),
+                    _ => {
+                        head.push((span.start.col(), comment, separated));
+                    }
                 }
                 continue;
             }
@@ -386,7 +393,7 @@ fn yaml_documents(
                         span.start.col()
                     },
                     explicit_tag,
-                    head: head.drain(..).map(|(_, comment)| comment).collect(),
+                    head: head.drain(..).map(|(_, comment, _)| comment).collect(),
                     anchor,
                 };
                 stack.push(std::mem::replace(&mut current, next));
@@ -421,13 +428,33 @@ fn yaml_documents(
                 }
                 let count = head
                     .iter()
-                    .take_while(|(column, _)| *column >= block.column)
+                    .take_while(|(column, ..)| *column >= block.column)
                     .count();
                 if count > 0 {
-                    result
+                    // A trailing comment at the indentation of a block entry
+                    // belongs to its key (or the last sequence item). A blank
+                    // line separates a document comment from that entry.
+                    let separated = head[0].2;
+                    let owner = if block.flow || separated {
+                        None
+                    } else {
+                        match &mut result.kind {
+                            Kind::Map(entries) => entries
+                                .last_mut()
+                                .filter(|(_, v)| v.style != Style::Flow || v.length() == 0)
+                                .map(|(key, _)| key),
+                            Kind::Seq(items) => items.last_mut(),
+                            _ => None,
+                        }
+                    };
+                    let owner = match owner {
+                        Some(owner) => owner,
+                        None => &mut result,
+                    };
+                    owner
                         .notes_mut()
                         .foot
-                        .extend(head.drain(..count).map(|(_, comment)| comment));
+                        .extend(head.drain(..count).map(|(_, comment, _)| comment));
                 }
                 explicit_tag = block.explicit_tag;
                 (result, block.anchor)
@@ -489,7 +516,7 @@ fn yaml_documents(
         if !closing && !head.is_empty() {
             node.notes_mut()
                 .head
-                .extend(head.drain(..).map(|(_, comment)| comment));
+                .extend(head.drain(..).map(|(_, comment, _)| comment));
         }
         if anchor != 0 {
             node.notes_mut().anchor = labels.remove(&anchor);
@@ -509,7 +536,7 @@ fn yaml_documents(
     {
         node.notes_mut()
             .foot
-            .extend(head.into_iter().map(|(_, comment)| comment));
+            .extend(head.into_iter().map(|(_, comment, _)| comment));
     }
     if docs.is_empty() {
         docs.push((Node::scalar("!!null", ""), skipped_header));

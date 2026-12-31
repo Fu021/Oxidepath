@@ -1,7 +1,9 @@
 //! Evaluation keeps each match tied to its source document and path. Updates
 //! use those paths on a copy-on-write tree after selection has finished.
+mod dates;
 mod flow;
 mod paths;
+mod references;
 mod traversal;
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
@@ -208,8 +210,9 @@ impl Row {
 struct Context<'a> {
     docs: &'a [Document<'a>],
     options: &'a Options,
-    variables: HashMap<String, Node>,
+    variables: HashMap<String, Option<Row>>,
     read_only: bool,
+    date_layout: Option<Rc<str>>,
     dynamic_depth: u8,
     dynamic_work: &'a Cell<usize>,
 }
@@ -220,6 +223,7 @@ pub(super) fn evaluate(expr: &Expr, docs: &[Document<'_>], options: &Options) ->
         options,
         variables: HashMap::new(),
         read_only: false,
+        date_layout: None,
         dynamic_depth: 0,
         dynamic_work: &Cell::new(0),
     };
@@ -248,12 +252,15 @@ impl Context<'_> {
             .map_or_else(Node::null, |v| v.node))
     }
 
+    fn together(&self, rows: &[Row]) -> bool {
+        self.options.all && rows.iter().all(|row| row.attached && row.root.is_none())
+    }
+
     fn collect_rows(&self, rows: Vec<Row>, body: Option<&Expr>) -> Result<Vec<Row>> {
         // eval-all groups the input documents into one result, visiting all
         // fields of a document before moving to the next. A projection such as
         // .items[] instead produces a separate array for every selected item.
-        let together =
-            self.options.all && rows.iter().all(|row| row.attached && row.root.is_none());
+        let together = self.together(&rows);
         let mut scope = self.clone();
         scope.read_only |= together;
         let mut output = Vec::new();
@@ -291,6 +298,7 @@ impl Context<'_> {
         }
         match expr {
             Expr::Binding {
+                by_ref,
                 source,
                 name,
                 initial,
@@ -300,20 +308,48 @@ impl Context<'_> {
                 if let Some(init) = initial {
                     let mut result = self.eval(init, vec![rows[0].clone()])?;
                     for item in self.eval(source, rows)? {
-                        scope.variables.insert(name.clone(), item.node);
+                        scope
+                            .variables
+                            .insert(name.clone(), Some(Row::standalone(item.node)));
                         result = scope.eval(body, result)?;
                     }
                     return Ok(result);
                 }
+                if *by_ref {
+                    return self.bind_references(source, name, body, rows);
+                }
                 let mut result = Vec::new();
+                if self.together(&rows) && rows.len() > 1 {
+                    for mut value in self.eval(source, rows.clone())? {
+                        value.attached = false;
+                        scope.variables.insert(name.clone(), Some(value));
+                        result.extend(scope.eval(body, rows.clone())?);
+                        check_count(result.len())?;
+                    }
+                    return Ok(result);
+                }
                 for row in rows {
-                    for value in self.eval(source, vec![row.clone()])? {
-                        scope.variables.insert(name.clone(), value.node);
+                    for mut value in self.eval(source, vec![row.clone()])? {
+                        value.attached = false;
+                        scope.variables.insert(name.clone(), Some(value));
                         result.extend(scope.eval(body, vec![row.clone()])?);
                         check_count(result.len())?;
                     }
                 }
                 return Ok(result);
+            }
+            Expr::Variable(name) => {
+                let value = self
+                    .variables
+                    .get(name)
+                    .ok_or_else(|| format!("unknown variable ${name}"))?;
+                // A variable names one value even in eval-all. A later
+                // projection may still evaluate it once per document.
+                return Ok(value
+                    .as_ref()
+                    .map(|v| v.resolve(&rows))
+                    .into_iter()
+                    .collect());
             }
             Expr::Input => return Ok(rows),
             Expr::Binary(op, left, right) if op == "|" => {
@@ -331,6 +367,12 @@ impl Context<'_> {
                 return Ok(result);
             }
             Expr::Collect(body) => return self.collect_rows(rows, body.as_deref()),
+            Expr::Subscript(base, index) if self.together(&rows) => {
+                return self.subscript(base, index, rows);
+            }
+            Expr::Binary(op, left, right) if op == "//" && self.together(&rows) => {
+                return self.fallback(left, right, rows);
+            }
             Expr::Call(name, args) if name == "eval" && args.len() == 1 => {
                 return self.dynamic(&args[0], rows);
             }
@@ -360,19 +402,54 @@ impl Context<'_> {
             }
             _ => {}
         }
+        self.eval_rows(expr, rows)
+    }
+
+    // eval-all applies the stream of keys to each document's selection.
+    // For example, .items[0] on two documents supplies two zero indices.
+    fn subscript(&self, base: &Expr, index: &Expr, rows: Vec<Row>) -> Result<Vec<Row>> {
+        let targets = self.eval(base, rows.clone())?;
+        let mut keys = Vec::new();
+        for row in rows {
+            keys.extend(self.eval(index, vec![row])?);
+            check_count(keys.len())?;
+        }
+        check_count(targets.len().saturating_mul(keys.len()))?;
+        let mut result = Vec::new();
+        for target in targets {
+            for key in &keys {
+                result.extend(target.lookup(&key.node, !self.read_only, self.options)?);
+            }
+        }
+        Ok(result)
+    }
+
+    fn fallback(&self, left: &Expr, right: &Expr, rows: Vec<Row>) -> Result<Vec<Row>> {
+        let values = self.eval(left, rows.clone())?;
+        if values.is_empty() {
+            return self.eval(right, rows);
+        }
+        let mut result = Vec::new();
+        for value in values {
+            if value.node.truthy() {
+                result.push(value);
+            } else {
+                result.extend(self.eval(right, rows.clone())?);
+            }
+            check_count(result.len())?;
+        }
+        Ok(result)
+    }
+
+    fn eval_rows(&self, expr: &Expr, rows: Vec<Row>) -> Result<Vec<Row>> {
         let mut result = Vec::new();
         for row in rows {
             match expr {
-                Expr::Input | Expr::Collect(_) | Expr::Binding { .. } => unreachable!(),
+                Expr::Input | Expr::Collect(_) | Expr::Binding { .. } | Expr::Variable(_) => {
+                    unreachable!()
+                }
                 Expr::Conditional { branches, fallback } => {
                     self.branch(branches, fallback, row, &mut result)?;
-                }
-                Expr::Variable(name) => {
-                    let value = self
-                        .variables
-                        .get(name)
-                        .ok_or_else(|| format!("unknown variable ${name}"))?;
-                    result.push(row.value(value.clone()));
                 }
                 Expr::Literal(node) => result.push(Row::standalone(node.clone())),
                 Expr::String(text) => {
@@ -381,23 +458,8 @@ impl Context<'_> {
                 Expr::Key(key) => {
                     result.extend(row.lookup(&Node::string(key), !self.read_only, self.options)?);
                 }
-                Expr::Subscript(base, expr) => {
-                    let targets = self.eval(base, vec![row.clone()])?;
-                    let keys = self.eval(expr, vec![row])?;
-                    check_count(
-                        result
-                            .len()
-                            .saturating_add(targets.len().saturating_mul(keys.len())),
-                    )?;
-                    for target in targets {
-                        for key in &keys {
-                            result.extend(target.lookup(
-                                &key.node,
-                                !self.read_only,
-                                self.options,
-                            )?);
-                        }
-                    }
+                Expr::Subscript(base, index) => {
+                    result.extend(self.subscript(base, index, vec![row])?);
                 }
                 Expr::Slice { base, start, end } => {
                     for target in self.eval(base, vec![row])? {
@@ -440,7 +502,7 @@ impl Context<'_> {
                     let mut updated = row;
                     let outer = Row::input(updated.doc, updated.node.clone());
                     let absolute = (!relative).then(|| self.one(value, &outer)).transpose()?;
-                    for item in self.eval(target, vec![outer])? {
+                    for item in self.targets(&updated, target)? {
                         let value = match &absolute {
                             Some(v) => v.clone(),
                             None => self.one(value, &item)?,
@@ -465,18 +527,7 @@ impl Context<'_> {
                     result.push(self.update(row, lhs, Some((op, rhs)))?);
                 }
                 Expr::Binary(op, left, right) if op == "//" => {
-                    let values = self.eval(left, vec![row.clone()])?;
-                    if values.is_empty() {
-                        result.extend(self.eval(right, vec![row])?);
-                    } else {
-                        for value in values {
-                            if value.node.truthy() {
-                                result.push(value);
-                            } else {
-                                result.extend(self.eval(right, vec![row.clone()])?);
-                            }
-                        }
-                    }
+                    result.extend(self.fallback(left, right, vec![row])?);
                 }
                 Expr::Binary(op, left, right) => {
                     let mut lhs = self.eval(left, vec![row.clone()])?;
@@ -574,6 +625,40 @@ impl Context<'_> {
             ("line", []) => Node::int(row.node.location.line),
             ("column", []) => Node::int(row.node.location.column),
             ("parents", []) => row.parents(),
+            ("now", []) => dates::timestamp(chrono::Utc::now()),
+            ("from_unix" | "fromunix", []) => dates::from_unix(&row.node)?,
+            ("with_dtf", [pattern, body]) => {
+                out.extend(self.with_layout(row, pattern, body)?);
+                return Ok(());
+            }
+            ("to_unix" | "tounix", []) | ("format_datetime" | "tz", [_]) => {
+                self.datetime(name, &row, args.first())?
+            }
+            ("root", []) => {
+                out.extend(row.parent(row.path.len()));
+                return Ok(());
+            }
+            ("error", [expr]) => {
+                let messages = self.eval(expr, vec![row])?;
+                let message = messages
+                    .first()
+                    .map_or("aborted", |r| r.node.text().unwrap_or_default());
+                return Err(message.to_owned());
+            }
+            ("array_to_map" | "arraytomap", []) => Node::map(match &row.node.kind {
+                Kind::Seq(items) => items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(i, v)| (Node::int(i), v.clone()))
+                    .collect(),
+                Kind::Map(items) => items
+                    .iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .cloned()
+                    .collect(),
+                _ => Vec::new(),
+            }),
             ("filename", []) => Node::string(doc.name),
             ("parent", [] | [_]) => {
                 let depth = match args.first() {
@@ -726,7 +811,7 @@ impl Context<'_> {
                 result.kind = Kind::Seq(keyed.into_iter().map(|(_, value)| value).collect());
                 result
             }
-            ("sort_keys", [expr]) => {
+            ("sort_keys" | "sortKeys", [expr]) => {
                 let mut node = row.node.clone();
                 let outer = Row::input(row.doc, node.clone());
                 for target in self.eval(expr, vec![outer])? {
@@ -837,7 +922,7 @@ impl Context<'_> {
                         .0
                 }
             }
-            ("load" | "load_str", [expr]) => {
+            ("load" | "load_str" | "load_base64" | "loadbase64", [expr]) => {
                 if self.options.no_files {
                     return Err("file operations have been disabled".into());
                 }
@@ -848,7 +933,13 @@ impl Context<'_> {
                 if name == "load_str" {
                     Node::string(text)
                 } else {
-                    let docs = input::documents(&text, super::Format::Auto.for_path(path), false)?;
+                    let format = if name == "load" {
+                        Format::Auto.for_path(path)
+                    } else {
+                        Format::Base64
+                    };
+                    let docs = input::documents(&text, format, false)
+                        .map_err(|e| format!("failed to load {path}: bad file '{path}': {e}"))?;
                     out.extend(docs.into_iter().map(|(v, _)| row.value(v)));
                     return Ok(());
                 }
@@ -882,8 +973,7 @@ impl Context<'_> {
     }
 
     fn update(&self, mut row: Row, lhs: &Expr, rhs: Option<(&str, &Expr)>) -> Result<Row> {
-        let outer = Row::input(row.doc, row.node.clone());
-        let mut targets = self.eval(lhs, vec![outer.clone()])?;
+        let mut targets = self.targets(&row, lhs)?;
         if rhs.is_none() {
             // Delete higher indices before lower ones, even if the selector
             // visited the sequence out of order. Keep repeated selectors.
@@ -898,6 +988,9 @@ impl Context<'_> {
             _ => None,
         };
         for target in targets {
+            if target.doc != row.doc {
+                continue;
+            }
             let Some(path) = target.source_path() else {
                 // A computed value has its own indices, but no writable
                 // position in the original input.

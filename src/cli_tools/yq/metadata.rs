@@ -10,6 +10,7 @@ pub(super) enum Property {
     Tag,
     Anchor,
     Alias,
+    Comments,
     Head,
     Line,
     Foot,
@@ -22,6 +23,7 @@ impl Property {
             "tag" => Self::Tag,
             "anchor" => Self::Anchor,
             "alias" => Self::Alias,
+            "comments" => Self::Comments,
             "head_comment" | "headComment" => Self::Head,
             "line_comment" | "lineComment" => Self::Line,
             "foot_comment" | "footComment" => Self::Foot,
@@ -67,7 +69,7 @@ impl Property {
             return Node::string("");
         };
         let lines = match self {
-            Self::Head => notes.head.as_slice(),
+            Self::Comments | Self::Head => notes.head.as_slice(),
             Self::Line => notes.line.as_slice(),
             Self::Foot => notes.foot.as_slice(),
             Self::Anchor | Self::Alias | Self::Style | Self::Tag => unreachable!(),
@@ -86,6 +88,13 @@ impl Property {
     }
 
     pub fn set(self, node: &mut Node, value: &Node) -> Result<()> {
+        if matches!(self, Self::Comments) {
+            for property in [Self::Head, Self::Line, Self::Foot] {
+                property.set(node, value)?;
+            }
+            node.notes_mut().combined_comment = true;
+            return Ok(());
+        }
         let text = value.text().ok_or("expected a string")?;
         if matches!(self, Self::Tag) {
             if text
@@ -136,6 +145,7 @@ impl Property {
             })
             .collect::<Vec<_>>();
         let notes = node.notes_mut();
+        notes.combined_comment = false;
         match self {
             Self::Head => {
                 notes.head = lines;
@@ -153,7 +163,7 @@ impl Property {
                 }
                 notes.line = lines.into_iter().next();
             }
-            Self::Anchor | Self::Alias | Self::Style | Self::Tag => unreachable!(),
+            Self::Comments | Self::Anchor | Self::Alias | Self::Style | Self::Tag => unreachable!(),
         }
         Ok(())
     }

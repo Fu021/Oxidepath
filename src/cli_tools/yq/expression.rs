@@ -13,6 +13,7 @@ pub(super) enum Expr {
         fallback: Box<Expr>,
     },
     Binding {
+        by_ref: bool,
         source: Box<Expr>,
         name: String,
         initial: Option<Box<Expr>>,
@@ -131,13 +132,21 @@ impl Parser<'_> {
         loop {
             self.skip();
             if minimum <= 2
-                && self
-                    .rest
-                    .strip_prefix("as")
-                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+                && let Some(keyword) = ["as", "ref"].into_iter().find(|keyword| {
+                    self.rest
+                        .strip_prefix(keyword)
+                        .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+                })
             {
-                self.eat("as");
-                self.expect("$")?;
+                let by_ref = keyword == "ref";
+                self.eat(keyword);
+                self.skip();
+                if !self.eat("$") {
+                    if !self.rest.is_empty() {
+                        self.primary()?;
+                    }
+                    return Err(format!("'{keyword}' expects 2 args but there is 1"));
+                }
                 let name = self.word()?;
                 self.skip();
                 let initial = if self.eat("ireduce") {
@@ -155,6 +164,7 @@ impl Parser<'_> {
                 }
                 self.depth -= 1;
                 return Ok(Expr::Binding {
+                    by_ref,
                     source: Box::new(lhs),
                     name,
                     initial,
@@ -262,6 +272,21 @@ impl Parser<'_> {
                 name,
                 "eval"
                     | "pivot"
+                    | "root"
+                    | "now"
+                    | "from_unix"
+                    | "fromunix"
+                    | "to_unix"
+                    | "tounix"
+                    | "format_datetime"
+                    | "tz"
+                    | "with_dtf"
+                    | "error"
+                    | "array_to_map"
+                    | "arraytomap"
+                    | "sortKeys"
+                    | "load_base64"
+                    | "loadbase64"
                     | "split_doc"
                     | "splitDoc"
                     | "fi"
@@ -467,6 +492,12 @@ impl Parser<'_> {
             return Ok(Expr::Literal(Node::plain(name)));
         }
         self.skip();
+        if name == "comments" && self.rest.starts_with('=') {
+            return Err("'comments =' expects 2 args but there is 1".into());
+        }
+        if name == "root" && self.rest.starts_with('.') {
+            return Err("bad expression, please check expression syntax".into());
+        }
         if name == "if" {
             return self.conditional();
         }
@@ -517,6 +548,9 @@ impl Parser<'_> {
                     self.expect(";")?;
                 }
             }
+        }
+        if args.is_empty() && matches!(name.as_str(), "error" | "sortKeys" | "sort_keys") {
+            return Err(format!("'{name}' expects 1 arg but received none"));
         }
         Ok(Expr::Call(name, args))
     }
