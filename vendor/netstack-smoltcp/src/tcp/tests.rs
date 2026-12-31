@@ -37,6 +37,34 @@ fn check(stream: &TcpStream, second: i64, queued: usize) -> Option<Instant> {
 }
 
 #[test]
+fn a_full_bridge_backpressures_writes_and_keeps_the_wrapped_tail() {
+    let mut s = stream();
+    *s.control.lock() = TcpSocketControl::new(16, 40 * 1024);
+    let limit = SEND_BRIDGE_LIMIT as usize;
+    let input: Vec<_> = (0..limit + 791).map(|i| (i % 251) as u8).collect();
+    let mut cx = Context::from_waker(noop_waker_ref());
+    let mut out = vec![0; input.len()];
+
+    assert_eq!(write(&mut s, &input), limit);
+    assert!(Pin::new(&mut s)
+        .poll_write(&mut cx, &input[limit..])
+        .is_pending());
+    let mut control = s.control.lock();
+    assert!(control.send_waker.take().is_some());
+    let drained = control.send_buffer.dequeue_slice(&mut out[..1024]);
+    drop(control);
+
+    assert_eq!(drained, 1024);
+    assert_eq!(write(&mut s, &input[limit..]), input.len() - limit);
+    let mut control = s.control.lock();
+    assert_eq!(
+        control.send_buffer.dequeue_slice(&mut out[drained..]),
+        input.len() - drained
+    );
+    assert_eq!(out, input);
+}
+
+#[test]
 fn only_reclaim_after_last_ack_and_an_uninterrupted_idle_interval() {
     let mut s = stream();
     assert_eq!(write(&mut s, b""), 0);

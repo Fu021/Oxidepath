@@ -45,6 +45,10 @@ enum TcpSocketState {
     Closed,
 }
 
+// The bridge only stages data until the stack next runs. Outstanding
+// unacknowledged bytes live in the separate TCP retransmit window.
+const SEND_BRIDGE_LIMIT: u32 = 16 * 1024;
+
 struct TcpSocketControl {
     send_buffer: RingBuffer<'static, u8>,
     send_buffer_size: u32,
@@ -62,7 +66,7 @@ impl TcpSocketControl {
             // The bridge needs no storage before the first write. The actual
             // TCP socket still has its full receive and retransmit windows.
             send_buffer: RingBuffer::new(Vec::new()),
-            send_buffer_size,
+            send_buffer_size: send_buffer_size.min(SEND_BRIDGE_LIMIT),
             send_idle: false,
             send_waker: None,
             recv_buffer: RingBuffer::new(vec![0u8; recv_buffer_size as usize]),

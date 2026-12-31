@@ -72,8 +72,8 @@ const LINUX: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
 const MAX_CLIENTS: usize = 1024;
 const QUEUE_SIZE: usize = 128;
-/// The stack keeps two buffers of this size in each direction for every connection. They are
-/// large enough to be mapped separately, so that only the pages in use take memory.
+/// The TCP windows and receive bridge are large enough for separate mappings.
+/// The send bridge has its own smaller cap and is allocated only on demand.
 const TCP_BUFFER_SIZE: u32 = 40 * 1024;
 const _: () = assert!(TCP_BUFFER_SIZE as usize > crate::memory::MAPPED_BLOCK);
 
