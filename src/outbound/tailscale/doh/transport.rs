@@ -110,37 +110,80 @@ impl Session {
     }
 }
 
+#[derive(Default)]
+struct Available {
+    idle: Option<Session>,
+    // Concurrent HTTP/1.1 completions can race the waiter woken by the
+    // first one. Reserve the others only for queries already waiting.
+    handoffs: Vec<Session>,
+    waiting: usize,
+}
+
+impl Available {
+    fn take(&mut self) -> Option<Session> {
+        while let Some(session) = self.handoffs.pop() {
+            if !session.driver.is_finished() {
+                return Some(session);
+            }
+        }
+        let session = self.idle.take()?;
+        if session.driver.is_finished() {
+            return None;
+        }
+        self.idle = session.share();
+        Some(session)
+    }
+}
+
 /// A new handshake must not block delivery of an answer from another connection.
 /// Serialize handshakes so concurrent queries share the first HTTP/2 session.
 #[derive(Default)]
 pub(super) struct Pool {
-    idle: Mutex<Option<Session>>,
+    available: Mutex<Available>,
     dialing: tokio::sync::Mutex<()>,
     returned: tokio::sync::Notify,
 }
 
+struct Waiter<'a>(&'a Pool);
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        let mut available = self.0.available.lock().unwrap();
+        available.waiting -= 1;
+        let remaining = available.waiting;
+        // A cancelled checkout also gives up its reservation.
+        if remaining == 0 {
+            available.handoffs = Vec::new();
+        } else {
+            available.handoffs.truncate(remaining);
+        }
+    }
+}
+
 impl Pool {
     fn take(&self) -> Option<Session> {
-        let mut idle = self.idle.lock().unwrap();
-        let session = idle.take()?;
-        if session.driver.is_finished() {
-            return None;
-        }
-        *idle = session.share();
-        Some(session)
+        self.available.lock().unwrap().take()
     }
 
     fn recycle(&self, session: Session) {
-        let mut idle = self.idle.lock().unwrap();
-        if idle.as_ref().is_none_or(|other| other.driver.is_finished()) {
-            *idle = Some(session);
-            drop(idle);
-            self.returned.notify_one();
+        let mut available = self.available.lock().unwrap();
+        match &available.idle {
+            Some(other) if !other.driver.is_finished() => {
+                if matches!(other.sender, Sender::H2(_))
+                    || available.handoffs.len() >= available.waiting
+                {
+                    return;
+                }
+                available.handoffs.push(session);
+            }
+            _ => available.idle = Some(session),
         }
+        drop(available);
+        self.returned.notify_one();
     }
 
     fn discard(&self, session: &Session) {
-        let mut idle = self.idle.lock().unwrap();
+        let idle = &mut self.available.lock().unwrap().idle;
         if idle
             .as_ref()
             .is_some_and(|other| Arc::ptr_eq(&other.driver, &session.driver))
@@ -153,6 +196,16 @@ impl Pool {
     where
         F: Future<Output = io::Result<Session>>,
     {
+        let _waiter = {
+            let mut available = self.available.lock().unwrap();
+            if available.waiting == 0
+                && let Some(session) = available.take()
+            {
+                return Ok((session, true));
+            }
+            available.waiting += 1;
+            Waiter(self)
+        };
         let _dialing = self.dialing.lock().await;
         if let Some(session) = self.take() {
             return Ok((session, true));
@@ -172,7 +225,9 @@ impl Pool {
                 result = &mut connect => {
                     let session = result?;
                     if let Some(shared) = session.share() {
-                        *self.idle.lock().unwrap() = Some(shared);
+                        let mut available = self.available.lock().unwrap();
+                        available.idle = Some(shared);
+                        available.handoffs.clear();
                     }
                     return Ok((session, false));
                 }
@@ -301,6 +356,54 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(cached && matches!(reused.sender, Sender::H1(_)));
+        assert!(pool.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn simultaneous_returns_reach_distinct_waiters_before_a_slow_handshake() {
+        let pool = Pool::default();
+        let (first, _one) = http1_session().await;
+        let (second, _two) = http1_session().await;
+        let a = pool.checkout(std::future::pending);
+        let b = pool.checkout(std::future::pending);
+        tokio::pin!(a, b);
+        assert!(futures_util::poll!(&mut a).is_pending());
+        assert!(futures_util::poll!(&mut b).is_pending());
+        // Both replies arrive before the executor polls either waiter.
+        pool.recycle(first);
+        pool.recycle(second);
+        let ((a, cached_a), (b, cached_b)) =
+            timeout(Duration::from_secs(1), async { tokio::try_join!(a, b) })
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(cached_a && cached_b);
+        assert!(!Arc::ptr_eq(&a.driver, &b.driver));
+        assert!(pool.take().is_none());
+        assert_eq!(pool.available.lock().unwrap().waiting, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiters_leave_only_one_idle_http1_session() {
+        let pool = Pool::default();
+        let (first, _one) = http1_session().await;
+        let (second, _two) = http1_session().await;
+        let (third, _three) = http1_session().await;
+        {
+            let waiting = pool.checkout(std::future::pending);
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            pool.recycle(first);
+            pool.recycle(second);
+            pool.recycle(third);
+            assert_eq!(pool.available.lock().unwrap().handoffs.len(), 1);
+        }
+        {
+            let available = pool.available.lock().unwrap();
+            assert_eq!(available.waiting, 0);
+            assert_eq!(available.handoffs.capacity(), 0);
+        }
+        assert!(pool.take().is_some());
         assert!(pool.take().is_none());
     }
 

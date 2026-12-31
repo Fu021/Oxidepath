@@ -1,5 +1,6 @@
 """核对 DNS 上游会话计数、进程归属和负载应答。"""
 
+from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -46,6 +47,35 @@ class TailnetDNSTests(unittest.TestCase):
                 bench.query(1, "b.h2.test")
             with self.assertRaises(ValueError):
                 bench.query(1, "a.h2.test")
+
+    def test_busy_burst_counts_all_parallel_sessions_and_restores_the_server(self):
+        accepted, returned = Event(), Event()
+        server = SimpleNamespace(server_address=("8.8.8.8", 443), sessions={}, get_request=accepted.set)
+        lab = SimpleNamespace(endpoints=[server], dns=1)
+        threads = []
+
+        def answer(_, name):
+            _, group, slot = name.split(".")[0].split("-")
+            if group == "1":
+                if slot == "0":
+                    threads.append(Thread(target=server.get_request, daemon=True))
+                    threads[0].start()
+                self.assertTrue(returned.wait(5))
+            server.sessions[name + "."] = slot
+            server.before_reply(name + ".")
+            if group == "0":
+                returned.set()
+
+        with patch.object(bench, "query", side_effect=answer):
+            result = bench.busy_burst(lab, size=3)
+        threads[0].join(timeout=1)
+        self.assertTrue(accepted.is_set())
+        self.assertEqual(result["concurrent_waiters"], 3)
+        self.assertEqual(result["reused"], 3)
+        self.assertEqual(result["delivered"], 6)
+        self.assertIsNotNone(result["elapsed_ms"])
+        self.assertFalse(hasattr(server, "before_reply"))
+        self.assertEqual(server.get_request, accepted.set)
 
     def test_delayed_handshake_records_timeout_separately_from_answer_failures(self):
         answers = [{"rcode": 0, "aa": True, "ra": True, "answers": [[name + ".", 1, 1, 60, "192.0.2.45"]]}
