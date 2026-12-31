@@ -1,0 +1,533 @@
+--- a/src/inbound/socks5_udp.rs
++++ b/src/inbound/socks5_udp.rs
+@@ -16 +16 @@
+-    sync::{Mutex, Semaphore, mpsc, watch},
++    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, watch},
+@@ -49 +49 @@
+-/// 直连会话每次被唤醒后最多连续转发的回包数。
++/// 直连和 SOCKS5 会话每次被唤醒后最多连续转发的回包数。
+@@ -54,0 +55,22 @@
++}
++
++/// TUN may borrow buffer space from a shared budget during bursts. Return
++/// that space as soon as the session takes the packet off the queue.
++pub(super) enum PacketQueue {
++    Plain(mpsc::Receiver<Packet>),
++    Tun(mpsc::Receiver<(Packet, Option<OwnedSemaphorePermit>)>),
++}
++
++impl From<mpsc::Receiver<Packet>> for PacketQueue {
++    fn from(receiver: mpsc::Receiver<Packet>) -> Self {
++        Self::Plain(receiver)
++    }
++}
++
++impl PacketQueue {
++    pub(super) async fn recv(&mut self) -> Option<Packet> {
++        match self {
++            Self::Plain(receiver) => receiver.recv().await,
++            Self::Tun(receiver) => receiver.recv().await.map(|(packet, _)| packet),
++        }
++    }
+@@ -613 +635,7 @@
+-                    receiver, reply, &snapshot, &inbound, &manager, context, shortcut,
++                    receiver.into(),
++                    reply,
++                    &snapshot,
++                    &inbound,
++                    &manager,
++                    context,
++                    shortcut,
+@@ -727 +755 @@
+-        // 同一轮 select 里关闭通知和回包可能同时就绪。直接转发还会一次取出
++        // 同一轮 select 里关闭通知和回包可能同时就绪。直连和 SOCKS5 还会一次取出
+@@ -755 +783 @@
+-    receiver: &mut mpsc::Receiver<Packet>,
++    receiver: &mut PacketQueue,
+@@ -792 +820 @@
+-    receiver: mpsc::Receiver<Packet>,
++    receiver: impl Into<PacketQueue>,
+@@ -801 +829,7 @@
+-        receiver, reply, snapshot, inbound, manager, context, None,
++        receiver.into(),
++        reply,
++        snapshot,
++        inbound,
++        manager,
++        context,
++        None,
+@@ -806 +840 @@
+-    mut receiver: mpsc::Receiver<Packet>,
++    mut receiver: PacketQueue,
+@@ -1061,0 +1096,18 @@
++                    #[cfg(windows)]
++                    if matches!(receiver, PacketQueue::Tun(_))
++                        && let Socks5Relay::Socket(path) = &opened.datagrams
++                    {
++                        // Windows has a small default UDP receive queue. A TUN
++                        // burst can return many replies before the next poll.
++                        let socket = socket2::SockRef::from(path.socket());
++                        let bytes = match std::env::var("OXIDEPATH_TEST_RING").as_deref() {
++                            Ok("buf256") => 256 << 10,
++                            Ok("buf1") => 1 << 20,
++                            Ok("buf2") => 2 << 20,
++                            Ok("no-raise") => 0,
++                            _ => 4 << 20,
++                        };
++                        if socket.recv_buffer_size().is_ok_and(|size| size < bytes) {
++                            let _ = socket.set_recv_buffer_size(bytes);
++                        }
++                    }
+@@ -1351,3 +1403,18 @@
+-                let Ok(size) = result else { break };
+-                let Some((source, payload)) = parse_reply(&proxy_buffer[..size]) else { break };
+-                send_reply(reply.as_mut(), source, payload, &reverse, guard.as_ref(), &mut encoded).await;
++                let mut result = result;
++                let mut remaining = REPLY_BATCH;
++                let failed = loop {
++                    let Ok(size) = result else { break true };
++                    let Some((source, payload)) = parse_reply(&proxy_buffer[..size]) else { break true };
++                    send_reply(reply.as_mut(), source, payload, &reverse, guard.as_ref(), &mut encoded).await;
++                    remaining -= 1;
++                    if remaining == 0 {
++                        break false;
++                    }
++                    let Some(next) = association.as_ref().and_then(|relay| relay.datagrams.try_recv(&mut proxy_buffer)) else {
++                        break false;
++                    };
++                    result = next;
++                };
++                if failed {
++                    break;
++                }
+--- a/src/inbound/tun.rs
++++ b/src/inbound/tun.rs
+@@ -15 +15 @@
+-    sync::{Mutex, Semaphore, mpsc},
++    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
+@@ -22 +22 @@
+-    socks5_udp::{DatagramReply, Packet, run_session},
++    socks5_udp::{DatagramReply, Packet, PacketQueue, run_session},
+@@ -74,0 +75,4 @@
++/// Keep the normal allowance per source. All sources together may queue
++/// at most 8 MiB of extra payload and at most 8192 extra datagrams.
++const BURST_BYTES: usize = 8 * 1024 * 1024;
++const BURST_QUEUE: usize = 1024;
+@@ -1260 +1264 @@
+-    let (stack, runner, udp, tcp) = StackBuilder::default()
++    let builder = StackBuilder::default()
+@@ -1265,2 +1269,6 @@
+-        .tcp_send_buffer_size(TCP_BUFFER_SIZE)
+-        .build()?;
++        .tcp_send_buffer_size(TCP_BUFFER_SIZE);
++    // Wintun uploads benefit from a larger advertised receive window. Bound
++    // the total extra window space, and keep the reader bridge small.
++    #[cfg(windows)]
++    let builder = builder.tcp_recv_burst(160 * 1024, 32, 16 * 1024);
++    let (stack, runner, udp, tcp) = builder.build()?;
+@@ -1554,0 +1563,26 @@
++type Queued = (Packet, Option<OwnedSemaphorePermit>);
++
++/// A stalled flow must not block unrelated traffic, including DNS.
++fn enqueue(
++    sender: &mpsc::Sender<Queued>,
++    packet: Packet,
++    budget: &Arc<Semaphore>,
++) -> Result<(), Packet> {
++    let slot = match sender.try_reserve() {
++        Ok(slot) => slot,
++        Err(mpsc::error::TrySendError::Full(())) => return Ok(()),
++        Err(mpsc::error::TrySendError::Closed(())) => return Err(packet),
++    };
++    let permit = if sender.max_capacity() - sender.capacity() > QUEUE_SIZE {
++        let charge = packet.payload.capacity().max(1024) as u32;
++        let Ok(extra) = Arc::clone(budget).try_acquire_many_owned(charge) else {
++            return Ok(());
++        };
++        Some(extra)
++    } else {
++        None
++    };
++    slot.send((packet, permit));
++    Ok(())
++}
++
+@@ -1564 +1598 @@
+-        HashMap::<SocketAddr, mpsc::Sender<Packet>>::new(),
++        HashMap::<SocketAddr, mpsc::Sender<Queued>>::new(),
+@@ -1566,0 +1601 @@
++    let budget = Arc::new(Semaphore::new(BURST_BYTES));
+@@ -1603,3 +1638,3 @@
+-            match sender.try_send(packet) {
+-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
+-                Err(mpsc::error::TrySendError::Closed(packet)) => packet,
++            match enqueue(sender, packet, &budget) {
++                Ok(()) => continue,
++                Err(packet) => packet,
+@@ -1613,2 +1648,2 @@
+-        let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
+-        let _ = sender.try_send(packet);
++        let (sender, receiver) = mpsc::channel(BURST_QUEUE);
++        let _ = sender.try_send((packet, None));
+@@ -1628 +1663 @@
+-                receiver,
++                PacketQueue::Tun(receiver),
+@@ -1651,0 +1687,58 @@
++
++    fn udp_packet(size: usize) -> Packet {
++        Packet {
++            target: transparent::target(([127, 0, 0, 1], 10000).into()),
++            payload: vec![0x42; size],
++        }
++    }
++
++    #[tokio::test]
++    async fn udp_bursts_share_space_without_using_another_sources_normal_slots() {
++        let budget = Arc::new(Semaphore::new(8192));
++        let (first, rx) = mpsc::channel(BURST_QUEUE);
++        let mut first_rx = PacketQueue::Tun(rx);
++        for _ in 0..QUEUE_SIZE {
++            assert!(enqueue(&first, udp_packet(1), &budget).is_ok());
++        }
++        assert_eq!(budget.available_permits(), 8192);
++        assert!(enqueue(&first, udp_packet(8192), &budget).is_ok());
++        assert_eq!(budget.available_permits(), 0);
++
++        let (second, second_rx) = mpsc::channel(BURST_QUEUE);
++        for _ in 0..=QUEUE_SIZE {
++            assert!(enqueue(&second, udp_packet(1), &budget).is_ok());
++        }
++        assert_eq!(second_rx.len(), QUEUE_SIZE);
++        for _ in 0..QUEUE_SIZE {
++            assert_eq!(first_rx.recv().await.unwrap().payload, [0x42]);
++        }
++        assert_eq!(budget.available_permits(), 0);
++        assert_eq!(first_rx.recv().await.unwrap().payload.len(), 8192);
++        assert_eq!(budget.available_permits(), 8192);
++
++        assert!(enqueue(&second, udp_packet(0), &budget).is_ok());
++        assert_eq!(second_rx.len(), QUEUE_SIZE + 1);
++        assert_eq!(budget.available_permits(), 8192 - 1024);
++        drop(second_rx);
++        assert_eq!(budget.available_permits(), 8192);
++        let retry = enqueue(&second, udp_packet(9), &budget).unwrap_err();
++        assert_eq!(retry.payload.len(), 9);
++    }
++
++    #[test]
++    fn full_udp_queue_preserves_the_oldest_datagrams_and_releases_permits_on_drop() {
++        let budget = Arc::new(Semaphore::new(BURST_BYTES));
++        let (sender, mut receiver) = mpsc::channel(BURST_QUEUE);
++        assert!(enqueue(&sender, udp_packet(7), &budget).is_ok());
++        for _ in 0..BURST_QUEUE {
++            assert!(enqueue(&sender, udp_packet(1), &budget).is_ok());
++        }
++        assert_eq!(receiver.len(), BURST_QUEUE);
++        assert_eq!(
++            budget.available_permits(),
++            BURST_BYTES - (BURST_QUEUE - QUEUE_SIZE) * 1024
++        );
++        assert_eq!(receiver.try_recv().unwrap().0.payload.len(), 7);
++        drop(receiver);
++        assert_eq!(budget.available_permits(), BURST_BYTES);
++    }
+--- a/src/inbound/tun/windows.rs
++++ b/src/inbound/tun/windows.rs
+@@ -225 +225 @@
+-            .ring_capacity(0x80_0000)
++            .ring_capacity(0x40_0000)
+--- a/src/outbound/socks5.rs
++++ b/src/outbound/socks5.rs
+@@ -159,5 +159 @@
+-            if let Some(data) = self.headers.strip_relay(&buffer[..size]) {
+-                let len = data.len();
+-                if len != size {
+-                    buffer.copy_within(size - len..size, 0);
+-                }
++            if let Some(len) = self.strip_relay(&mut buffer[..size]) {
+@@ -166,0 +163,9 @@
++    }
++
++    fn strip_relay(&self, packet: &mut [u8]) -> Option<usize> {
++        let len = self.headers.strip_relay(packet)?.len();
++        let offset = packet.len() - len;
++        if offset != 0 {
++            packet.copy_within(offset.., 0);
++        }
++        Some(len)
+@@ -272,0 +278,13 @@
++        }
++    }
++
++    /// Take one already queued reply. A wrapped packet transport must be
++    /// polled through its asynchronous reader.
++    pub(crate) fn try_recv(&self, buffer: &mut [u8]) -> Option<io::Result<usize>> {
++        let Self::Socket(path) = self else {
++            return None;
++        };
++        match path.socket.try_recv(buffer) {
++            Ok(len) => path.strip_relay(&mut buffer[..len]).map(Ok),
++            Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
++            Err(err) => Some(Err(err)),
+@@ -1073,2 +1091,27 @@
+-    }
+-}
++
++        // Queued replies use the same outer source check and inner header
++        // parsing, including a change in the address family and header size.
++        let path = Socks5Relay::Socket(datagrams);
++        assert!(path.try_recv(&mut buf).is_none());
++        let mut v6 = header("127.0.0.1", 4000);
++        v6.extend_from_slice(&header("::1", 5002));
++        v6.extend_from_slice(b"second");
++        relay.send_to(&bad, target).await.unwrap();
++        relay.send_to(&v6, target).await.unwrap();
++        let size = tokio::time::timeout(std::time::Duration::from_secs(2), async {
++            let Socks5Relay::Socket(socket) = &path else {
++                unreachable!()
++            };
++            loop {
++                socket.socket().readable().await.unwrap();
++                if let Some(result) = path.try_recv(&mut buf) {
++                    break result.unwrap();
++                }
++            }
++        })
++        .await
++        .unwrap();
++        assert_eq!(&buf[..size], b"second");
++        assert!(path.try_recv(&mut buf).is_none());
++    }
++}
+--- a/vendor/netstack-smoltcp/src/stack.rs
++++ b/vendor/netstack-smoltcp/src/stack.rs
+@@ -17 +17 @@
+-    tcp::TcpListener,
++    tcp::{ReceiveBuffers, TcpListener},
+@@ -31 +31 @@
+-    tcp_recv_buffer_size: u32,
++    receive: ReceiveBuffers,
+@@ -52 +52 @@
+-            tcp_recv_buffer_size: 0x3FFF * 20,
++            receive: ReceiveBuffers::fixed(0x3FFF * 20),
+@@ -98 +98,11 @@
+-        self.tcp_recv_buffer_size = size;
++        self.receive.window = size;
++        self
++    }
++
++    /// Limit the reader bridge independently of the socket receive window.
++    /// At most `slots` live sockets can have the larger window. Existing sockets
++    /// keep their original capacities, including while closing.
++    pub fn tcp_recv_burst(mut self, window: u32, slots: usize, bridge_limit: u32) -> Self {
++        self.receive.large_window = window;
++        self.receive.large_slots = slots;
++        self.receive.bridge_limit = bridge_limit.max(1);
+@@ -176 +186 @@
+-                self.tcp_recv_buffer_size,
++                self.receive,
+@@ -330 +340 @@
+-        assert_eq!(d.tcp_recv_buffer_size, 0x3FFF * 20);
++        assert_eq!(d.receive.window, 0x3FFF * 20);
+@@ -336 +346 @@
+-        assert_eq!(b.tcp_recv_buffer_size, 1 << 20);
++        assert_eq!(b.receive.window, 1 << 20);
+--- a/vendor/netstack-smoltcp/src/tcp.rs
++++ b/vendor/netstack-smoltcp/src/tcp.rs
+@@ -150,0 +151,29 @@
++/// Window and reader bridge capacities for a newly accepted connection.
++#[derive(Clone, Copy)]
++pub(super) struct ReceiveBuffers {
++    pub(super) window: u32,
++    pub(super) bridge_limit: u32,
++    pub(super) large_window: u32,
++    pub(super) large_slots: usize,
++}
++
++impl ReceiveBuffers {
++    pub(super) fn fixed(window: u32) -> Self {
++        Self {
++            window,
++            bridge_limit: u32::MAX,
++            large_window: 0,
++            large_slots: 0,
++        }
++    }
++
++    fn capacities(self, open: usize) -> (u32, u32) {
++        let window = if open < self.large_slots {
++            self.large_window.max(self.window)
++        } else {
++            self.window
++        };
++        (window, window.min(self.bridge_limit))
++    }
++}
++
+@@ -162 +191 @@
+-        tcp_recv_buffer_size: u32,
++        receive: ReceiveBuffers,
+@@ -170 +199 @@
+-                v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, socket_rx, stream_tx, tcp_recv_buffer_size, tcp_send_buffer_size) => v,
++                v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, socket_rx, stream_tx, receive, tcp_send_buffer_size) => v,
+@@ -250 +279 @@
+-        tcp_recv_buffer_size: u32,
++        receive: ReceiveBuffers,
+@@ -273,0 +303,3 @@
++                // Only the first few live sockets can use a larger window.
++                // Account for sockets still draining data or waiting for FIN.
++                let (window, bridge) = receive.capacities(sockets.len());
+@@ -275 +307 @@
+-                    TcpSocketBuffer::new(vec![0u8; tcp_recv_buffer_size as usize]),
++                    TcpSocketBuffer::new(vec![0u8; window as usize]),
+@@ -292 +324 @@
+-                    tcp_recv_buffer_size,
++                    bridge,
+@@ -515 +547 @@
+-        tcp_recv_buffer_size: u32,
++        receive: ReceiveBuffers,
+@@ -531 +563 @@
+-            tcp_recv_buffer_size,
++            receive,
+--- a/vendor/netstack-smoltcp/src/tcp/tests.rs
++++ b/vendor/netstack-smoltcp/src/tcp/tests.rs
+@@ -3,0 +4,13 @@
++
++#[test]
++fn receive_windows_keep_the_bridge_bounded_and_fall_back_under_load() {
++    let mut buffers = ReceiveBuffers::fixed(40);
++    assert_eq!(buffers.capacities(0), (40, 40));
++    buffers.large_window = 160;
++    buffers.large_slots = 2;
++    buffers.bridge_limit = 16;
++    assert_eq!(buffers.capacities(0), (160, 16));
++    assert_eq!(buffers.capacities(1), (160, 16));
++    assert_eq!(buffers.capacities(2), (40, 16));
++    assert_eq!(buffers.capacities(100), (40, 16));
++}
+@@ -201 +214,2 @@
+-    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
++    let (runner, mut listener) =
++        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(16), 64).unwrap();
+@@ -241 +255,2 @@
+-    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
++    let (runner, mut listener) =
++        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(16), 64).unwrap();
+@@ -251 +266,3 @@
+-        tx.send(dest.segment(1, Some(ack), true, b"")).await.unwrap();
++        tx.send(dest.segment(1, Some(ack), true, b""))
++            .await
++            .unwrap();
+@@ -299 +316,2 @@
+-    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
++    let (runner, mut listener) =
++        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(16), 64).unwrap();
+@@ -393 +411,2 @@
+-    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
++    let (runner, mut listener) =
++        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(16), 64).unwrap();
+@@ -501 +520,2 @@
+-    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
++    let (runner, mut listener) =
++        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(16), 64).unwrap();
+@@ -533 +553,2 @@
+-    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
++    let (runner, mut listener) =
++        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(16), 64).unwrap();
+--- a/compat/platform_smoke.py
++++ b/compat/platform_smoke.py
+@@ -136,0 +137,21 @@
++        if command == 3:
++            import select
++            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
++                udp.bind(("127.0.0.1", 0))
++                udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024**2)
++                stream.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", udp.getsockname()[1]))
++                while True:
++                    r, _, _ = select.select([stream, udp], [], [], 45)
++                    if not r or stream in r:
++                        break
++                    payload, client = udp.recvfrom(16384)
++                    if client[0] != "127.0.0.1" or not payload.startswith(b"\x00\x00\x00\x01"):
++                        continue
++                    if payload[4:10] != socket.inet_aton(TUN_LOAD_HOST) + struct.pack("!H", 34051):
++                        continue
++                    if payload[10:14] != b"ring":
++                        continue
++                    batch, seq = struct.unpack("!II", payload[14:22])
++                    self.server.arrived.setdefault(batch, set()).add(seq)
++                    udp.sendto(payload, client)
++            return
+@@ -645 +666 @@
+-                {"name": "node", "type": "socks5", "server": "127.0.0.1", "port": self.fixtures.node},
++                {"name": "node", "type": "socks5", "server": "127.0.0.1", "port": self.fixtures.node, "udp": True},
+@@ -1174,0 +1196,53 @@
++    def udp_bursts(self):
++        node = self.fixtures.node_server
++        node.arrived = {}
++        self.bursts = []
++        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stream:
++            stream.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024**2)
++            stream.connect((TUN_LOAD_HOST, 34051))
++            stream.settimeout(5)
++            payload = b"ring" + struct.pack("!II", 0, 0) + b"x" * 116
++            stream.send(payload)
++            if stream.recv(16384) != payload:
++                raise Failure("wrong warmup")
++            batch = 0
++            for count, size, chunk in ((128, 1200, 32), (128, 8192, 32),
++                                       (512, 1200, 512), (512, 8192, 512), (1024, 8192, 1024)):
++                body = b"x" * (size - 12)
++                for i in range(5):
++                    batch += 1
++                    start = time.perf_counter()
++                    received = set()
++                    duplicates = 0
++                    for offset in range(0, count, chunk):
++                        for seq in range(offset, offset + chunk):
++                            stream.send(b"ring" + struct.pack("!II", batch, seq) + body)
++                        deadline = time.perf_counter() + 0.4
++                        want = offset + chunk
++                        while len(received) < want:
++                            budget = deadline - time.perf_counter()
++                            if budget <= 0:
++                                break
++                            stream.settimeout(budget)
++                            try:
++                                result = stream.recv(16384)
++                            except socket.timeout:
++                                break
++                            if result[:4] != b"ring":
++                                raise Failure("UDP echo mismatch")
++                            tag, seq = struct.unpack("!II", result[4:12])
++                            if tag != batch:
++                                continue
++                            if result[12:] != body or seq >= count:
++                                raise Failure("UDP sequence mismatch")
++                            duplicates += int(seq in received)
++                            received.add(seq)
++                    row = {"index":i, "size":size, "sent":count, "burst":chunk,
++                           "arrived":len(node.arrived.get(batch, set())), "received":len(received),
++                           "duplicates":duplicates, "seconds":time.perf_counter()-start}
++                    self.bursts.append(row)
++                    print("udp", os.environ["OXIDEPATH_TEST_RING"], row, flush=True)
++            self.memory["burst.loaded"] = self.host.rss()
++        time.sleep(28)
++        self.memory["burst.settled"] = self.host.rss()
++
+@@ -1286,0 +1361 @@
++            self.udp_bursts()
+@@ -1552,0 +1628,2 @@
++        for label in ("buf256", "buf1", "buf2", "no-raise"):
++            programs[label] = arguments.program
+@@ -1553,0 +1631 @@
++            os.environ["OXIDEPATH_TEST_RING"] = name
+@@ -1557 +1635 @@
+-                          arguments.windows_strict, arguments.route_recovery)
++                          arguments.windows_strict, route_recovery=False)
+@@ -1564,0 +1643,2 @@
++            report[name]["bursts"] = getattr(smoke, "bursts", [])
++            report[name]["counters"] = getattr(smoke, "counters", [])
+@@ -1566,0 +1647,2 @@
++    for name in ("buf256", "buf1", "buf2", "no-raise"):
++        failures += compare(report[name]["results"], reference["results"])

@@ -1,0 +1,130 @@
+--- a/compat/platform_smoke.py
++++ b/compat/platform_smoke.py
+@@ -136,0 +137,31 @@
++        if command == 3:
++            import select
++            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
++                udp.bind(("127.0.0.1", 0))
++                udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024**2)
++                stream.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", udp.getsockname()[1]))
++                while True:
++                    r, _, _ = select.select([stream, udp], [], [], 45)
++                    if not r or stream in r:
++                        break
++                    payload, client = udp.recvfrom(16384)
++                    if client[0] != "127.0.0.1" or not payload.startswith(b"\x00\x00\x00\x01"):
++                        continue
++                    if payload[4:10] != socket.inet_aton(TUN_LOAD_HOST) + struct.pack("!H", 34051):
++                        continue
++                    if payload[10:14] == b"repl":
++                        batch, index, count, size = struct.unpack("!IIII", payload[14:30])
++                        if count > 1024 or size not in (1200, 8192) or index >= 8:
++                            raise Failure("bad reply request")
++                        prefix = payload[:10] + b"copy" + struct.pack("!II", batch, index)
++                        body = bytes([index + 1]) * (size - 16)
++                        for seq in range(count):
++                            udp.sendto(prefix + struct.pack("!I", seq) + body, client)
++                        self.server.replied[batch, index] = count
++                        continue
++                    if payload[10:14] != b"ring":
++                        continue
++                    batch, seq = struct.unpack("!II", payload[14:22])
++                    self.server.arrived.setdefault(batch, set()).add(seq)
++                    udp.sendto(payload, client)
++            return
+@@ -645 +676 @@
+-                {"name": "node", "type": "socks5", "server": "127.0.0.1", "port": self.fixtures.node},
++                {"name": "node", "type": "socks5", "server": "127.0.0.1", "port": self.fixtures.node, "udp": True},
+@@ -1174,0 +1206,74 @@
++    def udp_bursts(self):
++        import select
++        node = self.fixtures.node_server
++        node.arrived = {}
++        node.replied = {}
++        self.bursts = []
++        with contextlib.ExitStack() as cleanup:
++            streams = []
++            for idx in range(8):
++                sock = cleanup.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
++                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024**2)
++                sock.connect((TUN_LOAD_HOST, 34051))
++                sock.settimeout(10)
++                payload = b"ring" + struct.pack("!II", 0, idx) + b"x" * 116
++                sock.send(payload)
++                if sock.recv(16384) != payload:
++                    raise Failure("UDP warmup failed")
++                streams.append(sock)
++            self.memory["assoc.idle"] = self.host.rss()
++            groups = [(1, 512, 1200), (1, 512, 8192), (1, 1024, 8192), (4, 512, 1200),
++                      (4, 512, 8192), (8, 256, 8192)]
++            batch = 0
++            for turn in range(5):
++                for n, count, size in groups[turn:] + groups[:turn]:
++                    batch += 1
++                    active = streams[:n]
++                    bodies = [bytes([i + 1]) * (size - 16) for i in range(n)]
++                    received = [set() for _ in active]
++                    duplicates = 0
++                    stale = 0
++                    start = time.perf_counter()
++                    for i, stream in enumerate(active):
++                        stream.send(b"repl" + struct.pack("!IIII", batch, i, count, size))
++                    deadline = start + 1.0
++                    total = 0
++                    while total < n * count:
++                        budget = deadline - time.perf_counter()
++                        if budget <= 0:
++                            break
++                        ready, _, _ = select.select(active, [], [], budget)
++                        for stream in ready:
++                            data = stream.recv(16384)
++                            if data[:4] != b"copy":
++                                raise Failure("bad reply")
++                            tag, index, seq = struct.unpack("!III", data[4:16])
++                            if tag < batch:
++                                stale += 1
++                                continue
++                            if tag != batch or index != active.index(stream) or seq >= count or data[16:] != bodies[index]:
++                                raise Failure("cross-session delivery or malformed reply")
++                            if seq in received[index]:
++                                duplicates += 1
++                            else:
++                                received[index].add(seq)
++                                total += 1
++                    elapsed = time.perf_counter() - start
++                    for _ in range(100):
++                        if all((batch, i) in node.replied for i in range(n)):
++                            break
++                        time.sleep(0.01)
++                    sent = sum(node.replied.get((batch, i), 0) for i in range(n))
++                    if sent != n * count:
++                        raise Failure("incomplete sends")
++                    row = {"index":turn, "size":size, "sessions":n, "burst":count, "sent":sent,
++                           "received": total, "by_session":[len(r) for r in received], "duplicates":duplicates,
++                           "stale":stale, "seconds":elapsed, "rss_kib":self.host.rss()}
++                    self.bursts.append(row)
++                    print("udp-rx", os.environ["OXIDEPATH_TEST_RING"], row, flush=True)
++                    time.sleep(0.04)
++            self.memory["burst.loaded"] = self.host.rss()
++        time.sleep(28)
++        self.memory["burst.settled"] = self.host.rss()
++
++
+@@ -1286,0 +1392 @@
++            self.udp_bursts()
+@@ -1553 +1659,5 @@
+-        for name, program in programs.items():
++        for label in ("buf256", "buf1", "buf2", "no-raise"):
++            programs[label] = arguments.program
++        for name in ("buf256", "buf1", "buf2", "no-raise", "oxidepath", "mihomo"):
++            program = programs[name]
++            os.environ["OXIDEPATH_TEST_RING"] = name
+@@ -1557 +1667 @@
+-                          arguments.windows_strict, arguments.route_recovery)
++                          arguments.windows_strict, route_recovery=False)
+@@ -1564,0 +1675,2 @@
++            report[name]["bursts"] = getattr(smoke, "bursts", [])
++            report[name]["counters"] = getattr(smoke, "counters", [])
+@@ -1566,0 +1679,2 @@
++    for name in ("buf256", "buf1", "buf2", "no-raise"):
++        failures += compare(report[name]["results"], reference["results"])
