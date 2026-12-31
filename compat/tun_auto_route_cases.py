@@ -812,6 +812,15 @@ def restore_cases(binary, settings, mixed, controller):
             assert reloaded[f"descriptor-default-ipv{family}-{protocol}"] == expected + " echo", reloaded
             count += 1
     count += manual_cleanup_cases(binary, settings, mixed, controller)
+    # Named listeners must also restore policy rules on SIGTERM without a controller reload.
+    with network():
+        original = state()
+        config = named_ping_tun(settings)
+        with run.running_process(binary, json.dumps(config), mixed):
+            wait_for_controller(controller)
+            wait_for_routes(2022, 9000)
+        assert state() == original, "named TUN changed the host's routes or rules on exit"
+        count += 1
     # Without nftables the rules are only looked at every ten seconds.
     contents = json.dumps(settings | {"tun": settings["tun"] | {"auto-redirect": True}})
     with without_nftables(), network() as services:
@@ -993,6 +1002,14 @@ def manual_ipv6_cases(binary, settings, mixed, controller):
     return results
 
 
+def named_ping_tun(config):
+    return config | {"tun": {"enable": False}, "listeners": [config["tun"] | {
+        "name": "PingTun", "type": "tun", "inet4-address": ["198.18.0.1/30"],
+        "inet6-address": ["fdfe:dcba:9876::1/126"], "auto-route": True, "auto-detect-interface": True,
+        "disable-icmp-forwarding": True,
+    }]}
+
+
 def icmp_cases(binary, settings, mixed, controller):
     import run
 
@@ -1012,10 +1029,8 @@ def icmp_cases(binary, settings, mixed, controller):
                 },
             }
             if variant == "named":
-                config = config | {"tun": {"enable": False}, "listeners": [tun | {
-                    "name": "PingTun", "type": "tun", "inet4-address": ["198.18.0.1/30"],
-                    "inet6-address": ["fdfe:dcba:9876::1/126"],
-                }]}
+                config = named_ping_tun(config)
+                original = routing(2022, 9000)
             with run.running_service(binary, json.dumps(config), mixed):
                 wait_for_controller(controller)
                 wait_for_routes(2022, 9000)
@@ -1048,6 +1063,13 @@ def icmp_cases(binary, settings, mixed, controller):
                         result[key + "missing-v6"] = ping("2001:db8::200")
                     time.sleep(max(0, start + 2.1 - time.monotonic()))
                     result[key + "udp-session-retained"] = initial == session()
+                if variant == "named":
+                    # The reference leaves named policy rules on SIGTERM. Disable it first
+                    # so the following manual route checks see their own routing table.
+                    response = update(controller, payload=json.dumps(config | {"listeners": []}))
+                    assert response["status"] == 204, response
+            if variant == "named":
+                assert routing(2022, 9000) == original, "named ICMP routes or rules leaked"
     return result
 
 

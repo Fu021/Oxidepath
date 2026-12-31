@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import errno
 import ipaddress
 import json
 import select
@@ -6,6 +7,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import time
 from socketserver import BaseRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -92,6 +94,51 @@ def vmess_client(fixture, port, authority):
                 process.wait(timeout=TIMEOUT)
 
 
+def xudp_sessions(port, authority, protocol, connect, client, stream, origin):
+    target = origin.getsockname()
+    identifier = b'\x01\x02\x03\x04\x05\x06\x07\x08'
+    header = b'\x00\x00\x01\x01\x02' + address(*target) + identifier
+
+    def start(uplink, payload):
+        uplink.sendall(frame(header) + frame(payload))
+        data, peer = origin.recvfrom(65535)
+        assert data == payload, data
+        return peer
+
+    def answer(reader, peer, payload, *, new=False):
+        origin.sendto(payload, peer)
+        if new and protocol == 'vless':
+            assert reader.read(2) == b'\x00\x00'
+        result = read_mux(reader)
+        assert result == (0, 2, 1, b'\x02' + address(*target), payload), result
+
+    source = start(client, b'first')
+    with connect(port, authority) as (other, reader):
+        second = start(other, b'second')
+        answer(reader, second, b'for second', new=True)
+        answer(stream, source, b'late first')
+    client.sendall(mux(0, 2, payload=b'again'))
+    data, kept = origin.recvfrom(65535)
+    assert data == b'again', data
+    answer(stream, kept, b'after second closed')
+    # Reserve the closed connection's UDP port before reconnecting. Otherwise
+    # the kernel may choose the same ephemeral port again for a new socket.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as previous:
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            try:
+                previous.bind(second)
+                break
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        with connect(port, authority) as (other, reader):
+            third = start(other, b'third')
+            answer(reader, third, b'for third', new=True)
+    return {'independent': second != source, 'retained': kept == source, 'fresh': third not in (source, second)}
+
+
 def exercise_vless_mux_inbound(binary, running_service):
     return exercise_mux(binary, running_service, 'vless', vless_client)
 
@@ -174,6 +221,9 @@ def exercise_mux(binary, running_service, protocol, connect):
                 results[f'{prefix}-udp-independent'] = [
                     result[0], second_peer != peer, result[4].hex(),
                 ]
+                results[f'{prefix}-xudp-sessions'] = xudp_sessions(
+                    port, authority, protocol, connect, client, stream, first_udp,
+                )
                 client.sendall(mux(57487, 2, payload=b'unknown stream') + mux(0, 4))
                 result = read_mux(stream)
                 results[f'{prefix}-unknown-stream'] = list(result[:3])
