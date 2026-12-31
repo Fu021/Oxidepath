@@ -477,7 +477,7 @@ rules:
 
 启用自动路由时，Linux 的 `dns-mode` 默认为 `hijack`，把转发来的 DNS 查询改投 TUN。设为 `native` 或 `disabled` 时不安装这些改投规则。除 `disabled` 外，当内置解析器启用且存在 `resolvectl` 时，还会把 systemd-resolved 的默认解析指向 TUN，退出时还原。`disabled` 不会关闭已进入 TUN 的报文所匹配的 `dns-hijack`。
 
-顶层 `tun` 与 mihomo 一致，不读取 `inet4-address`：TUN 的 IPv4 地址取 `dns.fake-ip-range` 首个地址的 `/30`，IPv6 地址使用 `inet6-address`（默认 `fdfe:dcba:9876::1/126`）。关闭顶层 `ipv6` 或系统检测不到可用的 IPv6 单播地址时，不分配 TUN IPv6 地址，也不启用 IPv6 fake-IP。环境变量 `SKIP_SYSTEM_IPV6_CHECK=1` 可跳过系统探测。需要自定义 IPv4 地址时使用命名 TUN 监听器。`gso`、`exclude-src-port`、`exclude-dst-port`、`loopback-address`、`include-package`、`udp-timeout`、`congestion-controller`、`file-descriptor`、`recvmsgx` 等选项按 mihomo 的类型校验并在 `GET /configs` 中回显，在 Linux 上不改变转发。
+顶层 `tun` 与 mihomo 一致，不读取 `inet4-address`：TUN 的 IPv4 地址取 `dns.fake-ip-range` 首个地址的 `/30`，IPv6 地址使用 `inet6-address`（默认 `fdfe:dcba:9876::1/126`）。关闭顶层 `ipv6` 或系统没有配置全局单播 IPv6 地址时，不分配 TUN IPv6 地址，也不启用 IPv6 fake-IP。检测时计入唯一本地地址（ULA）和已停用网卡保留的地址，排除 IPv4 映射地址、回环和链路本地地址。读取接口列表失败时仍允许 IPv6。环境变量 `SKIP_SYSTEM_IPV6_CHECK=1` 可跳过系统探测。需要自定义 IPv4 地址时使用命名 TUN 监听器。`gso`、`exclude-src-port`、`exclude-dst-port`、`loopback-address`、`include-package`、`udp-timeout`、`congestion-controller`、`file-descriptor`、`recvmsgx` 等选项按 mihomo 的类型校验并在 `GET /configs` 中回显，在 Linux 上不改变转发。
 
 出口探测从主路由表选取接口，并在路由变化后更新新建连接的出口。重载、关闭 TUN 和正常退出会清理本进程安装的路由和策略规则。进程被强制终止时规则会遗留，下次以 `auto-route` 启动会先清除规则优先级区间（默认 `9000` 至 `9010`）内 IPv4 和 IPv6 的全部规则，`auto-redirect` 遗留的 nftables 表也会一并删除，再重新安装。与 mihomo 相同，这一区间内由其他程序添加的规则也会被删除，请避免占用。
 

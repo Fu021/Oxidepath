@@ -2,6 +2,10 @@ use std::{ffi::CStr, net::IpAddr, ptr};
 
 /// 已启用网卡的名称、地址和前缀。
 pub(crate) fn interface_networks() -> Vec<(String, ipnet::IpNet)> {
+    read_networks(true).unwrap_or_default()
+}
+
+pub(super) fn read_networks(only_up: bool) -> std::io::Result<Vec<(String, ipnet::IpNet)>> {
     // SAFETY: 地址族决定 address 实际指向的结构。
     unsafe fn read(address: *const libc::sockaddr) -> Option<IpAddr> {
         if address.is_null() {
@@ -54,7 +58,7 @@ pub(crate) fn interface_networks() -> Vec<(String, ipnet::IpNet)> {
     let mut list = ptr::null_mut();
     // SAFETY: getifaddrs 成功时返回的链表由 freeifaddrs 释放。
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return Vec::new();
+        return Err(std::io::Error::last_os_error());
     }
     let mut networks = Vec::new();
     let mut current = list;
@@ -62,7 +66,7 @@ pub(crate) fn interface_networks() -> Vec<(String, ipnet::IpNet)> {
         // SAFETY: current 指向 getifaddrs 返回的有效节点。
         let entry = unsafe { &*current };
         current = entry.ifa_next;
-        if entry.ifa_flags & libc::IFF_UP as libc::c_uint == 0 {
+        if only_up && entry.ifa_flags & libc::IFF_UP as libc::c_uint == 0 {
             continue;
         }
         // SAFETY: 指针由 getifaddrs 填写，可能为空。
@@ -80,5 +84,5 @@ pub(crate) fn interface_networks() -> Vec<(String, ipnet::IpNet)> {
     }
     // SAFETY: list 由上面的 getifaddrs 分配。
     unsafe { libc::freeifaddrs(list) };
-    networks
+    Ok(networks)
 }

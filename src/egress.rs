@@ -497,6 +497,15 @@ mod networks;
 #[cfg(unix)]
 pub(crate) use networks::interface_networks;
 
+/// 系统 IPv6 探测读取所有已配置地址。选出站接口仍只使用已启用的网卡。
+pub(crate) fn configured_networks() -> io::Result<Vec<(String, IpNet)>> {
+    #[cfg(unix)]
+    use networks::read_networks;
+    #[cfg(windows)]
+    use platform::read_networks;
+    read_networks(false)
+}
+
 /// Where a UDP socket for `address` is bound.
 pub(crate) fn udp_address(address: SocketAddr, options: SocketOptions<'_>) -> SocketAddr {
     #[cfg(target_os = "freebsd")]

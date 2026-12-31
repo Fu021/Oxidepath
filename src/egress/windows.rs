@@ -313,10 +313,14 @@ pub(crate) fn adapter_name(adapter: &IP_ADAPTER_ADDRESSES_LH) -> String {
 
 /// 已启用网卡的名称、地址和前缀。
 pub(crate) fn interface_networks() -> Vec<(String, IpNet)> {
+    read_networks(true).unwrap_or_default()
+}
+
+pub(super) fn read_networks(only_up: bool) -> io::Result<Vec<(String, IpNet)>> {
     let mut networks = Vec::new();
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let _ = adapters(flags, |adapter| {
-        if adapter.OperStatus != IfOperStatusUp {
+    adapters(flags, |adapter| {
+        if only_up && adapter.OperStatus != IfOperStatusUp {
             return;
         }
         let name = adapter_name(adapter);
@@ -332,8 +336,8 @@ pub(crate) fn interface_networks() -> Vec<(String, IpNet)> {
                 networks.push((name.clone(), network));
             }
         }
-    });
-    networks
+    })?;
+    Ok(networks)
 }
 
 /// # Safety

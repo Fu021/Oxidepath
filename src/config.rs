@@ -220,7 +220,6 @@ fn configure_quic((gso, ecn): (bool, bool)) {
 
 pub(crate) const DEFAULT_USER_AGENT: &str = "clash.meta/v1.19.36";
 
-/// A boolean where null reads as `false`.
 /// Like mihomo, does without IPv6 in the TUN and in fake-ip if no interface has a public address.
 /// Assigning one could fail, and applications would prefer addresses that lead nowhere.
 fn system_has_ipv6() -> bool {
@@ -230,14 +229,39 @@ fn system_has_ipv6() -> bool {
     if skip || cfg!(test) {
         return true;
     }
-    let networks = crate::egress::interface_networks();
-    // Some versions of Android do not tell.
-    networks.is_empty()
-        || networks.iter().any(|(_, network)| {
-            network.addr().is_ipv6() && crate::dns::is_unicast(network.addr().to_canonical())
-        })
+    configured_ipv6(egress::configured_networks())
 }
 
+fn configured_ipv6(networks: io::Result<Vec<(String, IpNet)>>) -> bool {
+    // 固定版仅在读取接口失败时跳过检查。先还原 IPv4 映射地址，再判断地址族。
+    let Ok(networks) = networks else {
+        return true;
+    };
+    networks.iter().any(|(_, network)| {
+        let addr = network.addr().to_canonical();
+        addr.is_ipv6() && crate::dns::is_unicast(addr)
+    })
+}
+
+#[test]
+fn ipv6_detection_distinguishes_empty_mapped_and_unreadable_interfaces() {
+    assert!(configured_ipv6(Err(io::ErrorKind::PermissionDenied.into())));
+    assert!(!configured_ipv6(Ok(Vec::new())));
+    for (address, expected) in [
+        ("192.0.2.1/24", false),
+        ("::ffff:192.0.2.1/128", false),
+        ("::1/128", false),
+        ("fe80::5/64", false),
+        ("ff02::1/128", false),
+        ("fd77::6/64", true),
+        ("2001:db8::2/64", true),
+    ] {
+        let network = (String::new(), address.parse().unwrap());
+        assert_eq!(configured_ipv6(Ok(vec![network])), expected, "{address}");
+    }
+}
+
+/// A boolean where null reads as `false`.
 fn yaml_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
 }

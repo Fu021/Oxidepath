@@ -288,13 +288,17 @@ def exercise_naive_client(binary, running_service):
                     except OSError:
                         pass
 
-            with stream_origin(handler=Recorder) as upstream:
+            with stream_origin(handler=Recorder) as upstream, stream_origin() as ready:
                 proxy = available_ports(1)[0]
                 relay = node(upstream, **options) | {"extra-headers": "X-Test: hello\r\nX-Other: second"}
-                config = {"mixed-port": proxy, "proxies": [relay], "rules": ["MATCH,Relay"]}
+                config = {
+                    "mixed-port": proxy, "proxies": [relay],
+                    "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
+                }
                 with running_service(binary, json.dumps(config), proxy):
+                    wait_for_stream(proxy, ready)
                     try:
-                        success = stream_probe(proxy, TARGET, 8000, payload, timeout=2)
+                        success = stream_probe(proxy, TARGET, 8000, payload, timeout=TIMEOUT)
                     except OSError:
                         success = False
                     results["naive-client-" + label] = {"request": observed[0] if observed else None, "echo": success}

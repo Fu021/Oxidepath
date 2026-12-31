@@ -69,6 +69,15 @@ def origin():
                     ready.sendto(response, peer)
 
 
+def wait_for_peer_removal(*names):
+    """内核在对端网络命名空间退出后异步注销 veth，下一场景会复用接口名。"""
+    deadline = time.monotonic() + 5
+    while remaining := set(names).intersection(name for _, name in socket.if_nameindex()):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"veth still present after peer exit: {sorted(remaining)}")
+        time.sleep(0.01)
+
+
 @contextmanager
 def network(*, lan_return=False):
     with subprocess.Popen(
@@ -107,6 +116,7 @@ def network(*, lan_return=False):
         finally:
             server.stdin.close()
             server.wait(timeout=10)
+            wait_for_peer_removal("wan0", "wan1")
 
 
 def ip_json(family, *args):
@@ -283,6 +293,7 @@ def forwarded_client():
         finally:
             client.stdin.close()
             client.wait(timeout=10)
+            wait_for_peer_removal("lan0")
 
 
 def redirect_tcp_client(target, port):
@@ -495,8 +506,13 @@ def system_ipv6_cases(binary, settings, mixed, controller):
     try:
         for label, address, skip in (
             ("none", None, "false"), ("link-local", "fe80::5/64", "false"),
-            ("skipped", None, "true"), ("public", "fd77::5/64", "false"),
+            ("skipped", None, "true"), ("mapped", "::ffff:192.0.2.1/128", "false"),
+            ("down", "fd77::6/64", "false"), ("public", "fd77::5/64", "false"),
         ):
+            if label == "down":
+                command("ip", "link", "set", "probe0", "down")
+            elif label == "public":
+                command("ip", "link", "set", "probe0", "up")
             if address:
                 command("ip", "-6", "addr", "add", address, "dev", "probe0", "nodad")
             with run.running_process(
@@ -981,7 +997,8 @@ def run_cases(binary, *, restore=False):
     }
     if restore:
         return restore_cases(binary, settings, mixed, controller)
-    result = {}
+    # 在任何虚拟广域网接口出现之前验证无 IPv6 的场景。
+    result = system_ipv6_cases(binary, settings, mixed, controller)
     with network() as (port, port6):
         unrelated_routes = routing(100, 100)
         with run.running_service(binary, json.dumps(settings), mixed):
@@ -1032,7 +1049,6 @@ def run_cases(binary, *, restore=False):
     result.update(auto_redirect_mark_cases(binary, settings, mixed, controller))
     result.update(combined_route_cases(binary, settings, mixed, controller))
     result.update(iptables_cases(binary, settings, mixed, controller))
-    result.update(system_ipv6_cases(binary, settings, mixed, controller))
     result.update(killed_cases(binary, settings, mixed, controller))
     result.update(occupied_cases(binary, settings, mixed, controller))
     result.update(rejected_cases(binary, settings, mixed, controller))
