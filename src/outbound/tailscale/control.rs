@@ -39,6 +39,15 @@ pub(super) struct Dial {
 
 impl Dial {
     pub(super) async fn tcp(&self, host: &str, port: u16) -> io::Result<BoxedProxyStream> {
+        self.tcp_with(host, port, |stream| Box::new(stream)).await
+    }
+
+    pub(super) async fn tcp_with(
+        &self,
+        host: &str,
+        port: u16,
+        direct: fn(tokio::net::TcpStream) -> BoxedProxyStream,
+    ) -> io::Result<BoxedProxyStream> {
         let target = Target {
             host: host
                 .trim_start_matches('[')
@@ -54,7 +63,7 @@ impl Dial {
                 Some(&self.dialing),
             )
             .await?;
-            Ok(Box::new(stream))
+            Ok(direct(stream))
         } else {
             let (stream, _) = dial_via_proxy(
                 &self.id,

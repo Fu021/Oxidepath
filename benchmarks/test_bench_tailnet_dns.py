@@ -74,6 +74,9 @@ class TailnetDNSTests(unittest.TestCase):
         self.assertEqual(result["reused"], 3)
         self.assertEqual(result["delivered"], 6)
         self.assertIsNotNone(result["elapsed_ms"])
+        for key in ("finish_first_ms", "arrive_second_ms", "finish_second_ms"):
+            self.assertEqual(len(result[key]), 3)
+            self.assertEqual(result[key], sorted(result[key]))
         self.assertFalse(hasattr(server, "before_reply"))
         self.assertEqual(server.get_request, accepted.set)
 

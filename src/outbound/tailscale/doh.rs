@@ -1,5 +1,7 @@
 //! Tailnet DNS has its own provider list, wire format and fallback policy.
 mod providers;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod quick_ack;
 mod transport;
 
 use std::{

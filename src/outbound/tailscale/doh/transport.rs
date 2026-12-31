@@ -236,12 +236,19 @@ impl Pool {
     }
 }
 
+fn http_stream(stream: tokio::net::TcpStream) -> BoxedProxyStream {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let stream = super::quick_ack::QuickAck::new(stream);
+    Box::new(stream)
+}
+
 impl Client {
     async fn dial(&self, forwarder: &Forwarder) -> io::Result<BoxedProxyStream> {
         // Try the next address immediately on failure, or after a short head start.
         let mut targets = self.targets.iter();
         let mut pending = FuturesUnordered::new();
-        pending.push(forwarder.connect(targets.next().ok_or(io::ErrorKind::InvalidInput)?));
+        let first = targets.next().ok_or(io::ErrorKind::InvalidInput)?;
+        pending.push(forwarder.connect(first, http_stream));
         loop {
             if let Some(target) = targets.next() {
                 if let Ok(Some(Ok(stream))) =
@@ -249,7 +256,7 @@ impl Client {
                 {
                     return Ok(stream);
                 }
-                pending.push(forwarder.connect(target));
+                pending.push(forwarder.connect(target, http_stream));
             } else {
                 while let Some(result) = pending.next().await {
                     if result.is_ok() || pending.is_empty() {

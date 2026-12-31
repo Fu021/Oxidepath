@@ -87,14 +87,18 @@ impl Forwarder {
             Ok(reply)
         };
         let stream = async {
-            let stream = self.connect(&target).await?;
+            let stream = self.connect(&target, |stream| Box::new(stream)).await?;
             exchange_frame(stream, packet, request).await
         };
         let (reply, _) = select_ok([datagram.boxed(), stream.boxed()]).await?;
         Ok(reply)
     }
 
-    pub(super) async fn connect(&self, target: &Target) -> io::Result<BoxedProxyStream> {
+    pub(super) async fn connect(
+        &self,
+        target: &Target,
+        direct: fn(tokio::net::TcpStream) -> BoxedProxyStream,
+    ) -> io::Result<BoxedProxyStream> {
         let dial = &self.dial;
         match target.host.trim_matches(['[', ']']).parse::<IpAddr>() {
             Ok(ip) if self.netmap.route(ip).is_some() => {
@@ -113,7 +117,7 @@ impl Forwarder {
                 .await?;
                 Ok(stream)
             }
-            _ => dial.tcp(&target.host, target.port).await,
+            _ => dial.tcp_with(&target.host, target.port, direct).await,
         }
     }
 
