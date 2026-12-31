@@ -57,6 +57,23 @@ def cases():
     }
     texts = {label: line + "\n" for label, line in scalar.items()}
     texts.update({
+        "key-alias": "field: &mode mode\n*mode: global\n",
+        "key-alias-space": "field: &mode mode\n*mode : global\n",
+        "key-alias-invalid": "field: &mode mode\n*mode: invalid-mode\n",
+        "key-alias-flow": "{field: &mode mode, *mode: global}\n",
+        "key-alias-both": "key1: &mode mode\nkey2: &level log-level\n*mode: direct\n*level: debug\n",
+        "key-alias-nested": "field: &key enable\ndns:\n  *key: false\n",
+        "key-alias-nested-flow": "field: &key enable\ndns: {*key: false}\n",
+        "key-alias-text": "key: &mode mode\nglobal-ua: |-\n  *mode: rule\n*mode: global\n",
+        "key-alias-missing": "*unknown: now\n",
+        "key-alias-doc": "field: &key mode\n---\n*key: global\n",
+        "key-alias-literal": 'key: &m mode\nglobal-ua: "*m: direct"\n# *m: global\n*m: rule\n',
+        "key-alias-utf8": "global-ua: 视图\nkey: &m mode\n*m: direct\n",
+        "key-alias-duplicate": "field: &key mode\nmode: rule\n*key: global\n",
+        "key-alias-proxy": (
+            "field: &server server\n"
+            "proxies:\n  - {name: n, type: socks5, *server: 127.0.0.1, port: 1080}\n"
+        ),
         "anchor-alias": "global-ua: &ua shared\ninterface-name: *ua\n",
         "merge-key": (
             "base: &base {type: socks5, server: 127.0.0.1, port: 1080}\n"

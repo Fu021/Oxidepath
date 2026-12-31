@@ -85,8 +85,8 @@ impl Property {
             let notes = node.notes_mut();
             if matches!(self, Self::Anchor) {
                 notes.anchor = (!text.is_empty()).then(|| text.to_owned());
-            } else {
-                notes.alias = (!text.is_empty()).then(|| format!("*{text}"));
+            } else if !text.is_empty() {
+                notes.alias = Some(format!("*{text}"));
                 notes.anchor_path = None;
             }
             return Ok(());

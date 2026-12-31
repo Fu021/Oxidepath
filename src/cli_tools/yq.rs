@@ -86,6 +86,7 @@ fn execute(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let expr = expression::parse(&options.expression)?;
+    let output = options.output.for_path(&options.files[0]);
     let mut docs = Vec::new();
     let mut original = String::new();
     let mut body_at = 0;
@@ -103,6 +104,12 @@ fn execute(args: &[String]) -> Result<()> {
             };
             let parsed = input::source(input, format, options.in_place, options.header_preprocess)
                 .map_err(|error| format!("bad file '{path}': {error}"))?;
+            if options.in_place
+                && parsed.has_anchors
+                && !matches!(output, Format::Yaml | Format::Json)
+            {
+                return Err("cannot verify anchors in this output format".into());
+            }
             if let Some(error) = parsed.trailing_error {
                 let message = format!("bad file '{path}': {error}");
                 if options.in_place || options.all {
@@ -139,7 +146,6 @@ fn execute(args: &[String]) -> Result<()> {
     for row in &results {
         budget.visit(&row.node, 0)?;
     }
-    let output = options.output.for_path(&options.files[0]);
     let text = output::render(&results, &docs, &options, output)?;
     let missing = options.exit_status && !results.iter().any(|row| row.node.truthy());
     let body = if results.is_empty() {
@@ -155,16 +161,19 @@ fn execute(args: &[String]) -> Result<()> {
             if matches!(output, Format::Yaml | Format::Json) {
                 let check =
                     input::source(&text, output, false, options.header_preprocess)?.complete()?;
-                if check.len() != results.len()
-                    || check.iter().zip(&results).any(|((value, _), row)| {
-                        !value.equal(&row.node)
-                            || output == Format::Yaml && value.comments() != row.node.comments()
-                    })
-                {
-                    return Err(
-                        "cannot write this result without changing its structure or comments"
-                            .into(),
-                    );
+                let error = "cannot write this result without changing its structure or comments";
+                if check.len() != results.len() {
+                    return Err(error.into());
+                }
+                for ((value, _), row) in check.iter().zip(&results) {
+                    let matches = if output == Format::Yaml {
+                        anchors::same_yaml(&row.node, value)
+                    } else {
+                        value.equal(&anchors::expanded(&row.node, &options)?)
+                    };
+                    if !matches {
+                        return Err(error.into());
+                    }
                 }
             }
             replace(&options.files[0], &original, &text, body)?;

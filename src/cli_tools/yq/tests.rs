@@ -117,7 +117,12 @@ fn failed_edits_leave_the_original_file_intact() {
         ("mode: rule\n", ".items[1000000] = 1"),
         ("mode: rule\n", ".unseen"),
         ("a: [\n", ".a = true"),
-        ("a: &v {name: item}\nb: *v\n", ".b.name = 3"),
+        ("a: &v {name: item}\nb: *v\n", "del(.a)"),
+        ("a: &v {name: item}\nb: *v\n", ".a anchor=\"other\""),
+        ("a: &v {name: item}\nb: *v\n", ".b alias=\"missing\""),
+        // 删除最近的同名锚点后 YAML 仍合法，但别名会改指向第一个模板。
+        ("one: &x 1\ntwo: &x 2\na: *x\n", "del(.two)"),
+        ("one: &x 1\ntwo: &x 1\na: *x\n", "del(.two)"),
         ("a: !!str 1\n", ".b = 2"),
         ("a: !!map {name: item}\n", ".b = 2"),
         ("a: \"false\"\n", ".a"),
@@ -287,7 +292,7 @@ fn alias_updates_follow_the_anchor_even_when_a_name_is_reused() {
         query(&["del(.a) | .b.x = 33 | .two.x"], source).unwrap(),
         "33\n"
     );
-    assert!(input::documents(source, Format::Yaml, true).is_err());
+    assert!(input::documents(source, Format::Yaml, true).is_ok());
 }
 
 #[test]
@@ -418,5 +423,48 @@ fn with_copies_a_snapshot_when_referencing_an_ancestor() {
     assert_eq!(
         query(&[expr], source).unwrap(),
         "nodes: [{name: a, copy: [{name: a}, {name: b}]}, {name: b, copy: [{name: a}, {name: b}]}]\n"
+    );
+}
+
+#[test]
+fn anchor_updates_round_trip_across_templates_and_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.yaml");
+    let original = "# config\nbase: &tpl {name: &label edge, port: 80}\nnode: *tpl\nalias: *label\n---\nbase: &tpl {port: 81}\nnode: *tpl\n";
+    fs::write(&file, original).unwrap();
+    let path = file.to_str().unwrap();
+    execute(&arguments(&["-i", ".node.port = 8888", path])).unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    assert_eq!(text, original.replace("80", "8888").replace("81", "8888"));
+    assert_eq!(query(&[".node.port"], &text).unwrap(), "8888\n---\n8888\n");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn alias_key_repairs_leave_all_scalar_content_unchanged() {
+    let source = "name: &key mode\n*key: direct\nnote: |\n  *key: literal\nquoted: '*key: quoted'\n# *key: comment\nnext: { *key: rule }\n";
+    let formatted = source.replace("{ *key: rule }", "{*key: rule}");
+    assert_eq!(query(&["."], source).unwrap(), formatted);
+    assert_eq!(query(&[".next.mode"], source).unwrap(), "rule\n");
+    assert!(input::documents("name: &key mode\n*missing: direct", Format::Yaml, false).is_err());
+}
+
+#[test]
+fn in_place_json_compares_the_expanded_merge_instead_of_the_yaml_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.yaml");
+    fs::write(&file, "base: &x {port: 80}\nnode: {<<: *x}\n").unwrap();
+    execute(&arguments(&[
+        "-i",
+        "--yaml-fix-merge-anchor-to-spec",
+        "-oj",
+        "-I=0",
+        ".base.port = 81",
+        file.to_str().unwrap(),
+    ]))
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "{\"base\":{\"port\":81},\"node\":{\"port\":81}}\n"
     );
 }

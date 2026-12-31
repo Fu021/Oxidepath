@@ -236,8 +236,54 @@ fn scan_error(input: &str, error: &granit_parser::ScanError) -> Error {
     }
 }
 
+/// Go 的 YAML 输出可能把别名键紧贴冒号写成 `*name: value`。
+/// granit 会将冒号视为别名的一部分。只修正解析器实际报错的位置，
+/// 不能替换字符串、注释或块标量中的相同字样。限制整份文档的重试次数。
+pub(crate) fn with_alias_keys<T, E>(
+    input: &str,
+    parse: impl Fn(&str, &mut Option<usize>) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut text = std::borrow::Cow::Borrowed(input);
+    let mut retries = 0;
+    loop {
+        let mut split = None;
+        let result = parse(&text, &mut split);
+        let Some(colon) = split else {
+            return result;
+        };
+        if retries == 16 {
+            return result;
+        }
+        text.to_mut().insert(colon, ' ');
+        retries += 1;
+    }
+}
+
+pub(crate) fn alias_key_colon(input: &str, error: &granit_parser::ScanError) -> Option<usize> {
+    use granit_parser::ErrorKind::{SimpleKeyExpected, UnknownAnchor};
+    if !matches!(error.kind(), SimpleKeyExpected | UnknownAnchor) {
+        return None;
+    }
+    let start = error.marker().byte_offset()?;
+    let alias = input.get(start..)?.strip_prefix('*')?;
+    let (name, rest) = alias.split_once(':')?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        || rest.starts_with(|ch: char| !ch.is_ascii_whitespace() && !",]}".contains(ch))
+    {
+        return None;
+    }
+    Some(start + 1 + name.len())
+}
+
 /// Builds the node tree of the first document.
 fn parse(input: &str) -> Result<Option<Rc<Node>>, Error> {
+    with_alias_keys(input, parse_document)
+}
+
+fn parse_document(input: &str, split: &mut Option<usize>) -> Result<Option<Rc<Node>>, Error> {
     enum Frame {
         Sequence {
             items: Vec<Rc<Node>>,
@@ -259,7 +305,10 @@ fn parse(input: &str) -> Result<Option<Rc<Node>>, Error> {
     let mut options = granit_parser::Options::default();
     options.set_emit_comments(false);
     for event in Parser::new_from_str_with_options(input, options) {
-        let (event, span) = event.map_err(|error| scan_error(input, &error))?;
+        let (event, span) = event.map_err(|error| {
+            *split = alias_key_colon(input, &error);
+            scan_error(input, &error)
+        })?;
         let line = span.start.line();
         let node = match event {
             Event::StreamStart | Event::StreamEnd | Event::Comment(..) => continue,
@@ -1289,6 +1338,39 @@ mod tests {
 
     fn untyped(input: &str) -> serde_json::Value {
         from_str(input).unwrap()
+    }
+
+    #[test]
+    fn alias_keys_terminate_at_the_mapping_colon() {
+        let cfg = "key: &f flag\nname: &n number\n*f: true\n*n: 42\n";
+        assert!(typed(cfg).unwrap().flag);
+        assert_eq!(typed(cfg).unwrap().number, 42);
+        assert_eq!(
+            typed("field: &f flag\n*f : true\n").unwrap(),
+            typed("field: &f flag\n*f: true\n").unwrap()
+        );
+        assert_eq!(
+            untyped("k: &x text\nlist: [{*x: value}]\n")["list"][0]["text"],
+            "value"
+        );
+        assert!(typed("field: &f flag\n*f: invalid\n").is_err());
+        assert!(typed("field: &f flag\n*missing: 10\n").is_err());
+        assert!(typed("field: &f flag\nflag: true\n*f: false\n").is_err());
+    }
+
+    #[test]
+    fn alias_key_recovery_does_not_touch_scalar_data() {
+        for (text, expected) in [
+            ("text: '*f: single'", "*f: single"),
+            ("text: \"*f: double\"", "*f: double"),
+            ("text: |-\n  *f: literal", "*f: literal"),
+            ("text: 普通文本", "普通文本"),
+        ] {
+            let config = format!("key: &f flag\n{text}\n# *f: comment\n*f: true\n");
+            let doc = typed(&config).unwrap();
+            assert_eq!(doc.text, expected);
+            assert!(doc.flag);
+        }
     }
 
     #[test]

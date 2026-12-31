@@ -106,6 +106,18 @@ fn alias(node: &Node) -> Option<&str> {
     node.notes.as_ref()?.alias.as_deref()
 }
 
+fn inline_anchor(output: &mut String, node: &Node) {
+    if let Some(anchor) = node.anchor()
+        && node.alias().is_none()
+    {
+        output.push('&');
+        output.push_str(anchor);
+        if !matches!(&node.kind, Kind::Scalar("!!null", s) if s.is_empty()) {
+            output.push(' ');
+        }
+    }
+}
+
 fn flow(node: &Node, pretty: bool, indent: usize, depth: usize) -> String {
     if let Some(alias) = alias(node) {
         return alias.into();
@@ -113,9 +125,11 @@ fn flow(node: &Node, pretty: bool, indent: usize, depth: usize) -> String {
     let mut output = String::new();
     let mut item = |key: Option<&Node>, value: &Node, last: bool| {
         if let Some(key) = key {
+            inline_anchor(&mut output, key);
             output.push_str(&flow(key, pretty, indent, depth + 1));
             output.push_str(": ");
         }
+        inline_anchor(&mut output, value);
         output.push_str(&flow(value, pretty, indent, depth + 1));
         if !last {
             output.push(',');
@@ -212,7 +226,10 @@ impl Yaml {
                 && node.notes.as_ref().is_none_or(|n| n.anchor.is_none())
             {
                 self.line(node);
-            } else if !matches!(&node.kind,Kind::Scalar("!!null",s) if s.is_empty()) {
+            } else if node.anchor().is_some()
+                || node.alias().is_some()
+                || !matches!(&node.kind, Kind::Scalar("!!null",s) if s.is_empty())
+            {
                 self.out.push(' ');
             }
         }
@@ -226,9 +243,13 @@ impl Yaml {
             if self.out.ends_with('\n') {
                 self.out.push_str(&padding);
             }
-            self.out.push('&');
-            self.out.push_str(anchor);
-            self.out.push(if block { '\n' } else { ' ' });
+            if block {
+                self.out.push('&');
+                self.out.push_str(anchor);
+                self.out.push('\n');
+            } else {
+                inline_anchor(&mut self.out, node);
+            }
             same_line = false;
         }
         if !block {
@@ -280,7 +301,12 @@ impl Yaml {
                             self.out.push_str(&padding);
                         }
                         same_line = false;
-                        self.out.push_str(&scalar(k, self.pretty, false));
+                        inline_anchor(&mut self.out, k);
+                        if let Some(alias) = k.alias() {
+                            self.out.push_str(alias);
+                        } else {
+                            self.out.push_str(&scalar(k, self.pretty, false));
+                        }
                         self.out.push(':');
                         if let Some(comment) = k.notes.as_ref().and_then(|info| info.line.as_ref())
                         {

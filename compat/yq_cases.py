@@ -975,6 +975,156 @@ def check_headers(check):
     check("header-inplace-marker", "-i", '.name="main"', "in.yaml", original="# top\n---\n" + HEADER)
 
 
+def check_anchor_updates(check):
+    named = """# defaults
+base: &base
+  port: 8080  # local
+  servers: [a, b]
+copy: *base
+second: *base # alias
+mode: rule
+"""
+    scalar = """main: &port 8080
+a: *port
+b: *port
+label: &name "primary"
+other: *name
+"""
+    nested = """base: &base
+  options: &opts
+    udp: true
+    port: 8080
+  list: &items [a, b]
+copy: *base
+config: *opts
+names: *items
+"""
+    groups = (
+        ("simple", SIMPLE_LINK, (
+            ("copy", ".copy.name = 3"), ("base", ".base.name = 4"),
+            ("replace", '.copy = {"name": 9}'), ("remove", "del(.copy)"),
+            ("add", ".copy.ttl = 60"), ("insert", '.mode = "rule"'),
+            ("explode", "explode(.)"), ("pretty", '.base style=""'),
+            ("detach", '.copy alias=""'), ("duplicate", '.other alias="current"'),
+        )),
+        ("scalar", scalar, (
+            ("main", ".main = 9000"), ("link", ".a = 8000"), ("other", '.other = "next"'),
+            ("label", '.label = "secondary"'), ("delete", "del(.a)"),
+            ("new", '.new alias="port"'), ("rename", '.main anchor="id" | .a alias="id" | .b alias="id"'),
+            ("delete-all", "del(.main,.a,.b)"), ("explode", "explode(.)"),
+        )),
+        ("named", named, (
+            ("mode", '.mode = "direct"'), ("port", ".base.port = 8888"),
+            ("direct", ".copy.port = 9999"), ("label", '.second.extra = "hi"'),
+            ("list", '.copy.servers += ["c"]'), ("remove", "del(.copy.servers[0])"),
+            ("drop", "del(.second)"), ("comment", '.base.port line_comment="port"'),
+            ("replace", '.copy = "next"'),
+        )),
+        ("reused", DUPLICATE_NAMES, (
+            ("first", ".a.x = 11"), ("second", ".b.x = 22"),
+            ("both", ".a.x = 11 | .b.x = 22"), ("drop", "del(.a) | .b.x = 23"),
+            ("remove-first", "del(.a,.one) | .b.x = 24"),
+        )),
+        ("nested", nested, (
+            ("direct", ".base.options.port = 2222"), ("copy", ".copy.options.port = 2222"),
+            ("config", ".config.udp = false"), ("list", '.names[1] = "x"'),
+            ("append", '.base.list += ["next"]'), ("delete", "del(.copy)"),
+            ("explode", "explode(.)"),
+        )),
+        ("new", "base: {name: alpha}\ncopy: {}\n", (
+            ("anchor", '.base anchor="defaults"'),
+            ("both", '.base anchor="defaults" | .copy alias="defaults"'),
+            ("name", '.base.name anchor="name" | .copy.name alias="name"'),
+        )),
+        ("multi", "base: &base {x: 1}\ncopy: *base\n---\nbase: &base {x: 2}\ncopy: *base\n", (
+            ("edit", ".base.x = 3"), ("update", ".copy.x += 1"), ("add", ".port = 7"),
+        )),
+    )
+    for label, original, cases in groups:
+        for name, expr in cases:
+            check(f"links-write-{label}-{name}", "-i", expr, "in.yaml", original=original)
+    for name, expr in (
+        ("proxy", '.proxies[0].name = "next"'), ("base", ".base.port = 8080"),
+        ("copy", ".copy.udp = false"), ("override", ".proxies[1].port = 7891"),
+        ("inherit", ".proxies[2].udp = false"), ("add", ".proxies[2].tls = true"),
+        ("remove", "del(.proxies[0])"), ("delete", "del(.copy)"),
+        ("expand", "explode(.)"), ("mode", '.mode = "rule"'),
+        ("json", "."), ("json-update", ".base.port = 8888"),
+    ):
+        flags = ("-oj", "-I=0") if name.startswith("json") else ()
+        for mode in ("true", "false"):
+            check(f"links-write-merge-{mode}-{name}", "-i", "--yaml-fix-merge-anchor-to-spec=" + mode,
+                  *flags, expr, "in.yaml", original=MERGE)
+
+
+    for name, original in (
+        ("flow-seq", "ports: [&port 80, *port]\ncopy: *port\n"),
+        ("flow-map", "ports: {base: &port 80, main: *port}\ncopy: *port\n"),
+        ("flow-both", "ports: &all {http: &port 80, socks: *port}\ncopy: *all\n"),
+        ("flow-merge", "base: &b {udp: true}\ncopy: {<<: *b, port: 80}\n"),
+        ("flow-nested", "nodes: [{name: &name first}, {name: *name}]\n"),
+        ("key", "&key mode: rule\ncopy: *key\n"),
+        ("flow-key", "dns: {&key enable: true}\ncopy: *key\n"),
+        ("key-alias", "name: &key mode\n*key : rule\n"),
+        ("seq-block", "nodes:\n  - &one\n    name: first\n  - *one\n"),
+        ("seq-block-item", "nodes:\n  - &one {name: first}\n  - *one\n"),
+        ("list", "ports: &p\n  - &first 8080\n  - 8888\ncopy: *p\nmain: *first\n"),
+        ("named-list", "templates: &defaults [one, two]\nother: [*defaults, *defaults]\n"),
+        ("root", "&config\nmode: rule\nport: 7890\n"),
+        ("null", "base: &empty null\ncopy: *empty\n"),
+        ("empty", "base: &empty\ncopy: *empty\n"),
+        ("literal", "note: &name |\n  one\n  two\ncopy: *name\n"),
+    ):
+        check(f"links-style-{name}", ".", data=original)
+        check(f"links-style-{name}-pretty", "-P", ".", data=original)
+        check(f"links-write-style-{name}", "-i", ".tag = 1", "in.yaml", original=original)
+
+
+    extra = """base: &tpl {name: alpha}
+copy: *tpl
+scalar: &key 'abc'
+label: *key
+items: []
+blank: {}
+none: null
+"""
+    for name, expr in (
+        ("empty-anchor", '.base anchor=""'),
+        ("empty-alias", '.copy alias=""'),
+        ("empty-new", '.other alias=""'),
+        ("empty-text", '.scalar alias=""'),
+        ("add-alias", '.other alias="tpl"'),
+        ("alias-meta", '.other alias="tpl" | .other | alias'),
+        ("alias-json", '.other alias="tpl" | @json'),
+        ("alias-missing", '.other alias="unknown"'),
+        ("alias-seq", '.items[0] alias="tpl"'),
+        ("alias-seq-gap", '.items[2] alias="tpl"'),
+        ("alias-add-deep", '.new.group[0] alias="tpl"'),
+        ("alias-add-blank", '.blank.copy alias="tpl"'),
+        ("alias-copy-key", '.other alias="key"'),
+        ("alias-null", '.none alias="key"'),
+        ("set-new", '.new anchor="later"'),
+        ("set-null", '.none anchor="later"'),
+        ("set-alias", '.copy anchor="name"'),
+        ("set-quote", '.label = "next"'),
+        ("set-scalar", '.copy = "next"'),
+        ("set-seq", '.copy = ["one", "two"]'),
+        ("set-map", '.copy = {"a": 42}'),
+        ("set-reset", '.label = "next" | .label | style'),
+        ("new-prop", '.new style="double"'),
+        ("new-comment", '.new line_comment="note"'),
+        ("new-style", '.blank.copy style="double"'),
+        ("plain", '.none | style'),
+        ("create-reference", '.new = "edge" | .new anchor="primary" | .second alias="primary"'),
+        ("new-quote", '.blank.name = "next"'),
+        ("add-list", '.items[0] = "first"'),
+        ("add-map", '.blank.port = 553'),
+        ("set-anchor-query", '.copy anchor="name" | .copy | anchor'),
+        ("no-op-read", '.copy alias="" | .copy | alias'),
+    ):
+        check(f"links-prop-{name}", expr, data=extra)
+
+
 def check_anchors(check):
     for name, expr in MERGE_EXPRESSIONS.items():
         flags = ("-o=json", "-I=0") if name.startswith("json") else ()
@@ -1045,6 +1195,7 @@ def exercise_yq(binary):
             results["yq-" + name] = observed
 
         check_anchors(check)
+        check_anchor_updates(check)
         check_paths(check)
         check_headers(check)
         for name, expression in QUERIES.items():

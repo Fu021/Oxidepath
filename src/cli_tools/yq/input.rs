@@ -34,6 +34,7 @@ impl Document<'_> {
 #[derive(Default)]
 pub(super) struct Parsed {
     pub values: Vec<(Node, bool)>,
+    pub has_anchors: bool,
     pub trailing_error: Option<String>,
 }
 
@@ -148,7 +149,9 @@ fn parse(text: &str, format: Format, writing: bool) -> Result<Parsed> {
             ..Parsed::default()
         }
     } else {
-        yaml_documents(text, writing)?
+        crate::config::yaml::with_alias_keys(text, |text, split| {
+            yaml_documents(text, writing, split)
+        })?
     };
     let mut budget = Budget::default();
     for (value, _) in &parsed.values {
@@ -225,7 +228,7 @@ struct Collection {
     anchor: usize,
 }
 
-fn yaml_documents(text: &str, writing: bool) -> Result<Parsed> {
+fn yaml_documents(text: &str, writing: bool, split: &mut Option<usize>) -> Result<Parsed> {
     let mut trailing_error = None;
     let mut stack = Vec::new();
     let mut current = Collection::default();
@@ -242,18 +245,20 @@ fn yaml_documents(text: &str, writing: bool) -> Result<Parsed> {
             _ => None,
         });
     let mut labels = HashMap::new();
+    let mut has_anchors = false;
     let mut expanded = Budget::default();
     for event in Parser::new_from_str(text) {
-        let (event, span) = event.map_err(|e| e.to_string())?;
+        let (event, span) = event.map_err(|error| {
+            *split = crate::config::yaml::alias_key_colon(text, &error);
+            error.to_string()
+        })?;
         let anchor = event.anchor_id().unwrap_or_default();
         let closing = matches!(event, Event::SequenceEnd | Event::MappingEnd);
         if writing && event.tag().is_some() {
             return Err("cannot safely edit explicit YAML tags in place".into());
         }
-        if writing && anchor != 0 {
-            return Err("cannot safely edit YAML anchors in place".into());
-        }
         if anchor != 0 && !matches!(event, Event::Alias(_)) {
+            has_anchors = true;
             labels.insert(anchor, names.next().ok_or("missing anchor")?);
         }
         let (mut node, anchor) = match event {
@@ -418,6 +423,7 @@ fn yaml_documents(text: &str, writing: bool) -> Result<Parsed> {
     }
     Ok(Parsed {
         values: docs,
+        has_anchors,
         trailing_error,
     })
 }

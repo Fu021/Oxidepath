@@ -199,7 +199,7 @@ impl Node {
                 notes.anchor_path = None;
             }
         }
-        if other.style == Style::Plain && self.tag() == other.tag() {
+        if self.alias().is_none() && other.style == Style::Plain && self.tag() == other.tag() {
             other.style = self.style;
         }
         *self = other;
@@ -268,6 +268,11 @@ impl Node {
     fn collect_comments<'a>(&'a self, comments: &mut Vec<&'a str>) {
         if let Some(notes) = &self.notes {
             comments.extend(notes.head.iter().chain(&notes.line).map(String::as_str));
+            // 别名只输出引用本身。模板内部的注释在声明处核对一次。
+            if notes.alias.is_some() {
+                comments.extend(notes.foot.iter().map(String::as_str));
+                return;
+            }
         }
         match &self.kind {
             Kind::Seq(items) => {

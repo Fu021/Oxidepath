@@ -48,6 +48,45 @@ fn link(node: &Node) -> Option<*const [usize]> {
     node.notes.as_ref()?.anchor_path.as_ref().map(Rc::as_ptr)
 }
 
+/// 对照重新解析的 YAML。别名携带的是输入时的值，修改模板后可能已经
+/// 过时。逐个检查声明和引用的名称，再核对每个引用是否仍指向原声明。
+pub(super) fn same_yaml(expected: &Node, parsed: &Node) -> bool {
+    fn same<'a>(
+        expected: &'a Node,
+        parsed: &Node,
+        visible: &mut HashMap<&'a str, &'a Node>,
+    ) -> bool {
+        if expected.anchor() != parsed.anchor() || expected.alias() != parsed.alias() {
+            return false;
+        }
+        if let Some(alias) = expected.alias() {
+            let Some(source) = alias.strip_prefix('*').and_then(|name| visible.get(name)) else {
+                return false;
+            };
+            // 显式设置的新别名按名字绑定。已有别名即使同名也不能换模板。
+            return link(expected).is_none() || link(expected) == link(source);
+        }
+        let valid = match (&expected.kind, &parsed.kind) {
+            (Kind::Seq(a), Kind::Seq(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y, visible))
+            }
+            (Kind::Map(a), Kind::Map(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((ak, av), (bk, bv))| same(ak, bk, visible) && same(av, bv, visible))
+            }
+            _ => expected.equal(parsed),
+        };
+        if let Some(name) = expected.anchor() {
+            visible.insert(name, expected);
+        }
+        valid
+    }
+
+    same(expected, parsed, &mut HashMap::new()) && expected.comments() == parsed.comments()
+}
+
 impl Expansion<'_> {
     fn visit(&mut self, node: &Node) -> Result<Node> {
         if node.alias().is_some() {

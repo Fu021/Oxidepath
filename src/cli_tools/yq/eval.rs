@@ -385,8 +385,17 @@ impl Context<'_> {
                     let outer = Row::input(updated.doc, updated.node.clone());
                     let value = self.one(value, &outer)?;
                     for item in self.eval(base, vec![outer])? {
-                        let node = target_mut(&mut updated.node, &item)?;
-                        property.set(node, &value)?;
+                        match target_mut(&mut updated.node, &item) {
+                            Ok(node) => property.set(node, &value)?,
+                            Err(error) => {
+                                // 和普通赋值一样，为缺失路径创建映射和列表。
+                                let path =
+                                    item.source_path().filter(|_| !item.is_key).ok_or(error)?;
+                                let mut node = Node::null();
+                                property.set(&mut node, &value)?;
+                                edit(&mut updated.node, path, Some(node))?;
+                            }
+                        }
                     }
                     result.push(updated);
                 }
@@ -875,6 +884,9 @@ fn edit(input: &mut Node, path: &[Step], value: Option<Node>) -> Result<()> {
             Step::Key(_) => Node::map(Vec::new()),
             Step::Index(_) => Node::seq(Vec::new()),
         });
+    }
+    if value.is_some() && input.style == super::node::Style::Flow && input.length() == 0 {
+        input.style = super::node::Style::Plain;
     }
     match (next, &mut input.kind) {
         (Step::Key(key), Kind::Map(map)) => {
