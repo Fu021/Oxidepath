@@ -1,11 +1,60 @@
 //! Pure operators for CLI expressions.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::cmp::Ordering;
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+};
 
 use super::{
     Result,
     node::{Kind, Node},
 };
+
+pub(super) fn slice(node: &Node, start: isize, end: Option<isize>) -> Result<Node> {
+    let bounds = |len: usize| {
+        let offset = |v: isize| {
+            if v < 0 {
+                len.saturating_add_signed(v)
+            } else {
+                (v as usize).min(len)
+            }
+        };
+        let start = offset(start);
+        start..end.map_or(len, offset).max(start)
+    };
+    match &node.kind {
+        Kind::Seq(values) => Ok(Node::seq(values[bounds(values.len())].to_vec())),
+        Kind::Scalar("!!str", value) => {
+            let range = bounds(value.chars().count());
+            Ok(Node::string(
+                value
+                    .chars()
+                    .skip(range.start)
+                    .take(range.len())
+                    .collect::<String>(),
+            ))
+        }
+        _ => {
+            // yq slices the underlying key/value list for a mapping. Other
+            // non-string scalars have no children to return.
+            let mut sliced = Vec::new();
+            if let Kind::Map(entries) = &node.kind {
+                let range = bounds(entries.len() * 2);
+                sliced.extend(
+                    entries
+                        .iter()
+                        .flat_map(|(k, v)| [k, v])
+                        .skip(range.start)
+                        .take(range.len())
+                        .cloned(),
+                );
+            }
+            let mut node_slice = Node::seq(sliced);
+            node_slice.notes_mut().slice_tag = Some(node.tag());
+            Ok(node_slice)
+        }
+    }
+}
 
 fn text(node: &Node) -> Result<&str> {
     node.text()
@@ -70,6 +119,11 @@ fn combine(left: &Node, right: &Node, op: &str) -> Result<Node> {
                     && matches!(value.kind, Kind::Map(_))
                 {
                     *old = combine(old, value, op)?;
+                } else if op == "*d"
+                    && matches!(old.kind, Kind::Seq(_))
+                    && matches!(value.kind, Kind::Seq(_))
+                {
+                    *old = binary(op, old, value)?;
                 } else if op == "*+"
                     && matches!(old.kind, Kind::Seq(_))
                     && matches!(value.kind, Kind::Seq(_))
@@ -139,8 +193,26 @@ pub(super) fn binary(op: &str, left: &Node, right: &Node) -> Result<Node> {
         _ => {}
     }
     match (op, &left.kind, &right.kind) {
-        ("+" | "*" | "*+" | "*?" | "*n", Kind::Map(_), Kind::Map(_)) => {
+        ("+" | "*" | "*+" | "*?" | "*n" | "*d", Kind::Map(_), Kind::Map(_)) => {
             return combine(left, right, op);
+        }
+        ("*d", Kind::Seq(_), Kind::Seq(items)) => {
+            let mut merged = left.clone();
+            if let Kind::Seq(values) = &mut merged.kind {
+                for (index, value) in items.iter().enumerate() {
+                    if let Some(current) = values.get_mut(index) {
+                        match (&current.kind, &value.kind) {
+                            (Kind::Map(_), Kind::Map(_)) | (Kind::Seq(_), Kind::Seq(_)) => {
+                                *current = binary("*d", current, value)?
+                            }
+                            _ => current.replace(value.clone()),
+                        }
+                    } else {
+                        values.push(value.clone());
+                    }
+                }
+            }
+            return Ok(merged);
         }
         ("*+", Kind::Seq(_), Kind::Seq(_)) => return binary("+", left, right),
         ("*", Kind::Seq(_), Kind::Seq(_)) => return Ok(right.clone()),
@@ -201,8 +273,126 @@ pub(super) fn binary(op: &str, left: &Node, right: &Node) -> Result<Node> {
     ))
 }
 
+fn select_keys(node: &Node, selection: &Node, omit: bool) -> Result<Node> {
+    let keys = match &selection.kind {
+        Kind::Seq(keys) => keys.as_slice(),
+        _ => &[],
+    };
+    let mut result = node.clone();
+    match &mut result.kind {
+        Kind::Map(map) => {
+            if omit {
+                let skip = keys.iter().filter_map(|k| k.text()).collect::<HashSet<_>>();
+                map.retain(|(key, _)| key.text().is_none_or(|k| !skip.contains(k)));
+            } else {
+                let entries = map
+                    .iter()
+                    .filter_map(|pair| Some((pair.0.text()?, pair)))
+                    .collect::<HashMap<_, _>>();
+                *map = keys
+                    .iter()
+                    .filter_map(|key| Some((*entries.get(key.text()?)?).clone()))
+                    .collect();
+            }
+        }
+        Kind::Seq(items) => {
+            let indexes = keys
+                .iter()
+                .filter_map(|key| key.text()?.parse::<usize>().ok());
+            if omit {
+                let skip = indexes.collect::<HashSet<_>>();
+                *items = items
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !skip.contains(index))
+                    .map(|(_, item)| item.clone())
+                    .collect();
+            } else {
+                *items = indexes
+                    .filter_map(|index| items.get(index).cloned())
+                    .collect();
+            }
+        }
+        _ => {
+            return Err(format!(
+                "cannot {} indices from type {} ({})",
+                if omit { "omit" } else { "pick" },
+                node.tag(),
+                text(node)?
+            ));
+        }
+    }
+    Ok(result)
+}
+
+fn flatten(node: &Node, limit: usize) -> Result<Node> {
+    let Kind::Seq(children) = &node.kind else {
+        return Err("only arrays are supported for flatten".into());
+    };
+    let mut stack = vec![children.iter()];
+    let mut values = Vec::new();
+    while let Some(items) = stack.last_mut() {
+        match items.next() {
+            None => {
+                stack.pop();
+            }
+            Some(item) => {
+                if let Kind::Seq(nested) = &item.kind
+                    && stack.len() <= limit
+                {
+                    stack.push(nested.iter());
+                } else {
+                    if values.len() >= super::MAX_ITEMS {
+                        return Err("too many matching nodes".into());
+                    }
+                    values.push(item.clone());
+                }
+            }
+        }
+    }
+    let mut result = node.clone();
+    result.kind = Kind::Seq(values);
+    Ok(result)
+}
+
 pub(super) fn function(name: &str, node: &Node, args: &[Node]) -> Result<Node> {
     Ok(match (name, args) {
+        ("pick" | "omit", [selection]) => select_keys(node, selection, name == "omit")?,
+        ("flatten", []) => flatten(node, usize::MAX)?,
+        ("flatten", [max]) => flatten(
+            node,
+            text(max)?
+                .parse()
+                .map_err(|_| "bad expression, please check expression syntax")?,
+        )?,
+        ("startswith" | "endswith", [part]) => {
+            if node.tag() != "!!str" {
+                return Err(format!(
+                    "cannot use {name} on {}, can only operate on strings",
+                    node.tag()
+                ));
+            }
+            let (value, part) = (text(node)?, text(part)?);
+            Node::bool(if name == "startswith" {
+                value.starts_with(part)
+            } else {
+                value.ends_with(part)
+            })
+        }
+        ("@uri", []) => Node::string(super::output::uri(text(node)?)),
+        ("@urid", []) => {
+            let value = text(node)?.replace('+', " ");
+            for (i, _) in value.match_indices('%') {
+                if !value
+                    .as_bytes()
+                    .get(i + 1..i + 3)
+                    .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit))
+                {
+                    return Err("invalid URL escape".into());
+                }
+            }
+            Node::string(percent_encoding::percent_decode_str(&value).decode_utf8_lossy())
+        }
         ("to_entries", []) => entries(node)?,
         ("from_entries", []) => {
             let Kind::Seq(items) = &node.kind else {
@@ -210,8 +400,8 @@ pub(super) fn function(name: &str, node: &Node, args: &[Node]) -> Result<Node> {
             };
             from_entries(items)?
         }
-        ("to_string", []) => Node::string(text(node)?),
-        ("to_number", []) => {
+        ("to_string" | "tostring", []) => Node::string(text(node)?),
+        ("to_number" | "tonumber", []) => {
             let n = Node::plain(text(node)?.into());
             if n.number().is_none() {
                 return Err("cannot convert value to number".into());
@@ -242,11 +432,6 @@ pub(super) fn function(name: &str, node: &Node, args: &[Node]) -> Result<Node> {
             _ => false,
         }),
         ("contains", [value]) => Node::bool(contains(node, value)),
-        ("test", [pattern]) => Node::bool(
-            regex::Regex::new(text(pattern)?)
-                .map_err(|e| e.to_string())?
-                .is_match(text(node)?),
-        ),
         ("sub", [pattern, replacement]) => {
             let regex = regex::Regex::new(text(pattern)?).map_err(|e| e.to_string())?;
             Node::string(
@@ -289,7 +474,7 @@ pub(super) fn function(name: &str, node: &Node, args: &[Node]) -> Result<Node> {
         ("sort" | "reverse" | "unique", []) => {
             let mut node = node.clone();
             let Kind::Seq(items) = &mut node.kind else {
-                return Err(format!("{name} requires a sequence"));
+                return Err(format!("only arrays are supported for {name}"));
             };
             match name {
                 "sort" => items.sort_by(order),

@@ -2,10 +2,12 @@
 mod eval;
 mod expression;
 mod input;
+mod metadata;
 mod node;
 mod ops;
 mod options;
 mod output;
+mod strings;
 #[cfg(test)]
 mod tests;
 

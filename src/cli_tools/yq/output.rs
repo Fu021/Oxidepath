@@ -64,9 +64,6 @@ fn quote(value: &str) -> String {
 
 fn scalar(node: &Node, pretty: bool, flow: bool) -> String {
     let text = node.text().unwrap_or_default();
-    if node.tag() != "!!str" {
-        return text.into();
-    }
     if !pretty {
         match node.style {
             Style::Double => return quote(text),
@@ -81,6 +78,9 @@ fn scalar(node: &Node, pretty: bool, flow: bool) -> String {
     }
     if flow && text.contains([',', '[', ']', '{', '}']) && !text.chars().any(char::is_control) {
         return format!("'{}'", text.replace(char::from(39), "''"));
+    }
+    if node.tag() != "!!str" {
+        return text.into();
     }
     if text.is_empty()
         || text.trim() != text
@@ -134,7 +134,11 @@ fn flow(node: &Node, pretty: bool, indent: usize, depth: usize) -> String {
             for (index, value) in items.iter().enumerate() {
                 item(None, value, index + 1 == items.len());
             }
-            format!("[{output}]")
+            if node.tag() == "!!seq" {
+                format!("[{output}]")
+            } else {
+                format!("{} [{output}]", node.tag())
+            }
         }
         Kind::Map(entries) => {
             for (index, (key, value)) in entries.iter().enumerate() {
@@ -190,8 +194,11 @@ impl Yaml {
     fn node(&mut self, node: &Node, depth: usize, parent: Option<char>) {
         let mut same_line = parent == Some('-');
         let block = self.block(node);
+        let scalar_value = parent == Some(':') && node.text().is_some();
+        let tagged_sequence = block && matches!(node.kind, Kind::Seq(_)) && node.tag() != "!!seq";
         if let Some(info) = &node.notes
             && !info.head.is_empty()
+            && !scalar_value
         {
             if parent.is_some() {
                 self.out.push('\n');
@@ -199,13 +206,22 @@ impl Yaml {
             }
             self.comments(&info.head, depth);
         } else if parent.is_some() {
-            if block && !same_line && node.notes.as_ref().is_none_or(|n| n.anchor.is_none()) {
-                self.out.push('\n');
+            if block
+                && !same_line
+                && !tagged_sequence
+                && node.notes.as_ref().is_none_or(|n| n.anchor.is_none())
+            {
+                self.line(node);
             } else if !matches!(&node.kind,Kind::Scalar("!!null",s) if s.is_empty()) {
                 self.out.push(' ');
             }
         }
         let padding = " ".repeat(depth);
+        if tagged_sequence {
+            self.out.push_str(node.tag());
+            self.out.push('\n');
+            same_line = false;
+        }
         if let Some(anchor) = node.notes.as_ref().and_then(|n| n.anchor.as_ref()) {
             if self.out.ends_with('\n') {
                 self.out.push_str(&padding);
@@ -222,14 +238,16 @@ impl Yaml {
             if let Some(alias) = alias(node) {
                 self.out.push_str(alias);
             } else if let Some(text) = node.text() {
-                if text.contains('\n') && node.tag() == "!!str" {
-                    self.out.push_str(if text.ends_with("\n\n") {
-                        "|+"
-                    } else if text.ends_with('\n') {
-                        "|"
-                    } else {
-                        "|-"
-                    });
+                if (text.contains('\n') || matches!(node.style, Style::Literal | Style::Folded))
+                    && node.tag() == "!!str"
+                {
+                    let folded = node.style == Style::Folded && !text.contains('\n');
+                    self.out.push(if folded { '>' } else { '|' });
+                    if text.ends_with("\n\n") {
+                        self.out.push('+');
+                    } else if !text.ends_with('\n') {
+                        self.out.push('-');
+                    }
                     self.line(node);
                     let prefix = if parent.is_none() {
                         " ".repeat(self.indent)
@@ -254,7 +272,7 @@ impl Yaml {
         } else {
             match &node.kind {
                 Kind::Map(entries) => {
-                    for (k, v) in entries {
+                    for (index, (k, v)) in entries.iter().enumerate() {
                         if let Some(notes) = &k.notes {
                             self.comments(&notes.head, depth);
                         }
@@ -276,6 +294,12 @@ impl Yaml {
                         }
                         let compact = self.compact && matches!(v.kind, Kind::Seq(_));
                         self.node(v, depth + if compact { 0 } else { self.indent }, Some(':'));
+                        if index + 1 < entries.len()
+                            && v.text().is_some()
+                            && v.notes.as_deref().is_some_and(|n| !n.foot.is_empty())
+                        {
+                            self.out.push('\n');
+                        }
                     }
                 }
                 Kind::Seq(items) => {
@@ -292,7 +316,18 @@ impl Yaml {
             }
         }
         if let Some(info) = &node.notes {
-            self.comments(&info.foot, depth);
+            let comment_depth = if parent == Some(':') && (scalar_value || info.foot_edited) {
+                depth.saturating_sub(self.indent)
+            } else {
+                depth
+            };
+            if scalar_value {
+                self.comments(&info.head, comment_depth);
+            }
+            if block && parent == Some(':') && info.foot_edited && !info.foot.is_empty() {
+                self.out.push('\n');
+            }
+            self.comments(&info.foot, comment_depth);
         }
     }
 }
@@ -333,6 +368,17 @@ fn shell(node: &Node, separator: &str, path: &mut Vec<String>, out: &mut String)
         }
     }
     Ok(())
+}
+
+pub(super) fn uri(text: &str) -> String {
+    const SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    percent_encoding::utf8_percent_encode(text, SET)
+        .to_string()
+        .replace("%20", "+")
 }
 
 pub(super) fn encode(
@@ -403,19 +449,7 @@ pub(super) fn render(
                 match format {
                     Format::Base64 => output.push_str(&STANDARD.encode(text)),
                     Format::Base64Url => output.push_str(&URL_SAFE.encode(text)),
-                    _ => {
-                        const SET: &percent_encoding::AsciiSet =
-                            &percent_encoding::NON_ALPHANUMERIC
-                                .remove(b'-')
-                                .remove(b'_')
-                                .remove(b'.')
-                                .remove(b'~');
-                        output.push_str(
-                            &percent_encoding::utf8_percent_encode(text, SET)
-                                .to_string()
-                                .replace("%20", "+"),
-                        );
-                    }
+                    _ => output.push_str(&uri(text)),
                 }
             }
             Format::Auto => unreachable!(),

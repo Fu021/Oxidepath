@@ -76,7 +76,7 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 目前的主要限制：
 
 - Windows、macOS、Linux 和 Android 均提供 TUN（FreeBSD 不提供 TUN）；TPROXY 仅适用于 Linux 和 Android。各平台的权限要求、内核要求和差异见[使用指南](docs/usage.md#其他平台的系统接入)。
-- [`yq` 的常用 YAML 和 JSON 操作](docs/usage.md#查询与修改配置)、Naive、Sudoku v2、Tailscale 的 `advertise-tags` 与已知 DNS 的 HTTPS 自动升级、TUN 回环地址与 ICMP Echo、Linux TUN 的端口排除、手动 IPv6 出口规则与外部描述符支持需要使用当前源码构建，alpha.14 未包含这些功能。部分协议的少见选项和传输组合尚未覆盖。
+- [`yq` 的 YAML 和 JSON 查询、分组及原地编辑](docs/usage.md#查询与修改配置)、Naive、Sudoku v2、Tailscale 的 `advertise-tags` 与已知 DNS 的 HTTPS 自动升级、TUN 回环地址与 ICMP Echo、Linux TUN 的端口排除、手动 IPv6 出口规则与外部描述符支持需要使用当前源码构建，alpha.14 未包含这些功能。部分协议的少见选项和传输组合尚未覆盖。
 
 各协议验证过的组合与剩余差异见[兼容性矩阵](compat/README.md)，配置写法见[使用指南](docs/usage.md)。
 

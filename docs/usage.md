@@ -142,13 +142,18 @@ oxidepath yq '.proxies[].name' config.yaml
 oxidepath yq '.proxies[] | select(.type == "ss") | .name' config.yaml
 oxidepath yq -o=json -I=0 '.dns' config.yaml
 oxidepath yq -e '.dns.enable' config.yaml
+KEY=mode oxidepath yq '.[strenv(KEY)]' config.yaml
+oxidepath yq '.proxies[-2:] | .[].name' config.yaml
+oxidepath yq '.proxies | group_by(.type)' config.yaml
+oxidepath yq '.mode line_comment="current mode"' config.yaml
 oxidepath yq ea '. as $item ireduce ({}; . * $item)' base.yaml local.yaml
 oxidepath yq -i '.mixed-port = 7890 | .dns.enable = true' config.yaml
 ```
 
 - `-n` 从空值开始，`-N` 隐藏文档分隔符，`-P` 展开行内集合，`-e` 在结果为空或所有值均为 `false` 或 `null` 时返回 1。
-- 支持按路径查询、筛选、数组映射、排序、去重和合并。`*` 递归合并映射，`*+` 追加数组，`*n` 只补缺失项，`*?` 只更新已有项。`--from-file` 从文件读取表达式。
-- `env` 按 YAML 值解析环境变量，`strenv` 保留字符串。`load` 和 `load_str` 读取本地文件。处理来自他人的表达式时可同时传入 `--security-disable-env-ops` 和 `--security-disable-file-ops` 禁用这些操作。
+- 查询支持动态键、多个下标、切片、父节点、筛选、分组、数组映射、正则捕获、排序和去重。使用 `del(.proxies[1,0])` 可一次删除前两项。`*` 递归合并映射，`*+` 追加数组，`*d` 按下标递归合并数组，`*n` 只补缺失项，`*?` 只更新已有项。`--from-file` 从文件读取表达式。
+- `env` 按 YAML 值解析环境变量，`strenv` 保留字符串。`envsubst` 替换字符串中的环境变量，可用 `nu`、`ne`、`ff` 分别检查未设置、空值和在首次错误时停止。请使用单层默认值，如 `${MODE:-rule}`。`load` 和 `load_str` 读取本地文件。处理来自他人的表达式时可同时传入 `--security-disable-env-ops` 和 `--security-disable-file-ops` 禁用这些操作。
+- `style` 读取或设置引号和集合样式。`head_comment`、`line_comment` 和 `foot_comment` 分别编辑前置、行内和尾部注释。块状集合的注释位置及环境替换的差异见[兼容性矩阵](../compat/README.md)。
 - `-i` 替换第一个输入文件。程序先核对 YAML 或 JSON 生成结果的结构，写回 YAML 时还会核对保留的注释，再检查源文件内容有无变化。遇到空结果、显式 YAML 标签、锚点与别名或无法可靠写回的内容时会报错，原文件保持不变。可先去掉 `-i` 查看输出。
 - 目前覆盖日常配置编辑所需的表达式和格式。完整的上游运算符、其他格式、特殊标签与复杂排版仍有差异。可用 `oxidepath yq --help` 查看支持的选项。
 

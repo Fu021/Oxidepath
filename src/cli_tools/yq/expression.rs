@@ -1,6 +1,6 @@
 //! The expression syntax used by the configuration editor. A path is a
 //! pipeline of traversals, also used to locate the targets of an update.
-use super::{Result, node::Node};
+use super::{Result, metadata::Property, node::Node};
 
 pub(super) enum Expr {
     Input,
@@ -14,16 +14,23 @@ pub(super) enum Expr {
     },
     String(String),
     Key(String),
-    Index(isize),
+    Subscript(Box<Expr>, Box<Expr>),
+    Slice {
+        base: Box<Expr>,
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+    },
     Each,
     Descendants,
     Collect(Option<Box<Expr>>),
     Object(Vec<(Expr, Expr)>),
     Call(String, Vec<Expr>),
+    SetProperty(Property, Box<Expr>, Box<Expr>),
     Binary(&'static str, Box<Expr>, Box<Expr>),
 }
 
 struct Parser<'a> {
+    source: &'a str,
     rest: &'a str,
     depth: usize,
     steps: usize,
@@ -31,6 +38,7 @@ struct Parser<'a> {
 
 pub(super) fn parse(text: &str) -> Result<Expr> {
     let mut parser = Parser {
+        source: text,
         rest: text,
         depth: 0,
         steps: 0,
@@ -130,15 +138,29 @@ impl Parser<'_> {
                 lhs = Expr::Call("optional".into(), vec![lhs]);
                 continue;
             }
-            if self.rest.starts_with(['.', '[']) {
+            if self.rest.starts_with('[') {
                 self.step()?;
-                let rhs = if self.eat(".") {
-                    self.field()?
-                } else {
-                    self.index()?
-                };
-                lhs = Expr::Binary("|", Box::new(lhs), Box::new(rhs));
+                lhs = self.index(lhs)?;
                 continue;
+            }
+            if self.eat(".") {
+                self.step()?;
+                lhs = Expr::Binary("|", Box::new(lhs), Box::new(self.field()?));
+                continue;
+            }
+            if minimum <= 3 && self.rest.starts_with(char::is_alphabetic) {
+                let end = self
+                    .rest
+                    .find(|c: char| !Self::is_word(c))
+                    .unwrap_or(self.rest.len());
+                if let Some(property) = Property::named(&self.rest[..end]) {
+                    self.step()?;
+                    self.rest = &self.rest[end..];
+                    self.expect("=")?;
+                    let value = self.expr(4)?;
+                    lhs = Expr::SetProperty(property, Box::new(lhs), Box::new(value));
+                    continue;
+                }
             }
             let Some((op, level)) = self.operator() else {
                 break;
@@ -169,7 +191,7 @@ impl Parser<'_> {
             ("<=", 7),
             ("//", 4),
             ("|", 1),
-            (",", 2),
+            (",", 0),
             ("=", 3),
             ("or", 5),
             ("and", 6),
@@ -180,6 +202,7 @@ impl Parser<'_> {
             ("*+", 9),
             ("*?", 9),
             ("*n", 9),
+            ("*d", 9),
             ("*", 9),
             ("/", 9),
             ("%", 9),
@@ -259,11 +282,106 @@ impl Parser<'_> {
             self.rest = &self.rest[count..];
             return Ok(Expr::Literal(value));
         }
+        let token = self.rest;
         let name = self.word()?;
         if matches!(name.as_str(), "true" | "false" | "null") {
             return Ok(Expr::Literal(Node::plain(name)));
         }
         self.skip();
+        // Reject unknown operations before evaluating their arguments. The diagnostic
+        // counts Unicode characters and shows at most sixteen input characters.
+        if Property::named(&name).is_none()
+            && !matches!(
+                name.as_str(),
+                "fi" | "fileIndex"
+                    | "di"
+                    | "documentIndex"
+                    | "filename"
+                    | "key"
+                    | "path"
+                    | "parent"
+                    | "kind"
+                    | "type"
+                    | "tag"
+                    | "select"
+                    | "first"
+                    | "filter"
+                    | "map"
+                    | "map_values"
+                    | "del"
+                    | "pick"
+                    | "omit"
+                    | "flatten"
+                    | "has"
+                    | "keys"
+                    | "all"
+                    | "all_c"
+                    | "any"
+                    | "any_c"
+                    | "not"
+                    | "length"
+                    | "contains"
+                    | "sort"
+                    | "reverse"
+                    | "unique"
+                    | "sort_by"
+                    | "unique_by"
+                    | "group_by"
+                    | "sort_keys"
+                    | "to_entries"
+                    | "from_entries"
+                    | "with_entries"
+                    | "to_yaml"
+                    | "from_yaml"
+                    | "to_json"
+                    | "from_json"
+                    | "to_string"
+                    | "tostring"
+                    | "to_number"
+                    | "tonumber"
+                    | "load"
+                    | "load_str"
+                    | "env"
+                    | "strenv"
+                    | "envsubst"
+                    | "nu"
+                    | "ne"
+                    | "ff"
+                    | "test"
+                    | "sub"
+                    | "match"
+                    | "capture"
+                    | "join"
+                    | "split"
+                    | "trim"
+                    | "upcase"
+                    | "downcase"
+                    | "startswith"
+                    | "endswith"
+                    | "@base64"
+                    | "@base64d"
+                    | "@json"
+                    | "@uri"
+                    | "@urid"
+            )
+        {
+            let prefix = &self.source[..self.source.len() - token.len()];
+            let line = prefix.matches('\n').count() + 1;
+            let column = prefix
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .count()
+                + 1;
+            let mut sample = token.chars().take(16).collect::<String>();
+            if sample.len() < token.len() {
+                sample.push_str("...");
+            }
+            return Err(format!(
+                "{line}:{column}: lexer: invalid input text {sample:?}"
+            ));
+        }
         let mut args = Vec::new();
         if self.eat("(") {
             self.skip();
@@ -292,7 +410,7 @@ impl Parser<'_> {
             return Ok(Expr::Key(self.quoted()?));
         }
         if self.rest.starts_with('[') {
-            return self.index();
+            return self.index(Expr::Input);
         }
         if self.eat("*") {
             return Ok(Expr::Each);
@@ -333,23 +451,36 @@ impl Parser<'_> {
         Ok(word.into())
     }
 
-    fn index(&mut self) -> Result<Expr> {
+    // Evaluate selectors against the input of the path. In .items[.index],
+    // .index refers to a sibling of .items, not to an entry in the sequence.
+    fn index(&mut self, base: Expr) -> Result<Expr> {
         self.expect("[")?;
         self.skip();
         if self.eat("]") {
-            return Ok(Expr::Each);
+            return Ok(Expr::Binary("|", Box::new(base), Box::new(Expr::Each)));
         }
         if self.rest.starts_with("*]") {
             return Err("'*' expects 2 args but there is 1".into());
         }
-        let step = if self.rest.starts_with('"') {
-            Expr::Key(self.quoted()?)
+        let start = if self.rest.starts_with(':') {
+            None
         } else {
-            let word = self.word()?;
-            Expr::Index(word.parse().map_err(|_| self.error())?)
+            Some(Box::new(self.expr(0)?))
         };
+        self.skip();
+        let base = Box::new(base);
+        if self.eat(":") {
+            self.skip();
+            let end = if self.rest.starts_with(']') {
+                None
+            } else {
+                Some(Box::new(self.expr(0)?))
+            };
+            self.expect("]")?;
+            return Ok(Expr::Slice { base, start, end });
+        }
         self.expect("]")?;
-        Ok(step)
+        Ok(Expr::Subscript(base, start.ok_or_else(|| self.error())?))
     }
 
     fn quoted(&mut self) -> Result<String> {

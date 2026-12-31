@@ -6,11 +6,12 @@ use super::{
     Format, MAX_ITEMS, Options, Result,
     expression::{self, Expr},
     input::{self, Document},
+    metadata::Property,
     node::{Kind, Node},
     ops, output, read_file,
 };
 
-#[derive(Clone)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 enum Step {
     Key(String),
     Index(usize),
@@ -30,6 +31,7 @@ pub(super) struct Row {
     pub node: Node,
     pub doc: usize,
     path: Option<Vec<Step>>,
+    root: Option<Node>,
 }
 
 impl Row {
@@ -38,6 +40,7 @@ impl Row {
             node,
             doc,
             path: Some(Vec::new()),
+            root: None,
         }
     }
 
@@ -46,6 +49,7 @@ impl Row {
             node,
             doc: self.doc,
             path: None,
+            root: None,
         }
     }
 
@@ -53,12 +57,13 @@ impl Row {
         let mut child = self.value(node);
         child.path = self.path.clone();
         if let Some(path) = &mut child.path {
+            child.root = Some(self.root.as_ref().unwrap_or(&self.node).clone());
             path.push(step);
         }
         child
     }
 
-    fn key(&self, key: &str) -> Option<Self> {
+    fn key(&self, key: &str, create: bool) -> Option<Self> {
         let value = match &self.node.kind {
             Kind::Map(entries) => entries
                 .iter()
@@ -67,27 +72,57 @@ impl Row {
             _ if self.node.is_null() => None,
             _ => return None,
         };
+        if value.is_none() && !create {
+            return None;
+        }
         Some(self.child(Step::Key(key.to_owned()), value.unwrap_or_else(Node::null)))
     }
 
-    fn index(&self, index: isize) -> Option<Self> {
-        if matches!(self.node.kind, Kind::Map(_)) {
-            return self.key(&index.to_string());
+    fn index(&self, key: &Node, create: bool) -> Result<Option<Self>> {
+        let text = key.text().unwrap_or_default();
+        if !(matches!(self.node.kind, Kind::Seq(_)) || self.node.is_null() && key.tag() == "!!int")
+        {
+            return Ok(self.key(text, create));
         }
+        let index: isize = text.parse().map_err(|_|format!(
+            "cannot index array with '{text}' (strconv.ParseInt: parsing {text:?}: invalid syntax)"
+        ))?;
         let items = match &self.node.kind {
             Kind::Seq(items) => items.as_slice(),
-            _ if self.node.is_null() => &[],
-            _ => return None,
+            _ => &[],
         };
         let offset = if index < 0 {
-            items.len().checked_add_signed(index)?
+            items.len().checked_add_signed(index).ok_or_else(|| {
+                format!(
+                    "index [{index}] out of range, array size is {}",
+                    items.len()
+                )
+            })?
         } else {
             index as usize
         };
-        Some(self.child(
+        if !create && offset >= items.len() {
+            return Ok(None);
+        }
+        Ok(Some(self.child(
             Step::Index(offset),
             items.get(offset).cloned().unwrap_or_else(Node::null),
-        ))
+        )))
+    }
+
+    fn parent(&self, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return Some(self.clone());
+        }
+        let path = self.path.as_deref()?;
+        let mut row = Self::input(self.doc, self.root.clone()?);
+        for step in &path[..path.len().checked_sub(depth)?] {
+            row = match step {
+                Step::Key(key) => row.key(key, false)?,
+                Step::Index(index) => row.index(&Node::int(index), false).ok()??,
+            };
+        }
+        Some(row)
     }
 
     fn children(&self) -> Result<Vec<Self>> {
@@ -126,6 +161,7 @@ struct Context<'a> {
     docs: &'a [Document<'a>],
     options: &'a Options,
     variables: HashMap<String, Node>,
+    read_only: bool,
 }
 
 pub(super) fn evaluate(expr: &Expr, docs: &[Document<'_>], options: &Options) -> Result<Vec<Row>> {
@@ -133,6 +169,7 @@ pub(super) fn evaluate(expr: &Expr, docs: &[Document<'_>], options: &Options) ->
         docs,
         options,
         variables: HashMap::new(),
+        read_only: false,
     };
     let rows = docs
         .iter()
@@ -208,9 +245,10 @@ impl Context<'_> {
                     node: Node::seq(items),
                     doc,
                     path: None,
+                    root: None,
                 }]);
             }
-            Expr::Binary(op @ ("*" | "+" | "*+" | "*?" | "*n"), left, right)
+            Expr::Binary(op @ ("*" | "+" | "*+" | "*?" | "*n" | "*d"), left, right)
                 if self.options.all && rows.len() > 1 =>
             {
                 let lhs = self.eval(left, rows.clone())?;
@@ -241,8 +279,49 @@ impl Context<'_> {
                 Expr::String(text) => {
                     result.push(row.value(Node::string(self.interpolate(text, &row)?)))
                 }
-                Expr::Key(key) => result.extend(row.key(key)),
-                Expr::Index(index) => result.extend(row.index(*index)),
+                Expr::Key(key) => {
+                    if matches!(row.node.kind, Kind::Seq(_)) {
+                        result.extend(row.index(&Node::string(key), !self.read_only)?);
+                    } else {
+                        result.extend(row.key(key, !self.read_only));
+                    }
+                }
+                Expr::Subscript(base, expr) => {
+                    let targets = self.eval(base, vec![row.clone()])?;
+                    let keys = self.eval(expr, vec![row])?;
+                    check_count(
+                        result
+                            .len()
+                            .saturating_add(targets.len().saturating_mul(keys.len())),
+                    )?;
+                    for target in targets {
+                        for key in &keys {
+                            result.extend(target.index(&key.node, !self.read_only)?);
+                        }
+                    }
+                }
+                Expr::Slice { base, start, end } => {
+                    for target in self.eval(base, vec![row])? {
+                        let bound = |expr: &Expr| {
+                            let values = self.eval(expr, vec![target.clone()])?;
+                            if values.len() != 1 {
+                                return Err(format!(
+                                    "expected to find 1 number, got {} instead",
+                                    values.len()
+                                ));
+                            }
+                            values[0]
+                                .node
+                                .text()
+                                .and_then(|n| n.parse::<isize>().ok())
+                                .ok_or_else(|| String::from("slice bounds must be integers"))
+                        };
+                        let start = start.as_deref().map(bound).transpose()?.unwrap_or(0);
+                        let end = end.as_deref().map(bound).transpose()?;
+                        let node = ops::slice(&target.node, start, end)?;
+                        result.push(target.value(node));
+                    }
+                }
                 Expr::Each => result.extend(row.children()?),
                 Expr::Descendants => row.walk(&mut result)?,
                 Expr::Object(entries) => {
@@ -253,6 +332,27 @@ impl Context<'_> {
                     result.push(row.value(Node::map(map)));
                 }
                 Expr::Call(name, args) => self.call(name, args, row, &mut result)?,
+                Expr::SetProperty(property, base, value) => {
+                    let mut updated = row;
+                    let outer = Row::input(updated.doc, updated.node.clone());
+                    let value = self.one(value, &outer)?;
+                    for item in self.eval(base, vec![outer])? {
+                        let mut node = &mut updated.node;
+                        for step in item.path.as_deref().ok_or("expected an update path")? {
+                            node = match (step, &mut node.kind) {
+                                (Step::Key(key), Kind::Map(entries)) => entries
+                                    .iter_mut()
+                                    .find(|(k, _)| k.text() == Some(key))
+                                    .map(|(_, v)| v),
+                                (Step::Index(index), Kind::Seq(items)) => items.get_mut(*index),
+                                _ => None,
+                            }
+                            .ok_or("property target does not exist")?;
+                        }
+                        property.set(node, &value)?;
+                    }
+                    result.push(updated);
+                }
                 Expr::Binary(op @ ("=" | "|=" | "+=" | "-=" | "*="), lhs, rhs) => {
                     result.push(self.update(row, lhs, Some((op, rhs)))?);
                 }
@@ -271,8 +371,16 @@ impl Context<'_> {
                     }
                 }
                 Expr::Binary(op, left, right) => {
-                    let lhs = self.eval(left, vec![row.clone()])?;
-                    let rhs = self.eval(right, vec![row])?;
+                    let mut lhs = self.eval(left, vec![row.clone()])?;
+                    let mut rhs = self.eval(right, vec![row.clone()])?;
+                    if self.read_only && matches!(*op, "==" | "!=") {
+                        if lhs.is_empty() {
+                            lhs.push(row.value(Node::null()));
+                        }
+                        if rhs.is_empty() {
+                            rhs.push(row.value(Node::null()));
+                        }
+                    }
                     check_count(
                         result
                             .len()
@@ -308,11 +416,29 @@ impl Context<'_> {
     }
 
     fn call(&self, name: &str, args: &[Expr], row: Row, out: &mut Vec<Row>) -> Result<()> {
+        if args.is_empty()
+            && let Some(property) = Property::named(name)
+        {
+            out.push(row.value(property.get(&row.node)));
+            return Ok(());
+        }
         let doc = &self.docs[row.doc];
         let value = match (name, args) {
             ("fileIndex" | "fi", []) => Node::int(doc.file_index),
             ("documentIndex" | "di", []) => Node::int(doc.index),
             ("filename", []) => Node::string(doc.name),
+            ("parent", [] | [_]) => {
+                let depth = match args.first() {
+                    None => 1,
+                    Some(expr) => self
+                        .one(expr, &row)?
+                        .text()
+                        .and_then(|n| n.parse().ok())
+                        .ok_or("expected a parent depth")?,
+                };
+                out.extend(row.parent(depth));
+                return Ok(());
+            }
             ("path", []) => Node::seq(row.path.iter().flatten().map(Step::value).collect()),
             ("key", []) => row
                 .path
@@ -330,10 +456,79 @@ impl Context<'_> {
                 return Ok(());
             }
             ("optional", [expr]) => {
-                if let Ok(values) = self.eval(expr, vec![row]) {
-                    out.extend(values);
+                match self.eval(expr, vec![row]) {
+                    Ok(values) => out.extend(values),
+                    Err(error) if error.starts_with("cannot index array with ") => {}
+                    Err(error) => return Err(error),
                 }
                 return Ok(());
+            }
+            ("all" | "any", []) | ("all_c" | "any_c", [_]) => {
+                let all = name.starts_with("all");
+                if !matches!(row.node.kind, Kind::Seq(_)) {
+                    return Err(format!(
+                        "{} only supports arrays, was {}",
+                        if all { "all" } else { "any" },
+                        row.node.tag()
+                    ));
+                }
+                let mut context = self.clone();
+                context.read_only = true;
+                let mut value = all;
+                for child in row.children()? {
+                    let found = if let Some(expr) = args.first() {
+                        let evaluated = context.eval(expr, vec![child])?;
+                        let Some(item) = evaluated.first() else {
+                            continue;
+                        };
+                        item.node.truthy()
+                    } else {
+                        child.node.truthy()
+                    };
+                    if found != all {
+                        value = !all;
+                        break;
+                    }
+                }
+                Node::bool(value)
+            }
+            ("first", []) => return Err("'|' expects 2 args but there is 1".into()),
+            ("first" | "filter", [expr]) => {
+                let mut selected = Vec::new();
+                let mut context = self.clone();
+                context.read_only = name == "filter" || self.read_only;
+                for child in row.children()? {
+                    if context
+                        .eval(expr, vec![child.clone()])?
+                        .iter()
+                        .any(|item| item.node.truthy())
+                    {
+                        if name == "first" {
+                            out.push(child);
+                            return Ok(());
+                        }
+                        selected.push(child.node);
+                    }
+                }
+                if name == "first" {
+                    return Ok(());
+                }
+                let mut result = row.node.clone();
+                result.kind = Kind::Seq(selected);
+                result
+            }
+            ("group_by", [expr]) => {
+                let mut groups: Vec<Vec<Node>> = Vec::new();
+                let mut positions = HashMap::new();
+                for item in row.children()? {
+                    let key = output::json(&self.one(expr, &item)?, 0)?;
+                    let index = *positions.entry(key).or_insert_with(|| {
+                        groups.push(Vec::new());
+                        groups.len() - 1
+                    });
+                    groups[index].push(item.node);
+                }
+                Node::seq(groups.into_iter().map(Node::seq).collect())
             }
             ("sort_by" | "unique_by", [expr]) => {
                 let mut keyed = row
@@ -386,6 +581,11 @@ impl Context<'_> {
                 }
                 ops::from_entries(&result)?
             }
+            ("to_string" | "tostring", []) if row.node.text().is_none() => {
+                let yaml =
+                    output::encode(&row.node, Format::Yaml, self.options, self.options.indent)?;
+                Node::string(yaml.text().unwrap_or_default().trim_end_matches('\n'))
+            }
             ("to_yaml" | "to_json", [] | [_]) => {
                 let format = if name == "to_json" {
                     Format::Json
@@ -424,6 +624,19 @@ impl Context<'_> {
             }
             ("del", [expr]) => {
                 out.push(self.update(row, expr, None)?);
+                return Ok(());
+            }
+            ("envsubst", _) => {
+                if self.options.no_env {
+                    return Err("env operations have been disabled".into());
+                }
+                super::strings::envsubst(&row.node, args)?
+            }
+            ("match" | "capture" | "test", [pattern] | [pattern, _]) => {
+                let regex = self.one(pattern, &row)?;
+                let flags = args.get(1).map(|arg| self.one(arg, &row)).transpose()?;
+                let matches = super::strings::matches(name, &row.node, &regex, flags.as_ref())?;
+                out.extend(matches.into_iter().map(|item| row.value(item)));
                 return Ok(());
             }
             ("env" | "strenv", [expr]) => {
@@ -465,6 +678,14 @@ impl Context<'_> {
                     return Ok(());
                 }
             }
+            ("pick" | "omit", [_]) if matches!(row.node.kind, Kind::Scalar(..)) => {
+                let key = row.path.as_deref().and_then(|p| p.last()).map(Step::value);
+                return Err(format!(
+                    "cannot {name} indices from type {} ({})",
+                    row.node.tag(),
+                    key.as_ref().and_then(|n| n.text()).unwrap_or_default()
+                ));
+            }
             _ => {
                 let values = args
                     .iter()
@@ -481,13 +702,19 @@ impl Context<'_> {
         let outer = Row::input(row.doc, row.node.clone());
         let mut targets = self.eval(lhs, vec![outer.clone()])?;
         if rhs.is_none() {
-            targets.reverse();
+            // Delete higher indices before lower ones, even if the selector
+            // visited the sequence out of order. Keep repeated selectors.
+            targets.sort_by(|a, b| b.path.cmp(&a.path));
         }
         let assigned = match rhs {
             Some(("=", expr)) if !targets.is_empty() => Some(self.one(expr, &outer)?),
             _ => None,
         };
         for target in targets {
+            if target.path.is_none() && matches!(lhs, Expr::Slice { .. }) {
+                // Slices produce a detached sequence. Updating it leaves the input untouched.
+                continue;
+            }
             let path = target
                 .path
                 .as_ref()

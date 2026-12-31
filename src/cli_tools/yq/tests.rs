@@ -156,3 +156,111 @@ fn nesting_and_alias_limits_apply_before_output() {
     assert!(expression::parse(&format!(".{}", "?".repeat(512))).is_err());
     assert!(expression::parse(&format!("{}1{}", "(".repeat(100), ")".repeat(100))).is_err());
 }
+
+#[test]
+fn dynamic_selectors_keep_their_input_and_target() {
+    let source = "index: 1\nproxies:\n  - {name: a}\n  - {name: b}\n";
+    assert_eq!(query(&[".proxies[.index].name"], source).unwrap(), "b\n");
+    assert_eq!(
+        query(&[".proxies | .[length - 1].name"], source).unwrap(),
+        "b\n"
+    );
+    assert_eq!(
+        query(&[r#""proxies" as $k | .[$k][1,0].name"#], source).unwrap(),
+        "b\na\n"
+    );
+    assert_eq!(
+        query(&[r#"(.proxies[.index].name | parent.name) = "c""#], source).unwrap(),
+        source.replace("name: b", "name: c")
+    );
+    assert_eq!(query(&[".proxies[:1] | .[].name"], source).unwrap(), "a\n");
+    assert_eq!(
+        query(&[".proxies[-9999:9999] | length"], source).unwrap(),
+        "2\n"
+    );
+    assert_eq!(query(&[".proxies[1:0]"], source).unwrap(), "[]\n");
+    assert_eq!(query(&[".name[0:1]"], "name: 测试\n").unwrap(), "测\n");
+    assert_eq!(query(&[".proxies[0:1] = []"], source).unwrap(), source);
+    assert!(query(&[".proxies[-3]"], source).is_err());
+}
+
+#[test]
+fn predicates_and_collections_preserve_order_and_missing_values() {
+    let source = "- {name: b, type: ss, port: 1080}\n- {name: a, type: direct}\n- {name: c, type: ss, port: 2080}\n";
+    for (expr, expected) in [
+        ("group_by(.type) | .[].[] | .name", "b\nc\na\n"),
+        (r#"first(.type=="direct").name"#, "a\n"),
+        ("pick([1,0,1]) | .[].name", "a\nb\na\n"),
+        ("omit([1]) | .[].name", "b\nc\n"),
+        ("any_c(.port>5000)", "false\n"),
+        ("all_c(.port)", "true\n"),
+        ("all_c(has(\"port\"))", "false\n"),
+        ("filter(has(\"port\")) | .[].name", "b\nc\n"),
+        ("[., .] | flatten(1) | length", "6\n"),
+        (".[0] | .name, .[1].name", "b\na\n"),
+    ] {
+        assert_eq!(query(&[expr], source).unwrap(), expected, "{expr}");
+    }
+    assert_eq!(
+        query(&["all_c(.port)"], "- port: 1\n- port: null\n").unwrap(),
+        "false\n"
+    );
+}
+
+#[test]
+fn regexp_matches_and_template_data_are_bounded_and_typed() {
+    assert_eq!(
+        query(&[r#".name | match("试").offset"#], "name: 测试\n").unwrap(),
+        "3\n"
+    );
+    assert_eq!(
+        query(
+            &[r#".name | capture("(?P<value>[a-z]+)").value"#],
+            "name: 1ab\n"
+        )
+        .unwrap(),
+        "ab\n"
+    );
+    assert_eq!(
+        query(&[r#".name | match("ab";"g") | .offset"#], "name: ab_ab\n").unwrap(),
+        "0\n3\n"
+    );
+    assert_eq!(
+        query(&[r#".name | @uri | @urid"#], "name: hello 世界/a+b\n").unwrap(),
+        "hello 世界/a+b\n"
+    );
+    assert_eq!(
+        query(&[r#".name | envsubst"#], "name: $$NAME\n").unwrap(),
+        "$NAME\n"
+    );
+    assert!(
+        query(
+            &["--security-disable-env-ops", ".name | envsubst"],
+            "name: $PATH"
+        )
+        .is_err()
+    );
+    assert!(query(&["--security-disable-env-ops", ".[strenv(PATH)]"], "key: 1").is_err());
+}
+
+#[test]
+fn styles_and_comments_survive_edits_and_validation() {
+    let source = "mode: rule # current\n";
+    assert_eq!(
+        query(&[".mode | line_comment"], source).unwrap(),
+        "current\n"
+    );
+    assert_eq!(
+        query(
+            &[r#".mode style="double" | .mode line_comment="active""#],
+            source
+        )
+        .unwrap(),
+        "mode: \"rule\" # active\n"
+    );
+    assert_eq!(
+        query(&[r#".mode line_comment="""#], source).unwrap(),
+        "mode: rule\n"
+    );
+    assert!(query(&[r#".mode style="other""#], source).is_err());
+}

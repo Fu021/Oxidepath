@@ -17,11 +17,14 @@ pub(super) struct Content {
 
 #[derive(Clone, Default)]
 pub(super) struct Notes {
+    /// A slice retains the tag even when the original node wasn't a sequence.
+    pub slice_tag: Option<&'static str>,
     pub anchor: Option<String>,
     pub alias: Option<String>,
     pub head: Vec<String>,
     pub line: Option<String>,
     pub foot: Vec<String>,
+    pub foot_edited: bool,
 }
 
 #[derive(Clone)]
@@ -108,7 +111,11 @@ impl Node {
         match &self.kind {
             Kind::Scalar(tag, _) => tag,
             Kind::Map(_) => "!!map",
-            Kind::Seq(_) => "!!seq",
+            Kind::Seq(_) => self
+                .notes
+                .as_ref()
+                .and_then(|n| n.slice_tag)
+                .unwrap_or("!!seq"),
         }
     }
 
