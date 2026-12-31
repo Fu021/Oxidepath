@@ -674,7 +674,12 @@ impl Vmess {
 }
 
 impl VmessAssociation {
-    pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
+    pub async fn send(
+        &mut self,
+        address: SocketAddr,
+        payload: &[u8],
+        source: Option<&SocketAddr>,
+    ) -> io::Result<()> {
         match self.encoding {
             PacketEncoding::Fixed => self.stream.send_packet(payload).await,
             PacketEncoding::PacketAddr => {
@@ -684,8 +689,7 @@ impl VmessAssociation {
                 self.stream.send_packet(&datagram).await
             }
             PacketEncoding::Xudp => {
-                let mut frame = Vec::with_capacity(payload.len() + 28);
-                xudp::encode(address, payload, self.first, None, &mut frame)?;
+                let frame = xudp::encode(address, payload, self.first, source)?;
                 self.stream.write_all(&frame).await?;
                 self.stream.flush().await?;
                 self.first = false;

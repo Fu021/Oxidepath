@@ -130,7 +130,6 @@ pub(crate) struct VlessAssociation {
     stream: VlessStream,
     xudp: bool,
     first: bool,
-    global_id: [u8; 8],
     destination: SocketAddr,
     received: Vec<u8>,
 }
@@ -304,7 +303,6 @@ impl Vless {
             stream,
             xudp: self.xudp,
             first: true,
-            global_id: xudp::global_id(),
             destination,
             received: Vec::new(),
         })
@@ -789,24 +787,24 @@ impl AsyncWrite for UnpaddedStream {
 }
 
 impl VlessAssociation {
-    pub async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
-        let mut frame = Vec::with_capacity(payload.len() + 32);
-        if self.xudp {
-            xudp::encode(
-                address,
-                payload,
-                self.first,
-                Some(&self.global_id),
-                &mut frame,
-            )?;
+    pub async fn send(
+        &mut self,
+        address: SocketAddr,
+        payload: &[u8],
+        source: Option<&SocketAddr>,
+    ) -> io::Result<()> {
+        let frame = if self.xudp {
+            xudp::encode(address, payload, self.first, source)?
         } else {
             let length = payload.len() + if address.is_ipv4() { 7 } else { 19 };
             let length =
                 u16::try_from(length).map_err(|_| invalid("VLESS UDP packet too large"))?;
+            let mut frame = Vec::with_capacity(usize::from(length) + 2);
             frame.extend_from_slice(&length.to_be_bytes());
             encode_packet_address(address, &mut frame);
             frame.extend_from_slice(payload);
-        }
+            frame
+        };
         self.stream.write_all(&frame).await?;
         self.stream.flush().await?;
         self.first = false;

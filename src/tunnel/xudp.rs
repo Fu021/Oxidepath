@@ -1,41 +1,46 @@
 use std::{
+    hash::{BuildHasher, RandomState},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::OnceLock,
 };
 
 use super::vless::encode_ip;
 
-/// Session identifier sent in the first XUDP frame, nonzero like mihomo's per-source ID.
-pub(crate) fn global_id() -> [u8; 8] {
-    loop {
-        let id: [u8; 8] = rand::random();
-        if id != [0; 8] {
-            return id;
-        }
-    }
+/// The first XUDP frame identifies the original UDP endpoint across new
+/// streams. A process-local seed gives stable IDs without a per-source cache.
+fn global_id(source: &SocketAddr) -> [u8; 8] {
+    static SEED: OnceLock<RandomState> = OnceLock::new();
+    SEED.get_or_init(RandomState::new)
+        .hash_one((source.ip().to_canonical(), source.port()))
+        .max(1)
+        .to_ne_bytes()
 }
 
 pub(crate) fn encode(
     address: SocketAddr,
     payload: &[u8],
     first: bool,
-    global_id: Option<&[u8; 8]>,
-    output: &mut Vec<u8>,
-) -> io::Result<()> {
+    source: Option<&SocketAddr>,
+) -> io::Result<Vec<u8>> {
     let payload_len = u16::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "XUDP packet too large"))?;
-    let start = output.len();
-    output.extend_from_slice(&[0, 0, 0, 0, if first { 1 } else { 2 }, 1, 2]);
+    let id = source
+        .filter(|peer| first && peer.port() != 0)
+        .map(global_id);
+    let header_len: u16 =
+        if address.is_ipv4() { 12 } else { 24 } + if id.is_some() { 8 } else { 0 };
+    let mut output = Vec::with_capacity(4 + usize::from(header_len) + payload.len());
+    output.extend_from_slice(&header_len.to_be_bytes());
+    output.extend_from_slice(&[0, 0, if first { 1 } else { 2 }, 1, 2]);
     output.extend_from_slice(&address.port().to_be_bytes());
-    encode_ip(address.ip(), output);
-    if let Some(global_id) = global_id.filter(|_| first) {
-        output.extend_from_slice(global_id);
+    encode_ip(address.ip(), &mut output);
+    if let Some(id) = id {
+        output.extend_from_slice(&id);
     }
-    let header_len = (output.len() - start - 2) as u16;
-    output[start..start + 2].copy_from_slice(&header_len.to_be_bytes());
     output.extend_from_slice(&payload_len.to_be_bytes());
     output.extend_from_slice(payload);
-    Ok(())
+    Ok(output)
 }
 
 pub(crate) fn decode(
@@ -112,4 +117,39 @@ fn decode_address(packet: &[u8]) -> io::Result<SocketAddr> {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_id_follows_the_source_only_on_open() {
+        let source = "127.0.0.1:5011".parse().unwrap();
+        let target = "192.0.2.2:53".parse().unwrap();
+        let target6 = "[2001:db8::2]:5353".parse().unwrap();
+        let first = encode(target, b"one", true, Some(&source)).unwrap();
+        let next = encode(target6, b"two", false, Some(&source)).unwrap();
+        let reopened = encode(target6, b"three", true, Some(&source)).unwrap();
+        assert_eq!(&first[..2], &20u16.to_be_bytes());
+        assert_eq!(&next[..2], &24u16.to_be_bytes());
+        assert_eq!(&reopened[..2], &32u16.to_be_bytes());
+        assert_ne!(&first[14..22], &[0; 8]);
+        assert_eq!(&first[14..22], &reopened[26..34]);
+        assert_eq!(
+            global_id(&source),
+            global_id(&"[::ffff:127.0.0.1]:5011".parse().unwrap())
+        );
+        for peer in ["127.0.0.1:5012", "127.0.0.2:5011"] {
+            assert_ne!(global_id(&source), global_id(&peer.parse().unwrap()));
+        }
+        let missing = encode(target, b"one", true, None).unwrap();
+        let no_port = SocketAddr::new(source.ip(), 0);
+        assert_eq!(&missing[..2], &12u16.to_be_bytes());
+        assert_eq!(
+            missing,
+            encode(target, b"one", true, Some(&no_port)).unwrap()
+        );
+        assert_eq!(&next[26..], b"\x00\x03two");
+    }
 }

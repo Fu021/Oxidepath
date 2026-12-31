@@ -290,7 +290,7 @@ from xhttp_h3_socket_cases import exercise_xhttp_h3_socket_options
 from vless_xhttp_reuse_cases import exercise_xhttp_reuse
 from vless_xhttp_shared_cases import exercise_vless_xhttp_shared
 from vless_xhttp_upload_cases import exercise_vless_xhttp_upload
-from vless_xudp_global_cases import exercise_vless_xudp_global_id
+from xudp_global_cases import exercise_xudp_global_id
 from udp_dual_stack_cases import exercise_udp_dual_stack
 from vmess_cases import exercise_vmess
 from vmess_options_cases import exercise_vmess_options
@@ -1262,7 +1262,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_dialer_proxy_snell, binary, reference, running_service, socks_address))
     results.update(steady(exercise_v2ray_dialer, binary, reference, running_service, socks_address))
     results.update(steady(exercise_v2ray_transport_dialer, binary, reference, running_service, socks_address))
-    results.update(steady(exercise_vless_xudp_global_id, binary, reference, running_service, socks_address))
+    results.update(steady(exercise_xudp_global_id, binary, reference, running_service, socks_address))
     results.update(steady(exercise_vision_dialer, binary, reference, running_service, socks_address))
     results.update(steady(exercise_xhttp_dialer, binary, reference, xhttp_h3_fixture, running_service, socks_address))
     results.update(steady(exercise_quic_dialer, binary, reference, running_service, socks_address))

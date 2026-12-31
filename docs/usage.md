@@ -2011,6 +2011,8 @@ WebSocket 节点使用 `network: ws`，并在 `ws-opts.path` 和 `ws-opts.header
 
 HTTP 节点使用 `network: http`。`http-opts.method` 默认是 `GET`，`http-opts.path` 默认是 `/`。可提供路径列表，并在 `http-opts.headers` 中为每个请求头提供值列表。每次连接从各列表中随机选一项。
 
+VMess 与 VLESS 出站使用 XUDP 时，首帧标识取决于原始 UDP 源地址与端口。同一进程中，保留源套接字、关闭隧道后再向其他目标发送，仍使用相同标识。更换源地址或端口会改变标识。作为前置代理且没有原始 UDP 来源时，首帧省略标识。后继帧也不携带它。
+
 VMess 和 VLESS 的原生 HTTP/2 节点使用 `network: h2`。`h2-opts.host` 为候选主机名列表，默认使用 `www.example.com`，`h2-opts.path` 默认是 `/`。启用 TLS 时，客户端使用 `h2` ALPN。VLESS 选用这种传输并打开 `udp: true` 时，可用 `packet-encoding: xudp` 或 `packet-encoding: packetaddr`，同一 UDP 会话的多个目标共用一条 HTTP/2 流。
 
 gRPC 节点使用 `network: grpc`。`grpc-opts.grpc-service-name` 默认是 `GunService`，可改为与监听器一致的名称或完整路径。可用 `grpc-opts.grpc-user-agent` 自定义请求头。

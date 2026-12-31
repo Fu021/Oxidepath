@@ -168,8 +168,8 @@ impl PacketTransport {
             Self::Naive(proxy) => proxy.send(address, packet).await,
             Self::TrustTunnel(proxy) => proxy.send(address, packet).await,
             Self::Tuic(proxy) => proxy.send(address, packet).await,
-            Self::Vless(proxy) => proxy.send(address, packet).await,
-            Self::Vmess(proxy) => proxy.send(address, packet).await,
+            Self::Vless(proxy) => proxy.send(address, packet, None).await,
+            Self::Vmess(proxy) => proxy.send(address, packet, None).await,
             Self::WireGuard(proxy) => proxy.send(address, packet).await,
             Self::EasyTier(proxy) => proxy.send(address, packet).await,
         }

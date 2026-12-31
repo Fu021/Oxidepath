@@ -242,7 +242,12 @@ enum FramedAssociation {
 }
 
 impl FramedAssociation {
-    async fn send(&mut self, address: SocketAddr, payload: &[u8]) -> io::Result<()> {
+    async fn send(
+        &mut self,
+        address: SocketAddr,
+        payload: &[u8],
+        source: &SocketAddr,
+    ) -> io::Result<()> {
         match self {
             Self::Mux(association) => association.send(address, payload).await,
             Self::Snell(association) => association.send(address, payload).await,
@@ -252,8 +257,8 @@ impl FramedAssociation {
             Self::GostRelay(association) => association.send(address, payload).await,
             Self::Naive(association) => association.send(address, payload).await,
             Self::TrustTunnel(association) => association.send(address, payload).await,
-            Self::Vless(association) => association.send(address, payload).await,
-            Self::Vmess(association) => association.send(address, payload).await,
+            Self::Vless(association) => association.send(address, payload, Some(source)).await,
+            Self::Vmess(association) => association.send(address, payload, Some(source)).await,
         }
     }
 
@@ -1187,7 +1192,7 @@ async fn serve_session(
                         break;
                     }
                 } else if let Some(association) = &mut framed {
-                    let sent = timeout_at(expires, association.send(address, &packet.payload));
+                    let sent = timeout_at(expires, association.send(address, &packet.payload, &inbound.source));
                     let result = tokio::select! {
                         _ = cancelled(&mut guard) => break,
                         result = sent => result,
