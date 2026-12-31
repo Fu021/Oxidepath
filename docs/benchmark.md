@@ -400,6 +400,18 @@ python3 benchmarks/bench.py --scenario udp --udp-origin-process --rounds 4 \
 | 30,000 | alpha.8 | 2/4 | 29,374 | 1.633% | 4.730 | 0.96 |
 | 30,000 | alpha.9 | 2/4 | 29,673 | 1.117% | 3.425 | 0.95 |
 
+### Tailscale 加密 DNS 的复用和回收
+
+[`bench_tailnet_dns.py`](../benchmarks/bench_tailnet_dns.py) 在独立的 Linux 网络命名空间中复用 [Headscale、官方对端和本地加密 DNS 夹具](../compat/tailscale_doh_cases.py)。HTTP/1.1 与 HTTP/2 各查询 512 个不同的名字，交替发送，共 8 个工作线程。测试地址只绑定在该命名空间的回环设备上。检查每个应答和解析器收到的请求，通过测试端实际看到的源端口数衡量复用。端口可能重用，因此不将其视为精确的握手次数。
+
+```sh
+cargo build --locked --example doh_h2_fixture
+python3 -B benchmarks/bench_tailnet_dns.py target/release/oxidepath \
+  --h2-fixture target/debug/examples/doh_h2_fixture --rounds 3 > tailnet-dns.json
+```
+
+每轮轮换程序顺序。采集尾网就绪后、查询完成时、空闲 5 秒和 15 秒以及重新查询后被测进程的 RSS、匿名内存、峰值 RSS、文件描述符和两个解析器的 TCP 连接数。连接数只统计该进程持有、远端为测试上游且处于 `ESTABLISHED` 的套接字。服务端等待 30 秒，覆盖解析器的 10 秒回收期。H2 回环夹具与本地协调服务器不计入被测进程的内存。
+
 ### 同名并发 DNS 查询
 
 `bench.py` 的 `dns-burst` 负载按批次发起查询。每批从 `--dns-workers` 个独立的 UDP 端口依次发出相同的 A 查询，再分别收取响应，核对每份响应的请求编号、问题和地址。整批结束后改用一个新的域名。预热与计时使用不同的域名。该负载需显式选择，默认测试组合不变。
@@ -837,7 +849,9 @@ python3 -B benchmarks/bench_tunnel.py --summarize tunnel.jsonl --require-direct
 
 汇总时用 `--require-complete` 核对全部程序、网络、链路和轮次。漏测、重复、失败或缺少约定的内存与 CPU 样本都会返回错误。`--require-direct` 还会检查 Tailscale 在下载前、下载后和上传后的路径快照均为直连，无法排除两次快照之间出现过短时切换。旧结果只检查原先记录的末次路径。若没有记录计划中的网络或链路，严格汇总时须传入原始 `--networks` 与 `--links`。省略严格检查时仍可查看未完成的测量。
 
-排查单向吞吐时可附加 `--diagnostics --body random --settle-seconds 28`。默认载荷是 64 KiB 全零块，`random` 使用固定种子的等长伪随机块。上传必须收到完整的字节数确认且与写入量一致。诊断模式分别记录下载和上传的进程 CPU 秒数、结束时仍存活的最忙六个线程的 CPU 秒数，以及 netem 队列累计字节、包和丢包数的增量。Tailscale 的两端队列分开统计，ZeroTier 的回环队列包含双向 UDP。队列计数包含控制报文和传输开销。空闲 RSS 在预热结束后读取，进程峰值取传输结束时的 `VmHWM`，回落 RSS 在指定静置时间后读取 `VmRSS`。
+排查单向吞吐时可附加 `--diagnostics --body random --settle-seconds 28`。默认载荷是 64 KiB 全零块，`random` 使用固定种子的等长伪随机块。上传必须收到完整的字节数确认且与写入量一致。诊断模式分别记录下载和上传的进程 CPU 秒数、结束时仍存活的最忙六个线程的 CPU 秒数，以及 netem 队列累计字节、包和丢包数的增量。Tailscale 的两端队列分开统计，ZeroTier 的回环队列包含双向 UDP。队列计数包含控制报文和传输开销。同步从各网络命名空间的 `/proc/<pid>/net/snmp` 采集 IPv4 UDP 收发、输入错误和收发缓冲区错误增量。Tailscale 按本端与对端分开，ZeroTier 的两端共用一个命名空间。缓冲区错误可能同时计入输入错误，不能直接相加。空闲 RSS 在预热结束后读取，进程峰值取传输结束时的 `VmHWM`，回落 RSS 在指定静置时间后读取 `VmRSS`。
+
+在 Tailscale 上区分两种丢包条件。默认保留系统的 UDP 分段能力，netem 可能一次丢弃一组分段。此时用丢弃次数除以数据报数无法得出逐包丢包率。需要更接近每个 UDP 数据报独立丢包时，用 `--networks tailscale --segment-before-netem`。该选项在独立网络命名空间内通过 `ethtool` 关闭两端虚拟网卡的 UDP 发送分段和中间路由两侧的接收合并，并读取实际生效的选项。它不更改主机网卡。两种测法分别归档和汇总，记录头中的 `segment_before_netem` 用于区分，旧文件默认保留分段。
 
 2026-12-29 在四核 ARM64 主机上测量，各取三轮中位数。每格为下载 / 上传（Mbit/s）/ 峰值 RSS（MiB）。前四行每个方向 8 秒，后两行 20 秒。[原始数据](../benchmarks/results/2026-12-29-linux-aarch64-alpha13/)
 

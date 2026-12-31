@@ -43,6 +43,36 @@ class TunnelMeasurementTests(unittest.TestCase):
         self.assertEqual(wire, {"lo_bytes": 4096, "lo_packets": 3, "lo_drops": 1})
         self.assertFalse(threads)
 
+    def test_udp_errors_are_separate_from_netem_and_match_columns_by_name(self):
+        snmp = ("Tcp: other\nTcp: 0\n"
+                "Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors MemErrors\n"
+                "Udp: 10 7 6 20 4 3 42\n")
+        with patch.object(bench.Path, "read_text", return_value=snmp):
+            self.assertEqual(bench.udp_counters({"both": 1}), {
+                "both_InDatagrams": 10, "both_OutDatagrams": 20, "both_InErrors": 6,
+                "both_RcvbufErrors": 4, "both_SndbufErrors": 3})
+        with patch.object(bench.Path, "read_text", return_value=snmp.replace(" 42", "")):
+            with self.assertRaises(ValueError):
+                bench.udp_counters({"both": 1})
+
+    def test_segment_before_netem_only_changes_lab_links_and_verifies_features(self):
+        def inside(ns, *cmd):
+            return [ns, *cmd]
+
+        with (patch.object(bench.subprocess, "run") as configure,
+              patch.object(bench.subprocess, "check_output", return_value=(
+                  "\ttx-udp-segmentation: off [fixed]\ngeneric-receive-offload: off\n")) as read):
+            bench.segment_before_netem(inside)
+            self.assertEqual([c.args[0] for c in configure.call_args_list], [
+                ["edge", "ethtool", "-K", "up0", "tx-udp-segmentation", "off"],
+                ["peer", "ethtool", "-K", "up0", "tx-udp-segmentation", "off"],
+                ["nat", "ethtool", "-K", "up0", "gro", "off"],
+                ["nat", "ethtool", "-K", "down0", "gro", "off"],
+            ])
+            read.return_value = "tx-udp-segmentation: on\n"
+            with self.assertRaisesRegex(RuntimeError, "edge"):
+                bench.segment_before_netem(inside)
+
     def test_per_direction_deltas_and_actual_rss(self):
         options = SimpleNamespace(seconds=3, diagnostics=True, settle_seconds=5)
         samples = [
@@ -54,6 +84,7 @@ class TunnelMeasurementTests(unittest.TestCase):
         with (
             patch.object(bench, "usage", side_effect=samples),
             patch.object(bench, "counters", side_effect=counts),
+            patch.object(bench, "udp_counters", side_effect=[{"edge_RcvbufErrors": x} for x in (1, 5, 6, 8)]),
             patch.object(bench.os, "sysconf", return_value=100),
             patch.object(bench.time, "sleep") as pause,
             patch.object(bench.time, "monotonic", side_effect=[1, 4, 5, 9]),
@@ -65,6 +96,8 @@ class TunnelMeasurementTests(unittest.TestCase):
         self.assertEqual(result["peak_rss_mib"], 68)
         self.assertEqual(result["settled_rss_mib"], 31)
         self.assertEqual(result["cpu_seconds"], 8)
+        self.assertEqual(result["download_diagnostics"]["udp"], {"edge_RcvbufErrors": 4})
+        self.assertEqual(result["upload_diagnostics"]["udp"], {"edge_RcvbufErrors": 2})
         self.assertEqual(result["download_diagnostics"]["netem"], {"lo_bytes": 5})
         self.assertEqual(result["upload_diagnostics"]["netem"], {"lo_bytes": 2})
         self.assertEqual(result["upload_diagnostics"]["top_thread_seconds"], [0.2])
@@ -123,6 +156,14 @@ class TunnelSummaryTests(unittest.TestCase):
             for direction in ("download", "upload"):
                 netem = {f"{dev}_{counter}": 3 for dev in ("up0", "down0") for counter in ("bytes", "packets", "drops")}
                 row[direction + "_diagnostics"] = {"seconds": 1, "cpu_seconds": 0, "netem": netem}
+        bench.check_complete(self.header, self.rows, links=links)
+        self.header["udp_namespace_stats"] = True
+        with self.assertRaises(ValueError):
+            bench.check_complete(self.header, self.rows, links=links)
+        for row in self.rows:
+            for direction in ("download", "upload"):
+                row[direction + "_diagnostics"]["udp"] = {
+                    f"{ns}_{field}": 0 for ns in ("peer", "edge") for field in bench.UDP_FIELDS}
         bench.check_complete(self.header, self.rows, links=links)
         for value in (-1, None, float("nan")):
             self.rows[0]["download_diagnostics"]["netem"]["up0_packets"] = value

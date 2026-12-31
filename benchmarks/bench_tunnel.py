@@ -124,12 +124,28 @@ def counters(pid, interfaces):
     return packets, threads
 
 
-def measure(run, pid, options, interfaces, *, path=None):
+UDP_FIELDS = ("InDatagrams", "OutDatagrams", "InErrors", "RcvbufErrors", "SndbufErrors")
+
+
+def udp_counters(namespaces):
+    """各网络命名空间内的 UDPv4 计数，区分内核收发缓冲区溢出与 netem 丢包。"""
+    stats = {}
+    for label, pid in namespaces.items():
+        snmp = Path(f"/proc/{pid}/net/snmp").read_text()
+        names, values = (row.split()[1:] for row in snmp.splitlines() if row.startswith("Udp:"))
+        fields = dict(zip(names, values, strict=True))
+        stats.update({f"{label}_{field}": int(fields[field]) for field in UDP_FIELDS})
+    return stats
+
+
+def measure(run, pid, options, interfaces, *, path=None, peer_pid=None):
+    namespaces = {"edge": pid, "peer": peer_pid} if peer_pid is not None else {"both": pid}
     initial_path = path() if path else None
     before = usage(pid)
     result = {"idle_rss_mib": before["rss_mib"]}
     for mode, label in (("d", "download"), ("u", "upload")):
         if options.diagnostics:
+            udp = udp_counters(namespaces)
             wire, threads = counters(pid, interfaces)
             cpu = usage(pid)["cpu_seconds"]
             start = time.monotonic()
@@ -144,6 +160,7 @@ def measure(run, pid, options, interfaces, *, path=None):
             result[label + "_diagnostics"] = {
                 "seconds": round(elapsed, 3), "cpu_seconds": round(used, 3),
                 "top_thread_seconds": [round(value / ticks, 3) for value in costs[:6]],
+                "udp": {key: value - udp[key] for key, value in udp_counters(namespaces).items()},
                 "netem": {key: value - wire[key] for key, value in current.items()},
             }
         # Read the local status outside each timed direction. An idle path may
@@ -164,6 +181,22 @@ def measure(run, pid, options, interfaces, *, path=None):
     }
 
 
+def segment_before_netem(inside):
+    """只改测试网络的 veth，避免 netem 将一批 UDP 分段当成一次丢包机会。"""
+    for namespace in ("edge", "peer"):
+        subprocess.run(inside(namespace, "ethtool", "-K", "up0", "tx-udp-segmentation", "off"),
+                       stdout=subprocess.DEVNULL, check=True)
+        output = subprocess.check_output(inside(namespace, "ethtool", "-k", "up0"), text=True)
+        if not re.search(r"^\s*tx-udp-segmentation: off\b", output, re.MULTILINE):
+            raise RuntimeError(f"UDP segmentation is still enabled in {namespace}")
+    for device in ("up0", "down0"):
+        subprocess.run(inside("nat", "ethtool", "-K", device, "gro", "off"),
+                       stdout=subprocess.DEVNULL, check=True)
+        output = subprocess.check_output(inside("nat", "ethtool", "-k", device), text=True)
+        if not re.search(r"^\s*generic-receive-offload: off\b", output, re.MULTILINE):
+            raise RuntimeError(f"receive offload is still enabled on {device}")
+
+
 def tailscale(binary, rtt, loss, options):
     import tailscale_cases as base
     import tailscale_direct_cases as direct
@@ -172,6 +205,8 @@ def tailscale(binary, rtt, loss, options):
 
     subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/run"], check=True)
     direct.links("open")
+    if options.segment_before_netem:
+        segment_before_netem(direct.inside)
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
         authority = certificate_authority(directory)
@@ -181,7 +216,7 @@ def tailscale(binary, rtt, loss, options):
             state.mkdir()
             sock = state / "s"
             with (
-                direct.process(direct.inside("peer", sys.executable, "-c", SERVER), directory / "server.log"),
+                direct.process(direct.inside("peer", sys.executable, "-c", SERVER), directory / "server.log") as server,
                 direct.process(
                     direct.inside("peer", daemon, "--tun=userspace-networking", f"--statedir={state}",
                                   f"--socket={sock}", "--port=0"),
@@ -214,7 +249,7 @@ def tailscale(binary, rtt, loss, options):
                     children = subprocess.run(["pgrep", "-P", str(proxy.pid)], capture_output=True, text=True).stdout.split()
                     interfaces = {dev: direct.inside("nat") for dev in ("up0", "down0")}
                     pid = int(children[0]) if children else proxy.pid
-                    return measure(run, pid, options, interfaces, path=peer.path)
+                    return measure(run, pid, options, interfaces, path=peer.path, peer_pid=server.pid)
 
 
 def zerotier(binary, rtt, loss, options):
@@ -329,6 +364,10 @@ def check_complete(header, rows, *, networks=None, links=None, direct=False):
                 netem = sample.get("netem") or {}
                 devices = ("up0", "down0") if row["network"] == "tailscale" else ("lo",)
                 counters = [netem.get(f"{dev}_{metric}") for dev in devices for metric in ("bytes", "packets", "drops")]
+                if header.get("udp_namespace_stats"):
+                    udp = sample.get("udp") or {}
+                    namespaces = ("edge", "peer") if row["network"] == "tailscale" else ("both",)
+                    counters.extend(udp.get(f"{ns}_{field}") for ns in namespaces for field in UDP_FIELDS)
                 if (type(elapsed) not in (float, int) or not math.isfinite(elapsed) or elapsed <= 0
                         or type(used) not in (float, int) or not math.isfinite(used) or used < 0
                         or any(type(count) is not int or count < 0 for count in counters)):
@@ -365,6 +404,8 @@ def main():
     parser.add_argument("--seconds", type=float, default=8)
     parser.add_argument("--body", choices=("zero", "random"), default="zero", help="固定全零块或可复现的伪随机块")
     parser.add_argument("--diagnostics", action="store_true", help="分方向记录 CPU、活跃线程与 netem 队列计数")
+    parser.add_argument("--segment-before-netem", action="store_true",
+                        help="仅 Tailscale，在模拟链路前分开 UDP 分段，需要 ethtool")
     parser.add_argument("--settle-seconds", type=float, default=0, help="传输结束后等待指定秒数再读 RSS")
     parser.add_argument("--summarize", type=Path, metavar="FILE", help="print medians: download / upload Mbit/s / peak RSS MiB")
     parser.add_argument("--require-complete", action="store_true", help="汇总时检查每种程序、网络、链路和轮次")
@@ -385,6 +426,8 @@ def main():
         print(json.dumps(NETWORKS[network](Path(binary), rtt, loss, args)))
         return
     if args.summarize:
+        if args.segment_before_netem:
+            parser.error("--segment-before-netem is a measurement option")
         try:
             summarize(args.summarize, require=args.require_complete, direct=args.require_direct,
                       networks=args.networks, links=args.links)
@@ -395,6 +438,8 @@ def main():
         parser.error("coverage checks require --summarize")
     args.networks = args.networks or list(NETWORKS)
     args.links = args.links or ["0:0", "50:0", "170:0", "170:0.5"]
+    if args.segment_before_netem and args.networks != ["tailscale"]:
+        parser.error("--segment-before-netem requires --networks tailscale")
     if len(args.networks) != len(set(args.networks)):
         parser.error("each network must appear only once")
     try:
@@ -412,6 +457,7 @@ def main():
     print(json.dumps({
         "machine": platform.machine(), "rounds": args.rounds, "seconds": args.seconds,
         "networks": args.networks, "links": args.links,
+        "udp_namespace_stats": args.diagnostics, "segment_before_netem": args.segment_before_netem,
         "body": args.body, "diagnostics": args.diagnostics, "settle_seconds": args.settle_seconds,
         "programs": {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in programs.items()},
     }), flush=True)
@@ -419,6 +465,8 @@ def main():
     options = ["--seconds", str(args.seconds), "--body", args.body, "--settle-seconds", str(args.settle_seconds)]
     if args.diagnostics:
         options.append("--diagnostics")
+    if args.segment_before_netem:
+        options.append("--segment-before-netem")
     for index in range(args.rounds):
         order = names[index % len(names):] + names[:index % len(names)]
         for network in args.networks:
