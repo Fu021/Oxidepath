@@ -117,6 +117,13 @@ impl Socks5Datagrams {
         &self.socket
     }
 
+    pub(crate) fn cancelled(&self) -> bool {
+        self.headers
+            .accounting
+            .iter()
+            .any(|hop| *hop.guard.cancelled.borrow())
+    }
+
     pub async fn send(&self, packet: &[u8]) -> io::Result<usize> {
         let frame = self.headers.frame(packet);
         let size = match self.relay {
@@ -223,11 +230,26 @@ impl RelayHeaders {
     }
 }
 
-pub(crate) type Socks5Outbound = Socks5Association<Socks5Relay>;
+pub(crate) type Socks5Outbound<D = Socks5Datagrams> = Socks5Association<Socks5Relay<D>>;
+
+impl Socks5Association<Socks5Relay> {
+    // Share only the UDP data path. The association still owns the control
+    // stream and is the only task that can receive replies.
+    pub(crate) fn share_socket(self) -> Socks5Outbound<Arc<Socks5Datagrams>> {
+        let datagrams = match self.datagrams {
+            Socks5Relay::Socket(socket) => Socks5Relay::Socket(Arc::new(socket)),
+            Socks5Relay::Proxy(proxy) => Socks5Relay::Proxy(proxy),
+        };
+        Socks5Association {
+            datagrams,
+            control: self.control,
+        }
+    }
+}
 
 // SOCKS5 出站与固定目标的报文拨号共用逐跳转发、流量跟踪和取消。
-pub(crate) enum Socks5Relay {
-    Socket(Socks5Datagrams),
+pub(crate) enum Socks5Relay<D = Socks5Datagrams> {
+    Socket(D),
     Proxy(ProxiedRelay),
 }
 
@@ -246,10 +268,10 @@ impl From<Socks5Association> for Socks5Outbound {
     }
 }
 
-impl Socks5Relay {
+impl<D: std::borrow::Borrow<Socks5Datagrams>> Socks5Relay<D> {
     pub(super) fn session_ends(&self) -> Box<[SessionEnd]> {
         let headers = match self {
-            Self::Socket(path) => &path.headers,
+            Self::Socket(path) => &path.borrow().headers,
             Self::Proxy(path) => &path.headers,
         };
         headers
@@ -261,7 +283,7 @@ impl Socks5Relay {
 
     pub(crate) async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
         match self {
-            Self::Socket(socket) => socket.send(packet).await.map(|_| ()),
+            Self::Socket(socket) => socket.borrow().send(packet).await.map(|_| ()),
             Self::Proxy(path) => {
                 let frame = path.headers.frame(packet);
                 Box::pin(path.proxy.send(path.relay, &frame)).await?;
@@ -273,7 +295,7 @@ impl Socks5Relay {
 
     pub(crate) async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Socket(socket) => socket.recv_any_source(buffer).await,
+            Self::Socket(socket) => socket.borrow().recv_any_source(buffer).await,
             Self::Proxy(path) => path.receive(buffer, false).await,
         }
     }
@@ -284,6 +306,7 @@ impl Socks5Relay {
         let Self::Socket(path) = self else {
             return None;
         };
+        let path = path.borrow();
         match path.socket.try_recv(buffer) {
             Ok(len) => path.strip_relay(&mut buffer[..len]).map(Ok),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
@@ -293,7 +316,7 @@ impl Socks5Relay {
 
     pub(super) async fn recv_connected(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Socket(socket) => socket.recv(buffer).await,
+            Self::Socket(socket) => socket.borrow().recv(buffer).await,
             Self::Proxy(path) => path.receive(buffer, true).await,
         }
     }
@@ -1047,6 +1070,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn shared_uplink_keeps_the_source_and_relay_headers() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (peer, control) = tokio::io::duplex(16);
+        let prefix = header("127.0.0.1", 4000);
+        let association = open_datagrams(
+            relay.local_addr().unwrap(),
+            RelayHeaders {
+                prefix: prefix.clone(),
+                ..RelayHeaders::default()
+            },
+            Socks5Controls::Chained {
+                controls: vec![Box::new(control)],
+                cancelled: Vec::new(),
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let mut shared = Socks5Outbound::from(association).share_socket();
+        let Socks5Relay::Socket(path) = &shared.datagrams else {
+            panic!()
+        };
+        let path = Arc::clone(path);
+        let mut buffer = [0; 128];
+        for fast in [false, true] {
+            let packet = if fast {
+                header("::1", 9001)
+            } else {
+                header("127.0.0.1", 9000)
+            };
+            if fast {
+                path.socket().writable().await.unwrap();
+                path.try_send(&packet).unwrap();
+            } else {
+                shared.datagrams.send(&packet).await.unwrap();
+            }
+            let (n, from) = timeout(Duration::from_secs(2), relay.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(from, path.socket().local_addr().unwrap());
+            assert_eq!(
+                buffer[..n].strip_prefix(prefix.as_slice()),
+                Some(packet.as_slice())
+            );
+            relay.send_to(&buffer[..n], from).await.unwrap();
+            let n = timeout(Duration::from_secs(2), shared.datagrams.recv(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buffer[..n], packet.as_slice());
+        }
+        drop(peer);
+        timeout(Duration::from_secs(2), shared.control.closed())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

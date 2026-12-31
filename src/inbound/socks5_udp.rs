@@ -25,9 +25,9 @@ use crate::{
     outbound::{
         AnyTlsAssociation, EasyTierAssociation, Entry, GostRelayAssociation, IpAssociation,
         MieruAssociation, MuxAssociation, NaiveAssociation, Policy, ShadowQuicAssociation,
-        ShadowsocksAssociation, Socks5Controls, Socks5Outbound, Socks5Relay, SsrAssociation,
-        SudokuAssociation, TrojanAssociation, TrustTunnelAssociation, TuicAssociation,
-        VlessAssociation, VmessAssociation, WireGuardAssociation,
+        ShadowsocksAssociation, Socks5Controls, Socks5Datagrams, Socks5Outbound, Socks5Relay,
+        SsrAssociation, SudokuAssociation, TrojanAssociation, TrustTunnelAssociation,
+        TuicAssociation, VlessAssociation, VmessAssociation, WireGuardAssociation,
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
@@ -45,6 +45,7 @@ pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 解析目标或建立出站会话的总时限。
 const ASSOCIATE_TIMEOUT: Duration = Duration::from_secs(10);
 const QUEUE_SIZE: usize = 128;
+const SHORTCUT_TARGETS: usize = 128;
 const MAX_CLIENTS: usize = 1024;
 /// 直连和 SOCKS5 会话每次被唤醒后最多连续转发的回包数。
 const REPLY_BATCH: usize = 16;
@@ -358,17 +359,22 @@ struct Session {
     shortcut: Arc<Shortcut>,
 }
 
-/// 直连会话的上行捷径。目标已由会话解析过、且没有数据报在会话中排队时，监听任务直接从会话的
+/// 直连和 SOCKS5 会话的上行捷径。目标已由会话解析过、且没有数据报在会话中排队时，监听任务直接从会话的
 /// 出站套接字发出数据报，会话任务只转发回包。
 #[derive(Default)]
 struct Shortcut {
     /// 已交给会话、尚未处理完的数据报数。
     queued: AtomicUsize,
-    path: std::sync::Mutex<Option<DirectPath>>,
+    path: std::sync::Mutex<Option<ReadyPath>>,
 }
 
-struct DirectPath {
-    socket: Arc<UdpSocket>,
+enum Uplink {
+    Direct(Arc<UdpSocket>),
+    Socks5(Arc<Socks5Datagrams>, Arc<Config>),
+}
+
+struct ReadyPath {
+    socket: Uplink,
     /// 保存实际发往套接字的 IP（含双栈套接字上的 IPv4 映射地址），端口取自当前数据报。
     socket_ips: HashMap<String, IpAddr>,
     uploads: Uploads,
@@ -379,7 +385,7 @@ struct DirectPath {
 
 impl Shortcut {
     /// 发出数据报并返回 `true`；需要由会话处理时返回 `false`。
-    fn send(&self, host: &str, port: u16, payload: &[u8]) -> bool {
+    fn send(&self, host: &str, port: u16, payload: &[u8], scratch: &mut Vec<u8>) -> bool {
         if self.queued.load(Ordering::Acquire) != 0 {
             return false;
         }
@@ -394,7 +400,18 @@ impl Shortcut {
             return false;
         }
         let address = SocketAddr::new(*ip, port);
-        match path.socket.try_send_to(payload, address) {
+        let result = match &path.socket {
+            Uplink::Direct(socket) => socket.try_send_to(payload, address),
+            Uplink::Socks5(socket, config) => {
+                // 同一目标可能更换端口。逐包检查本机监听端口和各前置连接的取消状态。
+                if config.listens_on(address, true) || socket.cancelled() {
+                    return false;
+                }
+                encode(scratch, address, payload);
+                socket.try_send(scratch)
+            }
+        };
+        match result {
             Ok(_) => {
                 path.uploads.add(payload.len());
                 path.last_sent = Instant::now();
@@ -421,6 +438,31 @@ impl Drop for Processed<'_> {
 
 /// 会话结束时收回捷径，随后的数据报不会再从旧套接字发出。
 struct ShortcutOwner(Arc<Shortcut>);
+
+impl ShortcutOwner {
+    fn remember(
+        &self,
+        key: &str,
+        ip: IpAddr,
+        guard: &Guard,
+        snapshot: &Snapshot,
+        uplink: impl FnOnce() -> Uplink,
+    ) {
+        let mut slot = self.0.path.lock().unwrap();
+        let path = slot.get_or_insert_with(|| ReadyPath {
+            socket: uplink(),
+            socket_ips: HashMap::new(),
+            uploads: guard.uploads(),
+            cancelled: guard.cancelled.clone(),
+            loading: snapshot.loading_state(),
+            last_sent: Instant::now(),
+        });
+        // 避免为大量目标再复制一份地址表。超过上限仍按会话的完整地址表转发。
+        if path.socket_ips.len() < SHORTCUT_TARGETS {
+            path.socket_ips.insert(key.to_owned(), ip);
+        }
+    }
+}
 
 impl Drop for ShortcutOwner {
     fn drop(&mut self) {
@@ -491,6 +533,7 @@ pub(super) async fn listen_source(
     let mut tasks = JoinSet::new();
     let mut buffer = vec![0; MAX_PACKET];
     let mut ip = IpText::default();
+    let mut scratch = Vec::new();
     loop {
         let (size, peer, destination, dscp) = tokio::select! {
             biased;
@@ -543,7 +586,7 @@ pub(super) async fn listen_source(
             if let Some(reply) = &session.reply {
                 reply.update(&relay.listener, matches!(relay.source, Source::Binding(_)));
             }
-            if session.shortcut.send(host, port, payload) {
+            if session.shortcut.send(host, port, payload, &mut scratch) {
                 continue;
             }
             session.shortcut.queued.fetch_add(1, Ordering::Relaxed);
@@ -667,7 +710,10 @@ async fn association_closed(control: Option<&mut Socks5Controls>) {
     }
 }
 
-async fn receive_socks5(relay: Option<&mut Socks5Relay>, buffer: &mut [u8]) -> io::Result<usize> {
+async fn receive_socks5(
+    relay: Option<&mut Socks5Relay<Arc<Socks5Datagrams>>>,
+    buffer: &mut [u8],
+) -> io::Result<usize> {
     match relay {
         Some(relay) => relay.recv(buffer).await,
         None => future::pending().await,
@@ -851,7 +897,7 @@ async fn serve_session(
     let mut direct: Option<Arc<UdpSocket>> = None;
     let mut loopback = None;
     let mut direct_loopback = None;
-    let mut association: Option<Socks5Outbound> = None;
+    let mut association: Option<Socks5Outbound<Arc<Socks5Datagrams>>> = None;
     let mut trojan: Option<TrojanAssociation> = None;
     let mut shadowsocks: Option<ShadowsocksAssociation> = None;
     let mut framed = None;
@@ -1105,7 +1151,7 @@ async fn serve_session(
                             let _ = socket.set_recv_buffer_size(bytes);
                         }
                     }
-                    association = Some(opened);
+                    association = Some(opened.share_socket());
                     proxy_buffer = vec![0; MAX_PACKET];
                     // 固定版在拨号完成后开始计算空闲期限。
                     expires = Instant::now() + IDLE_TIMEOUT;
@@ -1334,17 +1380,14 @@ async fn serve_session(
                     let destination = if config.hosts.find(&host).is_some() {
                         Destination::HostsLookup(host)
                     } else {
-                        if direct_ip_version.is_some()
-                            && let (Some(shortcut), Some(socket), Some(guard), Some(ip)) = (&shortcut, &direct, &guard, socket_ip)
-                        {
-                            shortcut.0.path.lock().unwrap().get_or_insert_with(|| DirectPath {
-                                socket: Arc::clone(socket),
-                                socket_ips: HashMap::new(),
-                                uploads: guard.uploads(),
-                                cancelled: guard.cancelled.clone(),
-                                loading: snapshot.loading_state(),
-                                last_sent: Instant::now(),
-                            }).socket_ips.insert(key.clone(), ip);
+                        if sent && let (Some(shortcut), Some(guard)) = (&shortcut, &guard) {
+                            if direct_ip_version.is_some() && let (Some(socket), Some(ip)) = (&direct, socket_ip) {
+                                shortcut.remember(&key, ip, guard, snapshot, || Uplink::Direct(Arc::clone(socket)));
+                            } else if let Some(Socks5Relay::Socket(socket)) = association.as_ref().map(|a| &a.datagrams) {
+                                shortcut.remember(&key, address.ip(), guard, snapshot, || {
+                                    Uplink::Socks5(Arc::clone(socket), Arc::clone(config))
+                                });
+                            }
                         }
                         Destination::Ip(address.ip())
                     };
