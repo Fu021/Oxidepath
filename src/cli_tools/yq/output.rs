@@ -1,0 +1,425 @@
+//! Encoders for the command line. Keep input map order and YAML scalar styles.
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE},
+};
+use serde::{
+    Serialize, Serializer,
+    ser::{SerializeMap, SerializeSeq},
+};
+
+use super::{
+    Format, Options, Result,
+    eval::Row,
+    input::Document,
+    node::{Kind, Node, Style},
+};
+
+impl Serialize for Node {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match &self.kind {
+            Kind::Scalar("!!null", _) => serializer.serialize_none(),
+            Kind::Scalar("!!bool", _) => serializer.serialize_bool(self.truthy()),
+            Kind::Scalar("!!int" | "!!float", _) => self
+                .number()
+                .ok_or_else(|| serde::ser::Error::custom("invalid JSON number"))?
+                .serialize(serializer),
+            Kind::Scalar(_, text) => serializer.serialize_str(text),
+            Kind::Seq(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            Kind::Map(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    let key = k.text().ok_or_else(|| {
+                        serde::ser::Error::custom("JSON object keys must be scalars")
+                    })?;
+                    map.serialize_entry(key, v)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+pub(super) fn json(node: &Node, indent: usize) -> Result<String> {
+    if indent == 0 {
+        return serde_json::to_string(node).map_err(|e| e.to_string());
+    }
+    let mut data = Vec::new();
+    let spaces = vec![b' '; indent];
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(&spaces);
+    let mut serializer = serde_json::Serializer::with_formatter(&mut data, formatter);
+    node.serialize(&mut serializer).map_err(|e| e.to_string())?;
+    String::from_utf8(data).map_err(|e| e.to_string())
+}
+
+fn quote(value: &str) -> String {
+    serde_json::to_string(value).unwrap()
+}
+
+fn scalar(node: &Node, pretty: bool, flow: bool) -> String {
+    let text = node.text().unwrap_or_default();
+    if node.tag() != "!!str" {
+        return text.into();
+    }
+    if !pretty {
+        match node.style {
+            Style::Double => return quote(text),
+            Style::Single if !text.contains('\n') => {
+                return format!("'{}'", text.replace('\'', "''"));
+            }
+            _ => {}
+        }
+    }
+    if text.starts_with('!') && !text.chars().any(char::is_control) {
+        return format!("'{}'", text.replace(char::from(39), "''"));
+    }
+    if flow && text.contains([',', '[', ']', '{', '}']) && !text.chars().any(char::is_control) {
+        return format!("'{}'", text.replace(char::from(39), "''"));
+    }
+    if text.is_empty()
+        || text.trim() != text
+        || text.chars().any(char::is_control)
+        || text.starts_with([
+            '#', '&', '*', '!', '|', '>', '@', '%', ',', '[', ']', '{', '}', '\'', '"', '\u{60}',
+        ])
+        || text.contains(": ")
+        || text.contains(" #")
+        || text.ends_with(':')
+        || text.starts_with("- ")
+        || text.starts_with("? ")
+        || matches!(text, "-" | "?" | "---" | "...")
+        || flow && text.contains([',', '[', ']', '{', '}'])
+        || crate::config::yaml::resolve_plain("", text).0 != "!!str"
+    {
+        return quote(text);
+    }
+    text.into()
+}
+
+fn alias(node: &Node) -> Option<&str> {
+    node.notes.as_ref()?.alias.as_deref()
+}
+
+fn flow(node: &Node, pretty: bool, indent: usize, depth: usize) -> String {
+    if let Some(alias) = alias(node) {
+        return alias.into();
+    }
+    let mut output = String::new();
+    let mut item = |key: Option<&Node>, value: &Node, last: bool| {
+        if let Some(key) = key {
+            output.push_str(&flow(key, pretty, indent, depth + 1));
+            output.push_str(": ");
+        }
+        output.push_str(&flow(value, pretty, indent, depth + 1));
+        if !last {
+            output.push(',');
+        }
+        if let Some(comment) = value.notes.as_ref().and_then(|notes| notes.line.as_deref()) {
+            output.push(' ');
+            output.push_str(comment);
+            output.push('\n');
+            output.push_str(&" ".repeat(depth + if last { 0 } else { indent }));
+        } else if !last {
+            output.push(' ');
+        }
+    };
+    match &node.kind {
+        Kind::Seq(items) => {
+            for (index, value) in items.iter().enumerate() {
+                item(None, value, index + 1 == items.len());
+            }
+            format!("[{output}]")
+        }
+        Kind::Map(entries) => {
+            for (index, (key, value)) in entries.iter().enumerate() {
+                item(Some(key), value, index + 1 == entries.len());
+            }
+            format!("{{{output}}}")
+        }
+        Kind::Scalar(..) => scalar(node, pretty, true),
+    }
+}
+
+struct Yaml {
+    indent: usize,
+    compact: bool,
+    pretty: bool,
+    out: String,
+}
+
+impl Yaml {
+    fn new(options: &Options) -> Self {
+        Self {
+            indent: options.indent.clamp(2, 9),
+            compact: options.compact,
+            pretty: options.pretty,
+            out: String::new(),
+        }
+    }
+
+    fn comments(&mut self, comments: &[String], indent: usize) {
+        for line in comments {
+            self.out.push_str(&" ".repeat(indent));
+            self.out.push_str(line);
+            self.out.push('\n');
+        }
+    }
+
+    fn line(&mut self, node: &Node) {
+        if let Some(comment) = node.notes.as_ref().and_then(|n| n.line.as_ref()) {
+            self.out.push(' ');
+            self.out.push_str(comment);
+        }
+        self.out.push('\n');
+    }
+
+    fn block(&self, node: &Node) -> bool {
+        !matches!(node.kind, Kind::Scalar(..))
+            && node.length() != 0
+            && alias(node).is_none()
+            && (self.pretty || node.style != Style::Flow)
+    }
+
+    // parent is a map key or a sequence dash, already written.
+    fn node(&mut self, node: &Node, depth: usize, parent: Option<char>) {
+        let mut same_line = parent == Some('-');
+        let block = self.block(node);
+        if let Some(info) = &node.notes
+            && !info.head.is_empty()
+        {
+            if parent.is_some() {
+                self.out.push('\n');
+                same_line = false;
+            }
+            self.comments(&info.head, depth);
+        } else if parent.is_some() {
+            if block && !same_line && node.notes.as_ref().is_none_or(|n| n.anchor.is_none()) {
+                self.out.push('\n');
+            } else if !matches!(&node.kind,Kind::Scalar("!!null",s) if s.is_empty()) {
+                self.out.push(' ');
+            }
+        }
+        let padding = " ".repeat(depth);
+        if let Some(anchor) = node.notes.as_ref().and_then(|n| n.anchor.as_ref()) {
+            if self.out.ends_with('\n') {
+                self.out.push_str(&padding);
+            }
+            self.out.push('&');
+            self.out.push_str(anchor);
+            self.out.push(if block { '\n' } else { ' ' });
+            same_line = false;
+        }
+        if !block {
+            if self.out.ends_with('\n') {
+                self.out.push_str(&padding);
+            }
+            if let Some(alias) = alias(node) {
+                self.out.push_str(alias);
+            } else if let Some(text) = node.text() {
+                if text.contains('\n') && node.tag() == "!!str" {
+                    self.out.push_str(if text.ends_with("\n\n") {
+                        "|+"
+                    } else if text.ends_with('\n') {
+                        "|"
+                    } else {
+                        "|-"
+                    });
+                    self.line(node);
+                    let prefix = if parent.is_none() {
+                        " ".repeat(self.indent)
+                    } else {
+                        padding
+                    };
+                    for line in text.split_terminator('\n') {
+                        if !line.is_empty() {
+                            self.out.push_str(&prefix);
+                        }
+                        self.out.push_str(line);
+                        self.out.push('\n');
+                    }
+                    return;
+                }
+                self.out.push_str(&scalar(node, self.pretty, false));
+            } else {
+                self.out
+                    .push_str(&flow(node, self.pretty, self.indent, depth));
+            }
+            self.line(node);
+        } else {
+            match &node.kind {
+                Kind::Map(entries) => {
+                    for (k, v) in entries {
+                        if let Some(notes) = &k.notes {
+                            self.comments(&notes.head, depth);
+                        }
+                        if !same_line {
+                            self.out.push_str(&padding);
+                        }
+                        same_line = false;
+                        self.out.push_str(&scalar(k, self.pretty, false));
+                        self.out.push(':');
+                        if let Some(comment) = k.notes.as_ref().and_then(|info| info.line.as_ref())
+                        {
+                            self.out.push(' ');
+                            self.out.push_str(comment);
+                            if !self.block(v) {
+                                self.out.push('\n');
+                                self.node(v, depth + self.indent, None);
+                                continue;
+                            }
+                        }
+                        let compact = self.compact && matches!(v.kind, Kind::Seq(_));
+                        self.node(v, depth + if compact { 0 } else { self.indent }, Some(':'));
+                    }
+                }
+                Kind::Seq(items) => {
+                    for v in items {
+                        if !same_line {
+                            self.out.push_str(&padding);
+                        }
+                        same_line = false;
+                        self.out.push('-');
+                        self.node(v, depth + 2, Some('-'));
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        if let Some(info) = &node.notes {
+            self.comments(&info.foot, depth);
+        }
+    }
+}
+
+fn shell(node: &Node, separator: &str, path: &mut Vec<String>, out: &mut String) -> Result<()> {
+    match &node.kind {
+        Kind::Map(entries) => {
+            for (key, value) in entries {
+                path.push(key.text().ok_or("expected a scalar key")?.into());
+                shell(value, separator, path, out)?;
+                path.pop();
+            }
+        }
+        Kind::Seq(items) => {
+            for (i, value) in items.iter().enumerate() {
+                path.push(i.to_string());
+                shell(value, separator, path, out)?;
+                path.pop();
+            }
+        }
+        Kind::Scalar(_, text) => {
+            let key = path.join(separator);
+            for ch in key.chars() {
+                out.push(if ch.is_ascii_alphanumeric() { ch } else { '_' });
+            }
+            out.push('=');
+            if text
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                out.push_str(text);
+            } else {
+                out.push('\'');
+                out.push_str(&text.replace('\'', "'\"'\"'"));
+                out.push('\'');
+            }
+            out.push('\n');
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn encode(
+    node: &Node,
+    format: Format,
+    options: &Options,
+    indent: usize,
+) -> Result<Node> {
+    if format == Format::Json {
+        let mut text = json(node, indent)?;
+        if indent > 0 {
+            text.push('\n');
+        }
+        return Ok(Node::string(text));
+    }
+    let mut writer = Yaml::new(options);
+    writer.indent = indent.clamp(2, 9);
+    writer.node(node, 0, None);
+    Ok(Node::string(writer.out))
+}
+
+pub(super) fn render(
+    rows: &[Row],
+    docs: &[Document<'_>],
+    options: &Options,
+    format: Format,
+) -> Result<String> {
+    let mut output = String::new();
+    let mut previous = None;
+    for row in rows {
+        let node = &row.node;
+        let doc = &docs[row.doc];
+        if format == Format::Yaml
+            && !options.no_doc
+            && previous != Some(row.doc)
+            && (previous.is_some() || doc.explicit && options.expression == ".")
+        {
+            output.push_str("---\n");
+        }
+        previous = Some(row.doc);
+        let unwrap = options.unwrap.unwrap_or(format == Format::Yaml);
+        let end = if options.nul { '\0' } else { '\n' };
+        match format {
+            Format::Yaml | Format::Json if unwrap && node.text().is_some() => {
+                let text = node.text().unwrap();
+                if options.nul && text.contains('\0') {
+                    return Err("cannot print scalar containing NUL".into());
+                }
+                output.push_str(text);
+                output.push(end);
+            }
+            Format::Json => {
+                output.push_str(&json(node, options.indent)?);
+                output.push(end);
+            }
+            Format::Yaml => {
+                let mut writer = Yaml::new(options);
+                writer.node(node, 0, None);
+                if options.nul {
+                    writer.out.pop();
+                    writer.out.push(end);
+                }
+                output.push_str(&writer.out);
+            }
+            Format::Shell => shell(node, &options.separator, &mut Vec::new(), &mut output)?,
+            Format::Base64 | Format::Base64Url | Format::Uri => {
+                let text = node.text().ok_or("expected scalar")?;
+                match format {
+                    Format::Base64 => output.push_str(&STANDARD.encode(text)),
+                    Format::Base64Url => output.push_str(&URL_SAFE.encode(text)),
+                    _ => {
+                        const SET: &percent_encoding::AsciiSet =
+                            &percent_encoding::NON_ALPHANUMERIC
+                                .remove(b'-')
+                                .remove(b'_')
+                                .remove(b'.')
+                                .remove(b'~');
+                        output.push_str(
+                            &percent_encoding::utf8_percent_encode(text, SET)
+                                .to_string()
+                                .replace("%20", "+"),
+                        );
+                    }
+                }
+            }
+            Format::Auto => unreachable!(),
+        }
+    }
+    Ok(output)
+}

@@ -1,4 +1,6 @@
-//! mihomo's `generate` subcommand: keys and secrets printed for configuration files.
+//! Standalone command-line tools for key generation, data conversion and configuration edits.
+
+pub(crate) mod yq;
 
 use base64::{
     Engine,

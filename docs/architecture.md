@@ -2,7 +2,9 @@
 
 [文档首页](README.md)
 
-Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 Go `flag` 语义处理命令行和配置检查，`cli_tools.rs` 实现 `generate` 子命令，`rules/provider/convert.rs` 实现 `convert-ruleset` 及规则文件的逐行解析。`runtime.rs` 负责监听器生命周期和配置快照，控制器经同一运行时读取状态和重载配置。
+Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 Go `flag` 语义处理命令行和配置检查，`cli_tools.rs` 实现 `generate` 和 `age`，`cli_tools/yq.rs` 和 `cli_tools/yq/` 实现独立的配置查询与编辑命令，`rules/provider/convert.rs` 实现 `convert-ruleset` 及规则文件的逐行解析。`runtime.rs` 负责监听器生命周期和配置快照，控制器经同一运行时读取状态和重载配置。
+
+`yq` 直接处理有序的 YAML 事件或 JSON 输入，复用 `config/yaml.rs` 的标量解析规则。查询结果保留来源文档和路径。写入时先选出目标，再按路径修改共享节点，序列化后重新解析并检查结构。文件操作和环境变量读取只在用户显式调用子命令时可用。代理运行时的配置解析关闭注释事件，不持有这套编辑树。
 
 ## 流量与配置边界
 

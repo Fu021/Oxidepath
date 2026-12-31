@@ -133,6 +133,25 @@ oxidepath -f config.yaml -post-up 'ip rule add fwmark 1 table 100' -post-down 'i
 
 `convert-ruleset` 的用法见[加载规则集](#加载规则集)，`age` 子命令见[加密配置和订阅](#加密配置和订阅)。`vless-mlkem768` 和 `vless-x25519` 传入已有的种子或私钥时会重新推导公钥。参数无法解码或长度错误时，程序打印 `panic:` 开头的错误并以状态 `2` 退出。
 
+### 查询与修改配置
+
+从当前源码构建的 `oxidepath yq` 可直接读取 YAML 和 JSON。默认读取标准输入，也可指定路径。`eval`（`e`）逐份处理文档，`eval-all`（`ea`）把多份输入放在一起计算。执行这些命令无需启动代理。
+
+```sh
+oxidepath yq '.proxies[].name' config.yaml
+oxidepath yq '.proxies[] | select(.type == "ss") | .name' config.yaml
+oxidepath yq -o=json -I=0 '.dns' config.yaml
+oxidepath yq -e '.dns.enable' config.yaml
+oxidepath yq ea '. as $item ireduce ({}; . * $item)' base.yaml local.yaml
+oxidepath yq -i '.mixed-port = 7890 | .dns.enable = true' config.yaml
+```
+
+- `-n` 从空值开始，`-N` 隐藏文档分隔符，`-P` 展开行内集合，`-e` 在结果为空或所有值均为 `false` 或 `null` 时返回 1。
+- 支持按路径查询、筛选、数组映射、排序、去重和合并。`*` 递归合并映射，`*+` 追加数组，`*n` 只补缺失项，`*?` 只更新已有项。`--from-file` 从文件读取表达式。
+- `env` 按 YAML 值解析环境变量，`strenv` 保留字符串。`load` 和 `load_str` 读取本地文件。处理来自他人的表达式时可同时传入 `--security-disable-env-ops` 和 `--security-disable-file-ops` 禁用这些操作。
+- `-i` 替换第一个输入文件。程序先核对 YAML 或 JSON 生成结果的结构，写回 YAML 时还会核对保留的注释，再检查源文件内容有无变化。遇到空结果、显式 YAML 标签、锚点与别名或无法可靠写回的内容时会报错，原文件保持不变。可先去掉 `-i` 查看输出。
+- 目前覆盖日常配置编辑所需的表达式和格式。完整的上游运算符、其他格式、特殊标签与复杂排版仍有差异。可用 `oxidepath yq --help` 查看支持的选项。
+
 ### 加密配置和订阅
 
 主配置和代理订阅可用 [age](https://age-encryption.org) 加密为 ASCII 封装格式，以 `-----BEGIN AGE ENCRYPTED FILE-----` 开头。先生成密钥，再用公钥加密：

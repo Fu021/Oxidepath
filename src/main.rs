@@ -66,6 +66,7 @@ const USAGE: &str = "Usage: oxidepath [-t] [-d directory] [-f file|-]\n\
                      -age-secret-key  Set age secret keys that decrypt the configuration\n\
                      -v  Print the version\n\
                      age keygen|keygen-pq|convert|decrypt|encrypt  Manage age keys and encrypted files\n\
+                     yq [eval|eval-all] [flags] [expression] [files...]  Query and edit YAML or JSON\n\
                      convert-ruleset <behavior> <format> <source> <target>  Convert a rule set to or from MRS\n\
                      generate <kind>  Print new keys (uuid, ss-password, reality-keypair, wg-keypair,\n\
                      \x20                ech-keypair, vless-mlkem768, vless-x25519, sudoku-keypair,\n\
@@ -383,7 +384,7 @@ fn clean_absolute(path: &Path) -> PathBuf {
 fn run() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     let subcommand = arguments.first().and_then(|first| first.to_str());
-    if let Some(command @ ("generate" | "convert-ruleset" | "age")) = subcommand {
+    if let Some(command @ ("generate" | "convert-ruleset" | "age" | "yq")) = subcommand {
         let rest: Vec<String> = arguments[1..]
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -391,6 +392,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         std::process::exit(match command {
             "generate" => cli_tools::generate(&rest),
             "age" => cli_tools::age(&rest),
+            "yq" => cli_tools::yq::run(&rest),
             _ => cli_tools::convert_ruleset(&rest),
         });
     }

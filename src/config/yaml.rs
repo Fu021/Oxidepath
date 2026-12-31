@@ -197,7 +197,7 @@ impl Node {
     }
 }
 
-enum Resolved {
+pub(crate) enum Resolved {
     Null,
     Bool(bool),
     Int(i64),
@@ -256,11 +256,13 @@ fn parse(input: &str) -> Result<Option<Rc<Node>>, Error> {
     let mut stack: Vec<Frame> = Vec::new();
     let mut root = None;
     let mut started = false;
-    for event in Parser::new_from_str(input) {
+    let mut options = granit_parser::Options::default();
+    options.set_emit_comments(false);
+    for event in Parser::new_from_str_with_options(input, options) {
         let (event, span) = event.map_err(|error| scan_error(input, &error))?;
         let line = span.start.line();
         let node = match event {
-            Event::StreamStart | Event::StreamEnd => continue,
+            Event::StreamStart | Event::StreamEnd | Event::Comment(..) => continue,
             Event::DocumentStart(_, version) => {
                 if let Some(version) = version
                     && (version.major, version.minor) != (1, 1)
@@ -388,7 +390,7 @@ fn resolve(tag: &str, value: &str) -> Result<(String, Resolved), String> {
     }
 }
 
-fn resolve_plain(tag: &str, value: &str) -> (&'static str, Resolved) {
+pub(crate) fn resolve_plain(tag: &str, value: &str) -> (&'static str, Resolved) {
     let hint = match value.as_bytes().first() {
         None => b'N',
         Some(b'+' | b'-') => b'S',
