@@ -2,7 +2,7 @@
 //! to the enclosed expression and leave the process time zone untouched.
 use super::{Context, Expr, Node, Result, Row};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
-use chrono_tz::Tz;
+use jiff::{Timestamp, tz::TimeZone};
 use std::fmt::Write;
 
 const RFC3339: &str = "2006-01-02T15:04:05Z07:00";
@@ -47,16 +47,9 @@ impl Context<'_> {
         let zone = if name != "tz" || pattern == "Local" {
             None
         } else if pattern.is_empty() {
-            Some(chrono_tz::UTC)
+            Some(TimeZone::UTC)
         } else {
-            Some(pattern.parse::<Tz>().map_err(|_| {
-                let reason = if pattern.starts_with(['/', '\\']) || pattern.contains("..") {
-                    "time: invalid location name".to_owned()
-                } else {
-                    format!("unknown time zone {pattern}")
-                };
-                format!("could not load tz [{pattern}]: {reason}")
-            })?)
+            Some(load_zone(pattern)?)
         };
         let value = row.node.text().unwrap_or_default();
         let time = parse(value, layout).map_err(|reason| {
@@ -69,7 +62,13 @@ impl Context<'_> {
         })?;
         if name == "tz" {
             let local = match zone {
-                Some(tz) => time.with_timezone(&tz).fixed_offset(),
+                Some(tz) => {
+                    let instant = Timestamp::from_second(time.timestamp())
+                        .map_err(|_| "timestamp outside the supported time zone range")?;
+                    let offset = FixedOffset::east_opt(tz.to_offset(instant).seconds())
+                        .ok_or("invalid time zone offset")?;
+                    time.with_timezone(&offset)
+                }
                 None => time.with_timezone(&chrono::Local).fixed_offset(),
             };
             format_time(local, layout)
@@ -79,6 +78,22 @@ impl Context<'_> {
             Ok(Node::int(time.timestamp()))
         }
     }
+}
+
+fn load_zone(name: &str) -> Result<TimeZone> {
+    // The bundled TZif database is the only source enabled. Enforce IANA
+    // spelling since the reference on Linux treats names as case-sensitive.
+    TimeZone::get(name)
+        .ok()
+        .filter(|tz| tz.iana_name() == Some(name))
+        .ok_or_else(|| {
+            let reason = if name.starts_with(['/', '\\']) || name.contains("..") {
+                "time: invalid location name".to_owned()
+            } else {
+                format!("unknown time zone {name}")
+            };
+            format!("could not load tz [{name}]: {reason}")
+        })
 }
 
 fn format_time(time: DateTime<FixedOffset>, layout: &str) -> Result<Node> {
