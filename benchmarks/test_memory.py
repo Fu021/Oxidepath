@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+import argparse
+import json
 import os
 import socket
 import unittest
@@ -60,6 +62,30 @@ class UnsupportedTransportTests(unittest.TestCase):
 
 
 class UdpRouteTests(unittest.TestCase):
+    def test_xudp_uses_matching_single_hop_listener(self):
+        parser = argparse.ArgumentParser()
+        bench_udp.add_udp_routes(parser)
+        self.assertEqual(bench_udp.udp_selection(parser.parse_args([])), ("socks5", None, "--udp-socks5-via"))
+        for protocol in ("vless", "vmess"):
+            args = parser.parse_args(["--udp-xudp", protocol])
+            destination, via, flag = bench_udp.udp_selection(args)
+            self.assertEqual((destination, via, flag), (protocol, "direct", "--udp-xudp"))
+            with (
+                self.subTest(protocol=protocol),
+                patch.object(bench_udp, "available_ports", return_value=range(1000, 1006)),
+                patch.object(bench_udp, "running_service", side_effect=lambda *_: nullcontext()) as serve,
+                patch.object(bench_udp, "wait_for_controller"),
+                bench.udp_route(None, via, destination) as (route, hops),
+            ):
+                node, = route["proxies"]
+                inbound, = json.loads(serve.call_args.args[1])["listeners"]
+                self.assertEqual(node["type"], protocol)
+                self.assertEqual(inbound["type"], protocol)
+                self.assertEqual(node["packet-encoding"], "xudp")
+                self.assertEqual(node["uuid"], inbound["users"][0]["uuid"])
+                self.assertEqual(inbound["port"], node["port"])
+                self.assertEqual(hops, {"last": (1001, None)})
+
     def test_default_uses_direct_without_hop_checks(self):
         with bench.udp_route(None, None) as (route, hops):
             self.assertEqual(route, {"rules": ["MATCH,DIRECT"]})

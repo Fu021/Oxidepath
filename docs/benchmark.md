@@ -329,6 +329,8 @@ python3 benchmarks/bench_http_forward.py --count 500 --rounds 3 --single-post \
 
 在 `--suite udp` 上增加 `--udp-socks5-via direct` 时，所有请求经一个固定版 SOCKS5 出站。把 `direct` 换成 `ss` 或 `socks5`，可在它之前再经过另一进程上的 Shadowsocks 或 SOCKS5。最后一跳始终连接同一个回显端。基准从各跳的控制器分别核对目标端口与 500 个 UDP 会话，只统计被测客户端的内存。
 
+用 `--udp-xudp vless` 或 `--udp-xudp vmess` 测单跳 XUDP。两者均由固定版接收，仅在回环使用明文 VLESS，VMess 采用 AEAD 认证与 AES-128-GCM。脚本逐条核对源端口和固定版控制器中指向回显端口的 UDP 会话数。内存与包率脚本均可使用此参数。
+
 将上述选项换为 `--udp-ss-via direct`、`--udp-ss-via ss` 或 `--udp-ss-via socks5`，可用相同负载测量末跳为 Shadowsocks 的 UDP 链路。末跳采用 AES-128-GCM，前置代理和末跳分别由两个独立的固定版进程提供。
 
 [alpha.11 的五条 UDP 路径](../benchmarks/results/2026-12-27-linux-aarch64-alpha11/#500-个-udp-会话)中，500 个会话通过双层 SOCKS5 时，RSS 采样峰值从 alpha.10 的 70.4 MiB 降至 34.2 MiB。前置节点为 Shadowsocks、末跳为 SOCKS5 时，从 78.8 降至 40.5 MiB。双层 Shadowsocks 在 alpha.10 上未收到回显，alpha.11 完成 8,000 次回显，两跳各核对到 500 个会话。此时峰值为 51.4 MiB，mihomo 为 88.8 MiB，meow-rs 为 48.5 MiB。
@@ -830,6 +832,8 @@ python3 -B benchmarks/bench_tunnel.py mihomo=/path/to/mihomo previous=/path/to/p
     candidate=target/release/oxidepath --links 0:0 50:0 --rounds 3 --seconds 8 > tunnel.jsonl
 python3 -B benchmarks/bench_tunnel.py --summarize tunnel.jsonl
 ```
+
+排查单向吞吐时可附加 `--diagnostics --body random --settle-seconds 28`。默认载荷是 64 KiB 全零块，`random` 使用固定种子的等长伪随机块。上传必须收到完整的字节数确认且与写入量一致。诊断模式分别记录下载和上传的进程 CPU 秒数、结束时仍存活的最忙六个线程的 CPU 秒数，以及 netem 队列累计字节、包和丢包数的增量。Tailscale 的两端队列分开统计，ZeroTier 的回环队列包含双向 UDP。队列计数包含控制报文和传输开销。空闲 RSS 在预热结束后读取，进程峰值取传输结束时的 `VmHWM`，回落 RSS 在指定静置时间后读取 `VmRSS`。
 
 2026-12-29 在四核 ARM64 主机上测量，各取三轮中位数。每格为下载 / 上传（Mbit/s）/ 峰值 RSS（MiB）。前四行每个方向 8 秒，后两行 20 秒。[原始数据](../benchmarks/results/2026-12-29-linux-aarch64-alpha13/)
 

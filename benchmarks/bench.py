@@ -31,7 +31,7 @@ sys.path.insert(0, str(COMPAT_DIR))
 import bench_classic
 import bench_hysteria2
 import bench_vless
-from bench_udp import add_udp_routes, drop_delta, udp_hop_counts, udp_route, udp_socket_drops, udp_socket_limits
+from bench_udp import add_udp_routes, drop_delta, udp_hop_counts, udp_route, udp_selection, udp_socket_drops, udp_socket_limits
 from bench_dns import CACHE_TTL, QUERY_TIMEOUT, DnsOrigin, DnsServer, burst_load, dns_load
 from dns_cases import dns_config
 from reload_cases import available_ports
@@ -1134,8 +1134,7 @@ def main():
         parser.error("--debug-client-logs requires an AnyTLS, Reality or VMess AEAD workload")
     if args.udp_origin_process and not set(args.scenario or ()).intersection(UDP_WORKLOADS):
         parser.error("--udp-origin-process requires an explicit UDP workload")
-    via = args.udp_socks5_via or args.udp_ss_via
-    destination = "ss" if args.udp_ss_via else "socks5"
+    destination, via, route_flag = udp_selection(args)
     if args.udp_socket_limits:
         args.udp_socket_drops = True
     if args.udp_echo_rcvbuf is not None and not 0 < args.udp_echo_rcvbuf <= 2**31 - 1:
@@ -1144,7 +1143,7 @@ def main():
         if via or args.suite != "direct" or args.scenario != ["udp"] or not args.udp_origin_process:
             parser.error("UDP drop diagnostics require --scenario udp --udp-origin-process with only a direct proxy")
     if via and (args.suite != "direct" or args.scenario != ["udp"]):
-        parser.error(f"--udp-{destination}-via requires --suite direct --scenario udp")
+        parser.error(f"{route_flag} requires --suite direct --scenario udp")
     args.udp_cpus = {}
     if args.udp_isolate:
         if args.suite != "direct" or args.scenario != ["udp"] or not args.udp_origin_process:

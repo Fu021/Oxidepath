@@ -12,6 +12,7 @@ from connection_cases import snapshot
 from controller_cases import LOOPBACK, SECRET
 from reload_cases import available_ports, wait_for_controller
 from run import running_service
+from transport_fixtures import UUID
 
 
 def add_udp_routes(parser):
@@ -20,11 +21,21 @@ def add_udp_routes(parser):
                        help="use a SOCKS5 outbound directly or via this dialer")
     route.add_argument("--udp-ss-via", choices=("direct", "ss", "socks5"),
                        help="use a Shadowsocks outbound directly or via this dialer")
+    route.add_argument("--udp-xudp", choices=("vless", "vmess"),
+                       help="use one XUDP relay with a fixed reference server")
+
+
+def udp_selection(args):
+    if args.udp_xudp:
+        return args.udp_xudp, "direct", "--udp-xudp"
+    if args.udp_ss_via:
+        return "ss", args.udp_ss_via, "--udp-ss-via"
+    return "socks5", args.udp_socks5_via, "--udp-socks5-via"
 
 
 @contextmanager
 def udp_route(reference, via, destination="socks5"):
-    """可选择一个固定版 SOCKS5 或 Shadowsocks 服务端，再用独立的固定版进程作它的前置代理。"""
+    """固定版服务端。SOCKS5 和 Shadowsocks 还可以加一跳 UDP 前置代理。"""
     if via is None:
         yield {"rules": ["MATCH,DIRECT"]}, {}
         return
@@ -35,8 +46,14 @@ def udp_route(reference, via, destination="socks5"):
     hops = {"last": (final_api, None)}
     with ExitStack() as stack:
         config = server | {"mixed-port": relay, "external-controller": f"{LOOPBACK}:{final_api}"}
-        if destination == "ss":
-            inbound, outbound = transfer_protocols("", "")["ss"]
+        if destination != "socks5":
+            if destination == "vless":
+                inbound = {"type": "vless", "users": [{"username": "u", "uuid": UUID}], "allow-insecure": True}
+                outbound = {"type": "vless", "uuid": UUID}
+            else:
+                inbound, outbound = transfer_protocols("", "")[destination]
+            if destination in ("vless", "vmess"):
+                outbound = outbound | {"packet-encoding": "xudp"}
             config.update({
                 "mixed-port": check,
                 "listeners": [{"name": "Last", "listen": LOOPBACK, "port": relay, "udp": True, **inbound}],

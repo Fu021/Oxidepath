@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compat"))
 from anytls_cases import server_credentials  # noqa: E402
 from backpressure_cases import transfer_protocols  # noqa: E402
 from bench import udp_client  # noqa: E402
-from bench_udp import add_udp_routes, udp_hop_counts, udp_route  # noqa: E402
+from bench_udp import add_udp_routes, udp_hop_counts, udp_route, udp_selection  # noqa: E402
 from reload_cases import available_ports  # noqa: E402
 from run import install_reference, running_process, socks_request  # noqa: E402
 from udp_cases import udp_socket  # noqa: E402
@@ -507,10 +507,9 @@ def main():
         parser.error("--protocol, --burst-bytes and --relay-host require connection measurements")
     if args.suite == "full" and not args.geosite:
         parser.error("--suite full requires --geosite")
-    via = args.udp_socks5_via or args.udp_ss_via
-    destination = "ss" if args.udp_ss_via else "socks5"
+    destination, via, route_flag = udp_selection(args)
     if via and args.suite != "udp":
-        parser.error(f"--udp-{destination}-via requires --suite udp")
+        parser.error(f"{route_flag} requires --suite udp")
     if args.udp_after_close and args.suite != "udp":
         parser.error("--udp-after-close requires --suite udp")
     _, limit = resource.getrlimit(resource.RLIMIT_NOFILE)

@@ -41,6 +41,20 @@ def udp_report():
 
 
 class RelayMemoryTests(unittest.TestCase):
+    def test_xudp_is_checked_as_one_relay(self):
+        for protocol in ("vmess", "vless"):
+            report = udp_report()
+            del report["udp_ss_via"]
+            key = f"udp_{protocol}_via"
+            report[key] = "direct"
+            with self.assertRaises(ValueError):
+                summarize([("udp", report)])
+            for row in report["udp"].values():
+                del row["hop_sessions"]["first"]
+            summarize([("udp", report)])
+            with self.assertRaises(ValueError):
+                summarize([("udp", report | {key: "ss"})])
+
     def test_aggregate_with_different_previous_build_labels(self):
         udp = udp_report()
         udp["retried"].append({"binary": "mihomo"})

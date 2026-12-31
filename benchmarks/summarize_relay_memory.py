@@ -57,9 +57,10 @@ def http(report):
 
 
 def udp(report):
-    routes = [report[key] for key in ("udp_socks5_via", "udp_ss_via") if key in report]
+    routes = [report[key] for key in ("udp_socks5_via", "udp_ss_via", "udp_vless_via", "udp_vmess_via") if key in report]
     mode = report.get("udp_after_close")
     if (len(routes) > 1 or (routes and routes[0] not in ("direct", "ss", "socks5"))
+            or any(report.get(key, "direct") != "direct" for key in ("udp_vless_via", "udp_vmess_via"))
             or mode not in (None, "quiet", "echo") or report["failures"]
             or set(report["udp"]) != set(report["binaries"])):
         raise ValueError("invalid or incomplete UDP report")

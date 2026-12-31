@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import random
 import re
 import socket
 from statistics import median
@@ -25,12 +26,13 @@ sys.path.insert(0, str(ROOT / "compat"))
 PORT = 7777
 QUEUE = 20_000
 SERVER = f"""
-import socket, threading
+import random, socket, threading
+BLOCKS = {{b"d": bytes(1 << 16), b"r": random.Random(1234).randbytes(1 << 16)}}
 def serve(client):
     with client:
         mode = client.recv(1)
-        if mode == b"d":
-            block = bytes(1 << 16)
+        if mode in BLOCKS:
+            block = BLOCKS[mode]
             try:
                 while True:
                     client.sendall(block)
@@ -40,14 +42,14 @@ def serve(client):
             total = 0
             while data := client.recv(1 << 16):
                 total += len(data)
-            client.sendall(str(total).encode())
+            client.sendall(str(total).encode() + b"\\n")
 listener = socket.create_server(("0.0.0.0", {PORT}))
 while True:
     threading.Thread(target=serve, args=(listener.accept()[0],), daemon=True).start()
 """
 
 
-def transfer(port, host, mode, seconds):
+def transfer(port, host, mode, seconds, body="zero"):
     """上传按对端实际收到的字节数和它确认收齐的时刻计算。"""
     with socket.create_connection(("127.0.0.1", port), timeout=30) as client:
         client.sendall(f"CONNECT {host}:{PORT} HTTP/1.1\r\nHost: bench\r\n\r\n".encode())
@@ -59,7 +61,9 @@ def transfer(port, host, mode, seconds):
             head += data
         if b" 200" not in head.split(b"\r\n")[0]:
             raise ConnectionError(head.decode(errors="replace"))
-        client.sendall(mode.encode())
+        if mode == "u":
+            block = random.Random(1234).randbytes(1 << 16) if body == "random" else bytes(1 << 16)
+        client.sendall(b"r" if mode == "d" and body == "random" else mode.encode())
         start, total = time.monotonic(), 0
         if mode == "d":
             while time.monotonic() - start < seconds:
@@ -68,33 +72,81 @@ def transfer(port, host, mode, seconds):
                     raise EOFError("download ended early")
                 total += len(data)
         else:
-            block = bytes(1 << 16)
             while time.monotonic() - start < seconds:
                 client.sendall(block)
+                total += len(block)
             client.shutdown(socket.SHUT_WR)
             client.settimeout(90)
-            total = int(client.recv(64))
+            # TCP can split the decimal receipt across multiple reads.
+            with client.makefile("rb") as reply:
+                receipt = reply.readline(64)
+            if not receipt.endswith(b"\n"):
+                raise EOFError("incomplete upload receipt")
+            received = int(receipt)
+            if received != total:
+                raise ValueError(f"peer received {received} of {total} bytes")
         return round(total * 8 / 1e6 / (time.monotonic() - start), 2)
 
 
-def command(mode, port, host, seconds):
-    return [sys.executable, "-B", Path(__file__).resolve(), "--transfer", mode, str(port), host, str(seconds)]
+def command(mode, port, host, seconds, body):
+    return [sys.executable, "-B", Path(__file__).resolve(), "--transfer", mode, str(port), host, str(seconds),
+            "--body", body]
 
 
 def usage(pid):
     status = Path(f"/proc/{pid}/status").read_text()
     fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
-    peak = next(line for line in status.splitlines() if line.startswith("VmHWM"))
+    rss = {line.split(":")[0]: round(int(line.split()[1]) / 1024, 1)
+           for line in status.splitlines() if line.startswith(("VmHWM:", "VmRSS:"))}
     return {
-        "peak_rss_mib": round(int(peak.split()[1]) / 1024, 1),
+        "rss_mib": rss["VmRSS"],
+        "peak_rss_mib": rss["VmHWM"],
         "cpu_seconds": (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"),
     }
 
 
-def measure(run, pid, seconds):
+def counters(pid, interfaces):
+    packets = {}
+    for device, prefix in interfaces.items():
+        data = subprocess.check_output([*prefix, "tc", "-s", "-j", "qdisc", "show", "dev", device], text=True)
+        queue, = (entry for entry in json.loads(data) if entry["kind"] == "netem")
+        for key in ("bytes", "packets", "drops"):
+            packets[f"{device}_{key}"] = queue[key]
+    threads = {}
+    for path in Path(f"/proc/{pid}/task").glob("*/stat"):
+        try:
+            fields = path.read_text().rpartition(")")[2].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        threads[path.parent.name] = int(fields[11]) + int(fields[12])
+    return packets, threads
+
+
+def measure(run, pid, options, interfaces):
     before = usage(pid)
-    result = {"download_mbps": run("d", seconds), "upload_mbps": run("u", seconds)}
+    result = {"idle_rss_mib": before["rss_mib"]}
+    for mode, label in (("d", "download"), ("u", "upload")):
+        if options.diagnostics:
+            wire, threads = counters(pid, interfaces)
+            cpu = usage(pid)["cpu_seconds"]
+            start = time.monotonic()
+        result[label + "_mbps"] = run(mode, options.seconds)
+        if options.diagnostics:
+            elapsed = time.monotonic() - start
+            used = usage(pid)["cpu_seconds"] - cpu
+            current, tasks = counters(pid, interfaces)
+            # The process total also includes threads that exited during this transfer.
+            ticks = os.sysconf("SC_CLK_TCK")
+            costs = sorted((value - threads.get(tid, 0) for tid, value in tasks.items()), reverse=True)
+            result[label + "_diagnostics"] = {
+                "seconds": round(elapsed, 3), "cpu_seconds": round(used, 3),
+                "top_thread_seconds": [round(value / ticks, 3) for value in costs[:6]],
+                "netem": {key: value - wire[key] for key, value in current.items()},
+            }
     after = usage(pid)
+    if options.settle_seconds:
+        time.sleep(options.settle_seconds)
+        result["settled_rss_mib"] = usage(pid)["rss_mib"]
     return result | {
         "idle_peak_rss_mib": before["peak_rss_mib"],
         "peak_rss_mib": after["peak_rss_mib"],
@@ -102,7 +154,7 @@ def measure(run, pid, seconds):
     }
 
 
-def tailscale(binary, rtt, loss, seconds):
+def tailscale(binary, rtt, loss, options):
     import tailscale_cases as base
     import tailscale_direct_cases as direct
     from reload_cases import available_ports
@@ -141,7 +193,8 @@ def tailscale(binary, rtt, loss, seconds):
                                                  "limit", QUEUE, "delay", f"{rtt / 2}ms", "loss", f"{loss}%"), check=True)
                 with direct.process(direct.inside("edge", binary, "-d", home), directory / "proxy.log", env=env) as proxy:
                     def run(mode, duration):
-                        completed = subprocess.run(direct.inside("edge", *command(mode, mixed, address, duration)),
+                        client = command(mode, mixed, address, duration, options.body)
+                        completed = subprocess.run(direct.inside("edge", *client),
                                                    capture_output=True, text=True, timeout=duration + 120)
                         if completed.returncode:
                             raise RuntimeError(completed.stderr[-400:])
@@ -149,10 +202,12 @@ def tailscale(binary, rtt, loss, seconds):
 
                     ready(lambda: run("d", 0.5), lambda: peer.path() != "relay")
                     children = subprocess.run(["pgrep", "-P", str(proxy.pid)], capture_output=True, text=True).stdout.split()
-                    return measure(run, int(children[0]) if children else proxy.pid, seconds) | {"path": peer.path()}
+                    interfaces = {dev: direct.inside("nat") for dev in ("up0", "down0")}
+                    pid = int(children[0]) if children else proxy.pid
+                    return measure(run, pid, options, interfaces) | {"path": peer.path()}
 
 
-def zerotier(binary, rtt, loss, seconds):
+def zerotier(binary, rtt, loss, options):
     import zerotier_transport_cases as cases
 
     with cases.setting(binary) as (program, _, _, _, echo):
@@ -169,10 +224,10 @@ def zerotier(binary, rtt, loss, seconds):
                     subprocess.run(["tc", *line.split()], check=True)
 
                 def run(mode, duration):
-                    return transfer(mixed, cases.base.PEER_IP, mode, duration)
+                    return transfer(mixed, cases.base.PEER_IP, mode, duration, options.body)
 
                 ready(lambda: run("d", 0.5), lambda: True)
-                return measure(run, program.process.pid, seconds)
+                return measure(run, program.process.pid, options, {"lo": []})
         finally:
             server.kill()
             server.wait()
@@ -222,18 +277,23 @@ def main():
     parser.add_argument("--links", nargs="+", metavar="RTT_MS:LOSS_PERCENT", default=["0:0", "50:0", "170:0", "170:0.5"])
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=8)
+    parser.add_argument("--body", choices=("zero", "random"), default="zero", help="固定全零块或可复现的伪随机块")
+    parser.add_argument("--diagnostics", action="store_true", help="分方向记录 CPU、活跃线程与 netem 队列计数")
+    parser.add_argument("--settle-seconds", type=float, default=0, help="传输结束后等待指定秒数再读 RSS")
     parser.add_argument("--summarize", type=Path, metavar="FILE", help="print medians: download / upload Mbit/s / peak RSS MiB")
-    parser.add_argument("--inside", nargs=4, help=argparse.SUPPRESS)
+    parser.add_argument("--inside", nargs=3, help=argparse.SUPPRESS)
     parser.add_argument("--transfer", nargs=4, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.seconds <= 0 or args.rounds <= 0 or args.settle_seconds < 0:
+        parser.error("seconds and rounds must be positive and settle-seconds must be nonnegative")
     if args.transfer:
         mode, port, host, seconds = args.transfer
-        print(transfer(int(port), host, mode, float(seconds)))
+        print(transfer(int(port), host, mode, float(seconds), args.body))
         return
     if args.inside:
-        network, binary, link, seconds = args.inside
+        network, binary, link = args.inside
         rtt, loss = map(float, link.split(":"))
-        print(json.dumps(NETWORKS[network](Path(binary), rtt, loss, float(seconds))))
+        print(json.dumps(NETWORKS[network](Path(binary), rtt, loss, args)))
         return
     if args.summarize:
         summarize(args.summarize)
@@ -246,9 +306,13 @@ def main():
         programs[name] = Path(path).resolve(strict=True)
     print(json.dumps({
         "machine": platform.machine(), "rounds": args.rounds, "seconds": args.seconds,
+        "body": args.body, "diagnostics": args.diagnostics, "settle_seconds": args.settle_seconds,
         "programs": {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in programs.items()},
     }), flush=True)
     names = list(programs)
+    options = ["--seconds", str(args.seconds), "--body", args.body, "--settle-seconds", str(args.settle_seconds)]
+    if args.diagnostics:
+        options.append("--diagnostics")
     for index in range(args.rounds):
         order = names[index % len(names):] + names[:index % len(names)]
         for network in args.networks:
@@ -258,7 +322,8 @@ def main():
                     row = {"round": index + 1, "network": network, "rtt_ms": rtt, "loss_percent": loss, "name": name}
                     completed = subprocess.run(
                         ["unshare", "-rnm", sys.executable, "-B", Path(__file__).resolve(), "--inside",
-                         network, programs[name], link, str(args.seconds)], capture_output=True, text=True, timeout=600)
+                         network, programs[name], link, *options], capture_output=True, text=True,
+                        timeout=600 + args.settle_seconds)
                     lines = completed.stdout.strip().splitlines()
                     if completed.returncode or not lines:
                         # 被测程序的日志可能排在异常之后。
