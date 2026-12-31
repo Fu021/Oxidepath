@@ -138,21 +138,62 @@ def udp_counters(namespaces):
     return stats
 
 
-def measure(run, pid, options, interfaces, *, path=None, peer_pid=None):
+def round_seed(first, number):
+    """每轮保留四个种子，两次传输各有两条单向队列。"""
+    if type(first) is not int or first <= 0 or first + 4 * number - 1 > 0xffffffff:
+        raise ValueError("netem seeds must fit positive 32-bit integers for all rounds")
+    return first + 4 * (number - 1)
+
+
+def seed_plan(seed, devices):
+    return {
+        direction: {dev: seed + offset + index for index, dev in enumerate(sorted(devices))}
+        for direction, offset in (("download", 0), ("upload", 2))
+    }
+
+
+def reset_netem(interfaces, rtt, loss, seeds):
+    """在预热之后、取传输前计数器之前重设实验队列，逐个读回内核实际使用的种子。"""
+    for dev, prefix in interfaces.items():
+        location = ["parent", "1:2", "handle", "20:"] if dev == "lo" else ["root"]
+        subprocess.run([*prefix, "tc", "qdisc", "change", "dev", dev, *location, "netem", "limit", str(QUEUE),
+                        "delay", f"{rtt / 2}ms", "loss", f"{loss}%", "seed", str(seeds[dev])], check=True)
+        state = subprocess.check_output([*prefix, "tc", "-d", "-j", "qdisc", "show", "dev", dev], text=True)
+        queue, = (item for item in json.loads(state) if item["kind"] == "netem")
+        if queue.get("options", {}).get("seed") != seeds[dev]:
+            raise RuntimeError(f"netem seed was not applied to {dev}")
+
+
+def measure(run, pid, options, interfaces, *, path=None, peer_pid=None, link=None):
     namespaces = {"edge": pid, "peer": peer_pid} if peer_pid is not None else {"both": pid}
     initial_path = path() if path else None
-    before = usage(pid)
+    # On Linux an observed VmHWM can be lower on a later read. Do not
+    # discard any transfer sample or include the post-transfer idle period.
+    peak = 0
+
+    def sample():
+        nonlocal peak
+        current = usage(pid)
+        peak = max(peak, current["peak_rss_mib"], current["rss_mib"])
+        return current
+
+    before = sample()
     result = {"idle_rss_mib": before["rss_mib"]}
+    if options.netem_seed is not None:
+        result["netem_seeds"] = seed_plan(options.netem_seed, interfaces)
     for mode, label in (("d", "download"), ("u", "upload")):
+        if options.netem_seed is not None:
+            reset_netem(interfaces, *link, result["netem_seeds"][label])
         if options.diagnostics:
             udp = udp_counters(namespaces)
             wire, threads = counters(pid, interfaces)
-            cpu = usage(pid)["cpu_seconds"]
+            cpu = sample()["cpu_seconds"]
             start = time.monotonic()
         result[label + "_mbps"] = run(mode, options.seconds)
         if options.diagnostics:
             elapsed = time.monotonic() - start
-            finished = usage(pid)
+        finished = sample()
+        if options.diagnostics:
             used = finished["cpu_seconds"] - cpu
             current, tasks = counters(pid, interfaces)
             # The process total also includes threads that exited during this transfer.
@@ -170,7 +211,7 @@ def measure(run, pid, options, interfaces, *, path=None, peer_pid=None):
         if path and mode == "d":
             result["path_before"] = initial_path
             result["path_after_download"] = path()
-    after = usage(pid)
+    after = sample()
     if path:
         result["path"] = path()
     if options.settle_seconds:
@@ -178,7 +219,8 @@ def measure(run, pid, options, interfaces, *, path=None, peer_pid=None):
         result["settled_rss_mib"] = usage(pid)["rss_mib"]
     return result | {
         "idle_peak_rss_mib": before["peak_rss_mib"],
-        "peak_rss_mib": after["peak_rss_mib"],
+        "final_hwm_mib": after["peak_rss_mib"],
+        "peak_rss_mib": peak,
         "cpu_seconds": round(after["cpu_seconds"] - before["cpu_seconds"], 2),
     }
 
@@ -251,7 +293,7 @@ def tailscale(binary, rtt, loss, options):
                     children = subprocess.run(["pgrep", "-P", str(proxy.pid)], capture_output=True, text=True).stdout.split()
                     interfaces = {dev: direct.inside("nat") for dev in ("up0", "down0")}
                     pid = int(children[0]) if children else proxy.pid
-                    return measure(run, pid, options, interfaces, path=peer.path, peer_pid=server.pid)
+                    return measure(run, pid, options, interfaces, path=peer.path, peer_pid=server.pid, link=(rtt, loss))
 
 
 def zerotier(binary, rtt, loss, options):
@@ -274,7 +316,7 @@ def zerotier(binary, rtt, loss, options):
                     return transfer(mixed, cases.base.PEER_IP, mode, duration, options.body)
 
                 ready(lambda: run("d", 0.5), lambda: True)
-                return measure(run, program.process.pid, options, {"lo": []})
+                return measure(run, program.process.pid, options, {"lo": []}, link=(rtt, loss))
         finally:
             server.kill()
             server.wait()
@@ -342,6 +384,13 @@ def check_complete(header, rows, *, networks=None, links=None, direct=False):
         pending.remove(key)
         if "error" in row:
             raise ValueError(f"{key} failed: {row['error']}")
+        if header.get("netem_seed") is not None:
+            devices = ("up0", "down0") if row["network"] == "tailscale" else ("lo",)
+            expected_seeds = seed_plan(round_seed(header["netem_seed"], row["round"]), devices)
+            if row.get("netem_seeds") != expected_seeds:
+                raise ValueError(f"{key} missing or inconsistent netem seeds")
+        elif "netem_seeds" in row:
+            raise ValueError(f"{key} unexpected netem seeds")
         if direct and row["network"] == "tailscale":
             points = ("path_before", "path_after_download", "path") if "networks" in header else ("path",)
             for point in points:
@@ -353,12 +402,14 @@ def check_complete(header, rows, *, networks=None, links=None, direct=False):
         fields = ["download_mbps", "upload_mbps", "idle_rss_mib", "peak_rss_mib"]
         if header.get("settle_seconds"):
             fields.append("settled_rss_mib")
+        fields.extend(key for key in ("idle_peak_rss_mib", "final_hwm_mib") if key in row)
         for field in fields:
             value = row.get(field)
             if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{key} invalid {field}: {value!r}")
-        if row["idle_rss_mib"] > row["peak_rss_mib"]:
-            raise ValueError(f"{key} peak RSS below idle RSS")
+        if any(row.get(field, 0) > row["peak_rss_mib"]
+               for field in ("idle_rss_mib", "idle_peak_rss_mib", "final_hwm_mib")):
+            raise ValueError(f"{key} peak RSS below an observed sample")
         if header.get("diagnostics"):
             for direction in ("download", "upload"):
                 sample = row.get(direction + "_diagnostics") or {}
@@ -411,6 +462,7 @@ def main():
     parser.add_argument("--seconds", type=float, default=8)
     parser.add_argument("--body", choices=("zero", "random"), default="zero", help="固定全零块或可复现的伪随机块")
     parser.add_argument("--diagnostics", action="store_true", help="分方向记录 CPU、RSS、活跃线程、UDP 和 netem 队列计数")
+    parser.add_argument("--netem-seed", type=int, help="固定每轮两次传输的起始丢包种子，要求内核和 tc 支持 seed")
     parser.add_argument("--segment-before-netem", action="store_true",
                         help="仅 Tailscale，在模拟链路前分开 UDP 分段，需要 ethtool")
     parser.add_argument("--settle-seconds", type=float, default=0, help="传输结束后等待指定秒数再读 RSS")
@@ -433,8 +485,8 @@ def main():
         print(json.dumps(NETWORKS[network](Path(binary), rtt, loss, args)))
         return
     if args.summarize:
-        if args.segment_before_netem:
-            parser.error("--segment-before-netem is a measurement option")
+        if args.segment_before_netem or args.netem_seed is not None:
+            parser.error("--segment-before-netem and --netem-seed are measurement options")
         try:
             summarize(args.summarize, require=args.require_complete, direct=args.require_direct,
                       networks=args.networks, links=args.links)
@@ -451,6 +503,8 @@ def main():
         parser.error("each network must appear only once")
     try:
         parse_links(args.links)
+        if args.netem_seed is not None:
+            round_seed(args.netem_seed, args.rounds)
     except ValueError as error:
         parser.error(str(error))
     if not args.programs:
@@ -466,6 +520,7 @@ def main():
         "networks": args.networks, "links": args.links,
         "udp_namespace_stats": args.diagnostics, "direction_rss": args.diagnostics,
         "segment_before_netem": args.segment_before_netem,
+        "netem_seed": args.netem_seed,
         "body": args.body, "diagnostics": args.diagnostics, "settle_seconds": args.settle_seconds,
         "programs": {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in programs.items()},
     }), flush=True)
@@ -477,6 +532,7 @@ def main():
         options.append("--segment-before-netem")
     for index in range(args.rounds):
         order = names[index % len(names):] + names[:index % len(names)]
+        seed_args = [] if args.netem_seed is None else ["--netem-seed", str(round_seed(args.netem_seed, index + 1))]
         for network in args.networks:
             for link in args.links:
                 rtt, loss = map(float, link.split(":"))
@@ -484,7 +540,7 @@ def main():
                     row = {"round": index + 1, "network": network, "rtt_ms": rtt, "loss_percent": loss, "name": name}
                     completed = subprocess.run(
                         ["unshare", "-rnm", sys.executable, "-B", Path(__file__).resolve(), "--inside",
-                         network, programs[name], link, *options], capture_output=True, text=True,
+                         network, programs[name], link, *options, *seed_args], capture_output=True, text=True,
                         timeout=600 + args.settle_seconds)
                     lines = completed.stdout.strip().splitlines()
                     if completed.returncode or not lines:

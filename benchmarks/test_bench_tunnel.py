@@ -73,8 +73,22 @@ class TunnelMeasurementTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "edge"):
                 bench.segment_before_netem(inside)
 
+    def test_earlier_rss_peak_survives_lower_final_hwm(self):
+        options = SimpleNamespace(seconds=2, diagnostics=False, settle_seconds=3, netem_seed=None)
+        samples = [
+            {"cpu_seconds": i, "peak_rss_mib": peak, "rss_mib": rss}
+            for i, (peak, rss) in enumerate([
+                (38.2, 38.2), (41.2, 41.2), (40.9, 39.8), (40.9, 39.8), (44, 36),
+            ])
+        ]
+        with patch.object(bench, "usage", side_effect=samples), patch.object(bench.time, "sleep"):
+            result = bench.measure(Mock(side_effect=[623, 19]), 123, options, {"lo": []})
+        self.assertEqual(result["peak_rss_mib"], 41.2)
+        self.assertEqual(result["final_hwm_mib"], 40.9)
+        self.assertEqual(result["settled_rss_mib"], 36)
+
     def test_per_direction_deltas_and_actual_rss(self):
-        options = SimpleNamespace(seconds=3, diagnostics=True, settle_seconds=5)
+        options = SimpleNamespace(seconds=3, diagnostics=True, settle_seconds=5, netem_seed=None)
         samples = [
             {"cpu_seconds": t, "peak_rss_mib": 60 + t, "rss_mib": 22 + t}
             for t in (0, 1, 3, 4, 7, 8, 9)
@@ -122,6 +136,40 @@ class TunnelSummaryTests(unittest.TestCase):
             for rtt, loss in ((50, 0), (170, 0.5)) for name in self.header["programs"] for number in (1, 2)
         ]
 
+    def test_seeds_rotate_by_round_and_direction_and_match_across_programs(self):
+        header = self.header | {"netem_seed": 2026}
+        for row in self.rows:
+            start = bench.round_seed(header["netem_seed"], row["round"])
+            row["netem_seeds"] = bench.seed_plan(start, ["up0", "down0"])
+        self.assertEqual(self.rows[1]["netem_seeds"], {
+            "download": {"down0": 2030, "up0": 2031}, "upload": {"down0": 2032, "up0": 2033},
+        })
+        self.assertEqual(bench.seed_plan(5, ["lo"]), {"download": {"lo": 5}, "upload": {"lo": 7}})
+        bench.check_complete(header, self.rows)
+        with self.assertRaises(ValueError):
+            bench.check_complete(self.header, self.rows)
+        self.rows[0]["netem_seeds"]["download"]["up0"] += 1
+        with self.assertRaises(ValueError):
+            bench.check_complete(header, self.rows)
+        del self.rows[0]["netem_seeds"]
+        with self.assertRaises(ValueError):
+            bench.check_complete(header, self.rows)
+        for invalid in (0, -1, 2.5, True, 2**32 - 7):
+            with self.assertRaises(ValueError):
+                bench.round_seed(invalid, 2)
+
+    def test_reset_only_accepts_seeds_read_back_from_netem(self):
+        device = {"up0": ["ip", "netns", "exec", "nat"]}
+        state = json.dumps([{"kind": "netem", "options": {"seed": 10}}])
+        with patch.object(bench.subprocess, "run") as run, patch.object(bench.subprocess, "check_output", return_value=state):
+            bench.reset_netem(device, 170, 0.5, {"up0": 10})
+            self.assertEqual(run.call_args.args[0], [
+                *device["up0"], "tc", "qdisc", "change", "dev", "up0", "root", "netem", "limit", str(bench.QUEUE),
+                "delay", "85.0ms", "loss", "0.5%", "seed", "10",
+            ])
+            with self.assertRaises(RuntimeError):
+                bench.reset_netem(device, 170, 0.5, {"up0": 11})
+
     def test_every_cell_must_be_present_once(self):
         bench.check_complete(self.header, self.rows)
         for incomplete in (self.rows[:4], self.rows[1:], self.rows + self.rows[:1], self.rows[:-1] + self.rows[:1],
@@ -136,6 +184,7 @@ class TunnelSummaryTests(unittest.TestCase):
 
     def test_errors_incomplete_metrics_and_relay(self):
         for change in ({"error": "dial"}, {"settled_rss_mib": None}, {"peak_rss_mib": 1},
+                       {"idle_peak_rss_mib": 9}, {"final_hwm_mib": 9}, {"final_hwm_mib": float("nan")},
                        {"upload_mbps": float("nan")}, {"round": True}):
             with self.assertRaises(ValueError):
                 bench.check_complete(self.header, [self.rows[0] | change, *self.rows[1:]])

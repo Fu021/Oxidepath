@@ -861,6 +861,10 @@ python3 -B benchmarks/bench_tunnel.py --summarize tunnel.jsonl --require-direct
 
 在 Tailscale 上区分两种丢包条件。默认保留系统的 UDP 分段能力，netem 可能一次丢弃一组分段。此时用丢弃次数除以数据报数无法得出逐包丢包率。需要更接近每个 UDP 数据报独立丢包时，用 `--networks tailscale --segment-before-netem`。该选项在独立网络命名空间内通过 `ethtool` 关闭两端虚拟网卡的 UDP 发送分段和中间路由两侧的接收合并，并读取实际生效的选项。它不更改主机网卡。两种测法分别归档和汇总，记录头中的 `segment_before_netem` 用于区分，旧文件默认保留分段。
 
+总峰值取预热后、每个方向传输结束和两次传输完成时读到的 RSS 与 `VmHWM` 中的最大值。Linux 上后一次 `VmHWM` 读数可能小于前一次。保留最后一次读数 `final_hwm_mib`、分方向诊断读数和断开后回落的 RSS。回落等待期不计入传输峰值。
+
+用 `--netem-seed 20261231` 可让同一轮的各个程序从相同的伪随机序列开始丢包。需要内核和 `tc` 都支持 [netem 的 seed 参数](https://man7.org/linux/man-pages/man8/tc-netem.8.html)与 JSON 查询。每次下载、上传开始前分别重设实验队列并读回种子，避免预热或下载时的包数影响下一次传输。每轮预留四个连续种子，Tailscale 的两条单向队列各用一个，ZeroTier 的共享队列每次使用首个。未指定时仍按系统默认行为测试。汇总时核对每轮的 `netem_seeds`。控制报文、批量分段和发送速率会改变哪一个数据报命中丢包位置，仍需结合实际丢包计数比较多轮结果。
+
 2026-12-29 在四核 ARM64 主机上测量，各取三轮中位数。每格为下载 / 上传（Mbit/s）/ 峰值 RSS（MiB）。前四行每个方向 8 秒，后两行 20 秒。[原始数据](../benchmarks/results/2026-12-29-linux-aarch64-alpha13/)
 
 | 隧道 | 往返时延 | 每向丢包 | mihomo | alpha.12 | alpha.13 |
