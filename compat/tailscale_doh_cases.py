@@ -198,12 +198,23 @@ def rename_sessions(lab):
             for name, key in before.items()}
 
 
+BUSY_NAMES = ("active.public.test", "waiter.public.test")
+BUSY_TIMEOUT = 2
+
+
+class SessionProbe(NamedTuple):
+    delivered: list
+    reused: bool
+    answers: list
+    elapsed_ms: float | None
+
+
 def available_session(lab):
     """Pause the second TLS handshake until both DNS replies can use the first connection."""
     server, = (s for s in lab.endpoints if s.server_address == ("8.8.8.8", 443))
     active, dialing = Event(), Event()
     answer, accept = Event(), Event()
-    first, second = "active.public.test", "waiter.public.test"
+    first, second = BUSY_NAMES
     original = server.get_request
 
     def hold_response(name):
@@ -229,19 +240,18 @@ def available_session(lab):
             b = workers.submit(dns_query, lab.dns, second, 1)
             if not dialing.wait(5):
                 raise RuntimeError("second request did not dial the busy resolver")
+            start = time.perf_counter()
             answer.set()
-            done, _ = wait([a, b], timeout=2)
+            done, pending = wait([a, b], timeout=BUSY_TIMEOUT)
+            elapsed_ms = None if pending else round((time.perf_counter() - start) * 1000, 3)
         finally:
             answer.set()
             accept.set()
             server.get_request = original
             del server.before_reply
         replies = [a.result(), b.result()]
-        return {
-            "tailscale-doh-busy-delivered": [a in done, b in done],
-            "tailscale-doh-busy-reused": server.sessions[first + "."] == server.sessions[second + "."],
-            "tailscale-doh-busy-answers": replies,
-        }
+        reused = server.sessions[first + "."] == server.sessions[second + "."]
+        return SessionProbe([a in done, b in done], reused, replies, elapsed_ms)
 
 
 def observe(binary, h2_fixture):
@@ -267,7 +277,10 @@ def observe(binary, h2_fixture):
             second = sessions.get("v6." + suffix)
             results["tailscale-doh-reuse-" + suffix[:-1]] = bool(first and first[1] and first == second)
         results.update(rename_sessions(lab))
-        results.update(available_session(lab))
+        busy = available_session(lab)
+        results["tailscale-doh-busy-delivered"] = busy.delivered
+        results["tailscale-doh-busy-reused"] = busy.reused
+        results["tailscale-doh-busy-answers"] = busy.answers
         return results
 
 

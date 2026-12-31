@@ -46,3 +46,16 @@ class TailnetDNSTests(unittest.TestCase):
                 bench.query(1, "b.h2.test")
             with self.assertRaises(ValueError):
                 bench.query(1, "a.h2.test")
+
+    def test_delayed_handshake_records_timeout_separately_from_answer_failures(self):
+        answers = [{"rcode": 0, "aa": True, "ra": True, "answers": [[name + ".", 1, 1, 60, "192.0.2.45"]]}
+                   for name in bench.BUSY_NAMES]
+        probe = SimpleNamespace(delivered=[True, False], reused=False, answers=answers, elapsed_ms=None)
+        with patch.object(bench, "available_session", return_value=probe):
+            result = bench.busy_session(None)
+            self.assertIsNone(result["elapsed_ms"])
+            self.assertEqual(result["delivered"], [True, False])
+            self.assertFalse(result["reused"])
+            answers.reverse()
+            with self.assertRaises(ValueError):
+                bench.busy_session(None)

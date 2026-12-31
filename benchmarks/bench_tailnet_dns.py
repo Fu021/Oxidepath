@@ -14,7 +14,7 @@ import time
 
 from bench_memory import describe, install_reference, memory
 from easytier_cases import dns_query
-from tailscale_doh_cases import base, resolver_lab
+from tailscale_doh_cases import BUSY_NAMES, BUSY_TIMEOUT, available_session, base, resolver_lab
 
 
 DOMAINS = {"h1": "public.test", "h2": "h2.test"}
@@ -51,11 +51,22 @@ def snapshot(pid):
     return memory(pid) | {"fds": len(fds), "established": sessions(rows, owners)}
 
 
-def query(dns, name):
-    reply = dns_query(dns, name, 1)
+def check_answer(name, reply):
     expected = {"rcode": 0, "aa": True, "ra": True, "answers": [[name + ".", 1, 1, 60, "192.0.2.45"]]}
     if reply != expected:
         raise ValueError(f"{name}: {reply!r}")
+
+
+def query(dns, name):
+    check_answer(name, dns_query(dns, name, 1))
+
+
+def busy_session(lab):
+    probe = available_session(lab)
+    for name, answer in zip(BUSY_NAMES, probe.answers, strict=True):
+        check_answer(name, answer)
+    return {"timeout_ms": BUSY_TIMEOUT * 1000, "elapsed_ms": probe.elapsed_ms,
+            "delivered": probe.delivered, "reused": probe.reused}
 
 
 def counts(endpoints, names):
@@ -88,7 +99,8 @@ def measure(binary, fixture, queries, concurrency):
         for domain in DOMAINS.values():
             query(lab.dns, f"resume.{domain}")
         samples["resumed"] = snapshot(lab.pid)
-        return {"unique_client_ports": clients, "samples": samples}
+        # Delay a handshake only after the final RSS and port samples.
+        return {"unique_client_ports": clients, "samples": samples, "busy_h1": busy_session(lab)}
 
 
 def main():
