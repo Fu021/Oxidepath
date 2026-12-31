@@ -335,8 +335,8 @@ class Local:
             text = Path(f"/proc/{pid}/status").read_text()
             return int(re.search(r"VmRSS:\s+(\d+)", text)[1])
         if WINDOWS:
-            script = f"(Get-Process -Id {pid}).WorkingSet64"
-            return int(output(["powershell", "-NoProfile", "-Command", script])[1].strip()) // 1024
+            from windows_guard import working_set_kib
+            return working_set_kib(pid)
         return int(output(["ps", "-o", "rss=", "-p", str(pid)])[1].strip())
 
     def fetch(self, host, port, timeout=5):

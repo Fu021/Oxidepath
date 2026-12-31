@@ -2,6 +2,7 @@
 
 import concurrent.futures
 import contextlib
+import ctypes
 import io
 import json
 from pathlib import Path
@@ -13,6 +14,37 @@ from unittest.mock import MagicMock, Mock, patch
 
 import platform_smoke as smoke
 import windows_guard
+
+
+class WindowsMemoryTests(unittest.TestCase):
+    def test_reads_current_working_set_and_releases_process_handle(self):
+        kernel = Mock()
+        kernel.OpenProcess.return_value = 123
+
+        def read(handle, data, size):
+            self.assertEqual(handle, 123)
+            counters = ctypes.cast(data, ctypes.POINTER(windows_guard.ProcessMemoryCounters)).contents
+            self.assertEqual((counters.cb, size), (8 + 8 * ctypes.sizeof(ctypes.c_size_t),) * 2)
+            counters.PeakWorkingSetSize = 4096 * 1024
+            counters.WorkingSetSize = 1024 * 1024 + 513
+            return True
+
+        kernel.K32GetProcessMemoryInfo.side_effect = read
+        with patch.object(ctypes, "WinDLL", return_value=kernel, create=True):
+            self.assertEqual(windows_guard.working_set_kib(17), 1024)
+        kernel.OpenProcess.assert_called_once_with(0x1000, False, 17)
+        kernel.CloseHandle.assert_called_once_with(123)
+
+    def test_failed_sample_releases_handle_and_does_not_report_zero(self):
+        kernel = Mock()
+        kernel.OpenProcess.return_value = 123
+        kernel.K32GetProcessMemoryInfo.return_value = False
+        with patch.object(ctypes, "WinDLL", return_value=kernel, create=True), \
+                patch.object(ctypes, "get_last_error", return_value=5, create=True), \
+                patch.object(ctypes, "WinError", side_effect=OSError, create=True):
+            with self.assertRaises(OSError):
+                windows_guard.working_set_kib(17)
+        kernel.CloseHandle.assert_called_once_with(123)
 
 
 class LifecycleTests(unittest.TestCase):

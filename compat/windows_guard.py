@@ -1,4 +1,4 @@
-"""仅在 GitHub 托管的 Windows 测试机上创建一块同名空闲网卡，检查 TUN 没有占用它。"""
+"""Windows 进程工作集采样，以及仅在 GitHub 托管运行器上进行的同名网卡检查。"""
 
 import contextlib
 import ctypes
@@ -8,6 +8,45 @@ import secrets
 import struct
 import sys
 import uuid
+
+
+class ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("PageFaultCount", ctypes.c_uint32),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+def working_set_kib(pid):
+    """直接读取与 Get-Process.WorkingSet64 相同的值，避免采样时启动 PowerShell。"""
+    from ctypes import wintypes as win
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (win.DWORD, win.BOOL, win.DWORD)
+    kernel.OpenProcess.restype = win.HANDLE
+    kernel.K32GetProcessMemoryInfo.argtypes = (win.HANDLE, ctypes.POINTER(ProcessMemoryCounters), win.DWORD)
+    kernel.K32GetProcessMemoryInfo.restype = win.BOOL
+    kernel.CloseHandle.argtypes = (win.HANDLE,)
+    kernel.CloseHandle.restype = win.BOOL
+    counters = ProcessMemoryCounters()
+    counters.cb = ctypes.sizeof(counters)
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return counters.WorkingSetSize // 1024
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def dll_path():
