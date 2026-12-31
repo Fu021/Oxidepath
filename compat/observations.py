@@ -6,6 +6,10 @@ from yq_cases import YQ_DEVIATIONS
 # 这里只写候选应有的结果。
 DEVIATIONS = {
     **YQ_DEVIATIONS,
+    # 固定版 PATCH 根值为 null 时未发 HTTP 应答就断开，保留明确的 400。
+    "controller-body-patch-document-null": {
+        "status": 400, "body": {"message": "Body invalid"}, "current": "global",
+    },
     # #3671：上游 SOCKS5 拒绝后重试。
     "dial-retry-socks5-refused": {"attempts": 3, "echo": True, "same-request": True, "payload-count": 1},
     # #3612：统一延迟的第二次请求没有应答时沿用首次延迟。

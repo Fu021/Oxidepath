@@ -1,7 +1,10 @@
 """用回读区分请求已生效、被忽略以及整次拒绝。"""
 import json
+import socket
+from http.client import RemoteDisconnected
+
 from controller_cases import LOOPBACK, SECRET, request
-from reload_cases import available_ports, wait_for_controller
+from reload_cases import available_ports, is_closed, wait_for_controller
 
 
 def exercise_controller_body(binary, running_service):
@@ -175,6 +178,52 @@ def exercise_controller_body(binary, running_service):
         }.items():
             reset({"mode": "rule"})
             save("reload-" + label, send(value, "PUT"), read()["mode"])
+
+        def update(method, label, value):
+            reset({"mode": "global"})
+            try:
+                reply = send(value, method)
+            except (RemoteDisconnected, ConnectionResetError):
+                if (method, label) != ("PATCH", "document-null"):
+                    raise
+                reply = {"status": "closed"}
+            save(method.lower() + "-" + label, reply, read()["mode"])
+
+        for method in ("PATCH", "PUT"):
+            update(method, "document-null", b"null")
+            update(method, "document-array", [])
+        # 用注释把合法配置扩展到 2 MiB 以上，避免依赖大量规则与远程资源。
+        line = "# imported from profile " + "x" * 999 + "\n"
+        assert len(line) == 1024
+        for size, prefix in [("small", line), ("large", line * 2048)]:
+            update("PUT", size + "-profile", {"payload": prefix + other})
+            update("PUT", size + "-extra", {"source": prefix, "PAYLOAD": other})
+            update("PUT", size + "-wrong", {"source": prefix, "payload": []})
+            update("PATCH", size + "-extra", {"source": prefix, "mode": "direct"})
+            update("PATCH", size + "-wrong", {"source": prefix, "mode": []})
+
+        replacement = available_ports(1)[0]
+        payload = {"payload": json.dumps(config | {"mixed-port": replacement})}
+        for label, query in {
+            "on": "force=true", "off": "force=false", "case": "force=True",
+            "encoded": "for%63e=t%72ue", "ignored": "Force=true",
+            "first-on": "force=true&force=false", "first-off": "force=false&force=true",
+            "empty": "force&force=true", "another": "other=true&force=true",
+        }.items():
+            reply = send(payload, "PUT", "/configs?" + query)
+            port = read()["mixed-port"]
+            assert port in (proxy, replacement)
+            with socket.create_connection((LOOPBACK, port), timeout=2) as stream:
+                stream.sendall(b"\x05\x01\x00")
+                with stream.makefile("rb") as reader:
+                    handshake = reader.read(2)
+            save("reload-force-" + label, reply, {
+                "setting": "old" if port == proxy else "new",
+                "active": handshake == b"\x05\x00",
+                "other-closed": is_closed(proxy if port == replacement else replacement),
+            })
+            reset({}, "/configs?force=true", "PUT")
+            assert read()["mixed-port"] == proxy
     for label, sniffer in [
         ("off", {"enable": False, "sniff": {"HTTP": {}}}),
         ("on", {"enable": True, "sniff": {"HTTP": {}}}),

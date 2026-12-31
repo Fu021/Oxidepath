@@ -2511,4 +2511,6 @@ secret: replace-with-a-secret
 
 进程按 `log-level` 把配置加载、缺少配置文件时创建初始配置的提示、`hosts` 中无效域名被跳过、已弃用的 `sniffer.sniffing` 与 `dns.fallback-filter.geosite` 的告警、各监听器的监听地址与启动失败原因、订阅初始化、退出提示，以及 TCP 与 UDP 的连接、拨号失败和规则集转换警告写到标准输出，文案与 mihomo 相同。启动时配置解析失败记一行 `level=fatal` 日志并以状态 `1` 退出，`SIGHUP` 重载失败记 `level=error` 日志并沿用原配置。`PATCH /configs` 修改 `log-level` 后立即生效，`silent` 关闭输出。格式与 mihomo 一致：非终端输出 `time="…" level=info msg="…"`，终端输出带颜色的级别前缀。`CLICOLOR_FORCE` 设为非 `0` 时强制着色，`CLICOLOR_FORCE=0` 或 `CLICOLOR=0` 时不着色。
 
-`PUT /configs` 可从 JSON `payload` 字符串或配置目录内的绝对 `path` 重载 YAML，空 JSON 对象会重载启动时的配置文件。添加 `?force=true` 可应用部分入站端口变更。重载期间现有 TCP 流和控制器继续运行。DNS 会切换上游，地址范围未变时继续使用已分配的 fake IP。
+`PUT /configs` 可从 JSON `payload` 字符串或配置目录内的绝对 `path` 重载 YAML，空 JSON 对象或 `null` 会重载启动时的配置文件。添加 `?force=true` 可应用部分入站端口变更。`force` 重复时以首个值为准，只有小写的 `true` 生效。重载期间现有 TCP 流和控制器继续运行。DNS 会切换上游，地址范围未变时继续使用已分配的 fake IP。
+
+当前源码对 `PUT /configs` 和 `PATCH /configs` 的请求体设置 32 MiB 上限，按 JSON 编码后的字节数计算。更大的配置可保存在配置目录中，再通过绝对路径重载。`PATCH` 接受 JSON 对象，根值为 `null` 时返回 400 并保持原设置。

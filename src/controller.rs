@@ -245,23 +245,35 @@ async fn update_geodata(Extension(runtime): Extension<Arc<Runtime>>) -> Response
     }
 }
 
-async fn patch_configs(Extension(runtime): Extension<Arc<Runtime>>, body: Bytes) -> Response {
-    match body::patch(&body) {
-        Ok(patch) => match runtime.patch_settings(patch).await {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message.to_string()),
-        },
-        Err(_) => error(StatusCode::BAD_REQUEST, "Body invalid"),
+// 完整订阅及面板附带的原文常超过默认的 2 MiB。只放宽配置接口，
+// 解析后先释放 JSON 请求体，再等待监听器切换和配置重载。
+async fn config_body<T>(
+    request: Request,
+    decode: impl FnOnce(&[u8]) -> serde_json::Result<T>,
+) -> Option<T> {
+    let bytes = axum::body::to_bytes(request.into_body(), 32 << 20)
+        .await
+        .ok()?;
+    decode(&bytes).ok()
+}
+
+async fn patch_configs(Extension(runtime): Extension<Arc<Runtime>>, request: Request) -> Response {
+    let Some(patch) = config_body(request, body::patch).await else {
+        return error(StatusCode::BAD_REQUEST, "Body invalid");
+    };
+    match runtime.patch_settings(patch).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message.to_string()),
     }
 }
 
 async fn reload(Extension(runtime): Extension<Arc<Runtime>>, request: Request) -> Response {
     let force = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-        .any(|(key, value)| key == "force" && value == "true");
-    let Ok(body) = axum::body::to_bytes(request.into_body(), 2 * 1024 * 1024).await else {
-        return error(StatusCode::BAD_REQUEST, "Body invalid");
-    };
-    let Ok([payload, path]) = body::strings(&body, ["payload", "path"]) else {
+        .find(|(key, _)| key == "force")
+        .is_some_and(|(_, value)| value == "true");
+    let Some([payload, path]) =
+        config_body(request, |raw| body::strings(raw, ["payload", "path"])).await
+    else {
         return error(StatusCode::BAD_REQUEST, "Body invalid");
     };
     match runtime.reload(&payload, &path, force).await {

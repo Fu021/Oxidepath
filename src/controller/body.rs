@@ -43,6 +43,9 @@ pub(super) fn strings<const N: usize>(
     names: [&str; N],
 ) -> serde_json::Result<[String; N]> {
     let mut values = std::array::from_fn(|_| String::new());
+    if body.trim_ascii() == b"null" {
+        return Ok(values);
+    }
     fields(body, |key, raw| {
         if let Some(index) = names.iter().position(|n| n.eq_ignore_ascii_case(&key))
             && let Some(text) = serde_json::from_str(raw.get())?
@@ -55,9 +58,6 @@ pub(super) fn strings<const N: usize>(
 }
 
 pub(super) fn member(body: &[u8]) -> serde_json::Result<String> {
-    if body.trim_ascii() == b"null" {
-        return Ok(String::new());
-    }
     strings(body, ["name"]).map(|[name]| name)
 }
 
@@ -184,6 +184,14 @@ pub(super) fn patch(body: &[u8]) -> serde_json::Result<SettingsPatch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn null_config_selects_the_default_file_only_for_reload() {
+        assert_eq!(strings(b" null\n", ["payload", "path"]).unwrap(), ["", ""]);
+        assert_eq!(member(b"null").unwrap(), "");
+        assert!(patch(b"null").is_err());
+        assert!(strings(b"[]", ["payload", "path"]).is_err());
+    }
 
     #[test]
     fn only_struct_field_names_are_folded() {
