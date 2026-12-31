@@ -68,6 +68,8 @@ pub(super) struct TailscaleOptions {
     hostname: String,
     #[serde(default, deserialize_with = "text")]
     auth_key: String,
+    #[serde(default)]
+    advertise_tags: Vec<String>,
     #[serde(default, deserialize_with = "text")]
     control_url: String,
     #[serde(default, deserialize_with = "text")]
@@ -134,6 +136,7 @@ struct Shared {
     name: String,
     hostname: String,
     auth_key: String,
+    advertise_tags: Arc<[String]>,
     control_url: String,
     state_dir: PathBuf,
     ephemeral: bool,
@@ -151,8 +154,33 @@ struct Runtime {
     attached: Option<(Vec<IpNet>, Arc<Session>)>,
 }
 
+/// 与 tailcfg.CheckTag 一致，标签名只接受 ASCII 字母、数字和连字符。
+fn check_tag(tag: &str) -> io::Result<()> {
+    let reason = match tag.strip_prefix("tag:") {
+        None => "tags must start with 'tag:'",
+        Some("") => "tag names must not be empty",
+        Some(name) if !name.as_bytes()[0].is_ascii_alphabetic() => {
+            "tag names must start with a letter, after 'tag:'"
+        }
+        Some(name)
+            if name
+                .bytes()
+                .any(|b| !b.is_ascii_alphanumeric() && b != b'-') =>
+        {
+            "tag names can only contain numbers, letters, or dashes"
+        }
+        Some(_) => return Ok(()),
+    };
+    Err(super::group::invalid(format!(
+        "invalid advertise-tags {tag:?}: {reason}"
+    )))
+}
+
 impl Tailscale {
     pub(super) fn new(options: TailscaleOptions, directory: &Path) -> io::Result<Self> {
+        for tag in &options.advertise_tags {
+            check_tag(tag)?;
+        }
         let state_dir = if options.state_dir.is_empty() {
             PathBuf::from(DEFAULT_STATE_DIR)
         } else {
@@ -168,6 +196,7 @@ impl Tailscale {
                 options.hostname.clone()
             },
             auth_key: options.auth_key,
+            advertise_tags: options.advertise_tags.into(),
             control_url: options.control_url.clone(),
             state_dir,
             ephemeral: options.ephemeral,
@@ -313,6 +342,7 @@ impl Shared {
             state_dir: self.state_dir.clone(),
             hostname: self.hostname.clone(),
             auth_key: self.auth_key.clone(),
+            advertise_tags: Arc::clone(&self.advertise_tags),
             ephemeral: self.ephemeral,
             route_all: self.route_all,
             exit_node: self.exit_node.clone(),

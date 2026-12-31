@@ -72,6 +72,7 @@ pub(super) struct Settings {
     pub state_dir: PathBuf,
     pub hostname: String,
     pub auth_key: String,
+    pub advertise_tags: Arc<[String]>,
     pub ephemeral: bool,
     pub route_all: bool,
     pub exit_node: String,
@@ -104,6 +105,7 @@ impl Settings {
             os_version: String::new(),
             package: "tsnet".into(),
             hostname: self.hostname.clone(),
+            request_tags: self.advertise_tags.to_vec(),
             no_logs_no_support: true,
             machine: std::env::consts::ARCH.to_owned(),
             userspace: true,
@@ -318,6 +320,7 @@ fn prefs<'a>(settings: &'a Settings, url: &'a ControlUrl) -> state::Prefs<'a> {
     state::Prefs {
         control_url: &url.text,
         hostname: &settings.hostname,
+        advertise_tags: &settings.advertise_tags,
         route_all: settings.route_all,
         exit_node_ip: "",
         exit_node_id: "",

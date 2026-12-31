@@ -54,6 +54,9 @@ def protocols():
         "vmess": ("vmess", True, {"users": ids}, vmess),
         "vmess-ws": ("vmess", True, {"users": ids, "ws-path": "/ws"}, vmess | websocket),
         "anytls": ("anytls", True, {"users": {"u": "p"}}, {"password": "p"}),
+        "naive-http": ("naive", False, {"users": users}, {"protocol": "http", **users[0]}),
+        "naive-https": ("naive", True, {"users": users}, {"protocol": "https", **users[0]}),
+        "naive-quic": ("naive", True, {"users": users, "network": ["udp"]}, {"protocol": "quic", **users[0]}),
         "trusttunnel": ("trusttunnel", True, {"users": users}, {"username": "u", "password": "p"}),
         "hysteria2": ("hysteria2", True, {"users": {"u": "p"}}, {"password": "p"}),
         "tuic": ("tuic", True, {"users": {UUID: "p"}, "alpn": ["h3"]}, {"uuid": UUID, "password": "p", "alpn": ["h3"]}),
@@ -85,6 +88,9 @@ def relay_config(protocol, credentials, extra, relay_host):
         "name": "node", "type": kind, "server": relay_host, "port": server,
         "sni": "anytls.test", "servername": "anytls.test", "skip-cert-verify": True,
     } | client_options
+    if kind == "naive":
+        node["ca"] = credentials[0][0].read_text()
+        node.pop("skip-cert-verify")
     config = {"mixed-port": proxy, "proxies": [node], "rules": ["MATCH,node"]}
     return service, config, ready, proxy
 
@@ -154,7 +160,7 @@ def main():
                     "relays": lambda: measure_relays(binary, reference, protocol, credentials, extra,
                                                      args.burst_bytes, args.relay_host),
                 }
-                if protocol not in ("hysteria2", "tuic", "shadowquic"):
+                if protocol not in ("hysteria2", "tuic", "shadowquic", "naive-quic"):
                     measurements["silent"] = lambda: measure_silent(binary, protocol, credentials, extra)
                 for suite, measure in measurements.items():
                     try:

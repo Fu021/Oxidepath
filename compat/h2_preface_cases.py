@@ -240,6 +240,7 @@ def observe_servers(binary, certificate, key, only):
         "vless-xhttp": {"type": "vless", "users": ids, "xhttp-config": {"path": "/x"}},
         "trojan-h2mux": {"type": "trojan", "users": users},
         "trusttunnel": {"type": "trusttunnel", "users": users},
+        "naive": {"type": "naive", "users": users},
     }
     # Trojan 请求头指向 sing-mux 的保留域名，随后两个字节选择版本 0 与 h2mux。
     domain = b"sp.mux.sing-box.arpa"

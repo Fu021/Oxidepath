@@ -20,6 +20,7 @@ pub(crate) mod kcptun;
 pub(crate) mod mekya;
 pub(crate) mod mieru;
 pub(crate) mod mkcp;
+pub(crate) mod naive;
 pub(crate) mod opening;
 pub(crate) mod prefixed;
 mod protobuf;
@@ -897,6 +898,11 @@ async fn dial_policy_endpoint(
                     Box::pin(proxy.connect(target, config, shared_resolver)).await?;
                 return Ok((chained_stream(stream), remote));
             }
+            if let Entry::Naive(proxy) = proxy.as_ref() {
+                let (stream, remote) =
+                    Box::pin(proxy.connect(target, config, shared_resolver)).await?;
+                return Ok((chained_stream(stream), remote));
+            }
             if let Entry::TrustTunnel(proxy) = proxy.as_ref() {
                 let (stream, remote) =
                     Box::pin(proxy.connect(target, config, shared_resolver)).await?;
@@ -1022,6 +1028,7 @@ async fn dial_policy_endpoint(
             | Entry::Ssr(_)
             | Entry::Sudoku(_)
             | Entry::Trojan(_)
+            | Entry::Naive(_)
             | Entry::TrustTunnel(_)
             | Entry::Tuic(_)
             | Entry::Vless(_)

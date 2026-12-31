@@ -228,11 +228,19 @@ pub(crate) fn date() -> String {
 }
 
 impl Request {
-    pub(crate) fn header(&self, name: &str) -> &[u8] {
+    pub(crate) fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub(crate) fn header_values<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a [u8]> {
         self.headers
             .iter()
-            .find(|(field, _)| field.eq_ignore_ascii_case(name))
-            .map_or(&[], |(_, value)| value)
+            .filter(move |(field, _)| field.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_slice())
+    }
+
+    pub(crate) fn header(&self, name: &str) -> &[u8] {
+        self.header_values(name).next().unwrap_or_default()
     }
 
     /// 相当于 Go 的 `Request.Host`。
@@ -433,6 +441,14 @@ pub(crate) async fn receive(
     stream: &mut (impl AsyncBufRead + AsyncWrite + Unpin),
     idle: Option<Duration>,
 ) -> io::Result<Option<Request>> {
+    receive_limited(stream, idle, MAX_HEADER).await
+}
+
+pub(crate) async fn receive_limited(
+    stream: &mut (impl AsyncBufRead + AsyncWrite + Unpin),
+    idle: Option<Duration>,
+    limit: usize,
+) -> io::Result<Option<Request>> {
     let mut raw = Vec::new();
     if let Some(idle) = idle {
         // Go 要看到四个字节才认为下一个请求已经开始。
@@ -442,7 +458,7 @@ pub(crate) async fn receive(
             return Ok(None);
         }
     }
-    let refusal = match read(stream, raw).await? {
+    let refusal = match read(stream, raw, limit).await? {
         Ok(request) if request.expectation_unknown() => {
             let answer = Answer::empty(417, vec![("Connection", "close".to_owned())]);
             request.answer(stream, &answer).await?;
@@ -479,19 +495,20 @@ impl Request {
 async fn read(
     stream: &mut (impl AsyncBufRead + Unpin),
     mut raw: Vec<u8>,
+    limit: usize,
 ) -> io::Result<Result<Request, Option<Refusal>>> {
     const TOO_LARGE: Refusal = Refusal("431 Request Header Fields Too Large");
     let mut lines = Vec::new();
     let mut start = 0;
     loop {
-        let room = (MAX_HEADER - raw.len()) as u64;
+        let room = (limit - raw.len()) as u64;
         let count = (&mut *stream)
             .take(room)
             .read_until(b'\n', &mut raw)
             .await?;
         // 在行间断开时 `raw` 仍以换行结尾，只能靠 `count` 判断。
         if count == 0 || raw.last() != Some(&b'\n') {
-            if raw.len() >= MAX_HEADER {
+            if raw.len() >= limit {
                 return Ok(Err(Some(TOO_LARGE)));
             }
             return Ok(Err((!raw.is_empty()).then_some(BAD_REQUEST)));
@@ -744,7 +761,8 @@ mod tests {
     fn refuses_like_go() {
         let refusal = |request: &[u8]| {
             let mut stream = io::Cursor::new(request.to_vec());
-            let read = futures_util::FutureExt::now_or_never(read(&mut stream, Vec::new()));
+            let read =
+                futures_util::FutureExt::now_or_never(read(&mut stream, Vec::new(), MAX_HEADER));
             match read.unwrap().unwrap() {
                 Ok(_) => "accepted",
                 Err(None) => "ended",

@@ -59,6 +59,7 @@ const PROXY_TYPES: &[&str] = &[
     "anytls",
     "sudoku",
     "masque",
+    "naive",
     "trusttunnel",
     "openvpn",
     "tailscale",

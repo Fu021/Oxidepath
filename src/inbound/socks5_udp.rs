@@ -24,10 +24,10 @@ use crate::{
     dns, egress,
     outbound::{
         AnyTlsAssociation, EasyTierAssociation, Entry, GostRelayAssociation, IpAssociation,
-        MieruAssociation, MuxAssociation, Policy, ShadowQuicAssociation, ShadowsocksAssociation,
-        Socks5Controls, Socks5Outbound, Socks5Relay, SsrAssociation, SudokuAssociation,
-        TrojanAssociation, TrustTunnelAssociation, TuicAssociation, VlessAssociation,
-        VmessAssociation, WireGuardAssociation,
+        MieruAssociation, MuxAssociation, NaiveAssociation, Policy, ShadowQuicAssociation,
+        ShadowsocksAssociation, Socks5Controls, Socks5Outbound, Socks5Relay, SsrAssociation,
+        SudokuAssociation, TrojanAssociation, TrustTunnelAssociation, TuicAssociation,
+        VlessAssociation, VmessAssociation, WireGuardAssociation,
     },
     runtime::{Runtime, Snapshot},
     tunnel::{
@@ -235,6 +235,7 @@ enum FramedAssociation {
     Sudoku(Box<SudokuAssociation>),
     Ssr(Box<SsrAssociation>),
     GostRelay(Box<GostRelayAssociation>),
+    Naive(Box<NaiveAssociation>),
     TrustTunnel(Box<TrustTunnelAssociation>),
     Vless(VlessAssociation),
     Vmess(Box<VmessAssociation>),
@@ -249,6 +250,7 @@ impl FramedAssociation {
             Self::Sudoku(association) => association.send(address, payload).await,
             Self::Ssr(association) => association.send(address, payload).await,
             Self::GostRelay(association) => association.send(address, payload).await,
+            Self::Naive(association) => association.send(address, payload).await,
             Self::TrustTunnel(association) => association.send(address, payload).await,
             Self::Vless(association) => association.send(address, payload).await,
             Self::Vmess(association) => association.send(address, payload).await,
@@ -263,6 +265,7 @@ impl FramedAssociation {
             Self::Sudoku(association) => association.receive().await,
             Self::Ssr(association) => association.receive().await,
             Self::GostRelay(association) => association.receive().await,
+            Self::Naive(association) => association.receive().await,
             Self::TrustTunnel(association) => association.receive().await,
             Self::Vless(association) => association.receive().await,
             Self::Vmess(association) => association.receive().await,
@@ -909,6 +912,7 @@ async fn serve_session(
                             || matches!(proxy.udp_adapter(), Entry::Trojan(proxy) if !proxy.udp)
                             || matches!(proxy.udp_adapter(), Entry::Shadowsocks(proxy) if !proxy.udp)
                             || matches!(proxy.udp_adapter(), Entry::Snell(proxy) if !proxy.udp)
+                            || matches!(proxy.udp_adapter(), Entry::Naive(proxy) if !proxy.udp)
                             || matches!(proxy.udp_adapter(), Entry::TrustTunnel(proxy) if !proxy.udp)
                             || matches!(proxy.udp_adapter(), Entry::Vless(proxy) if !proxy.udp)
                             || matches!(proxy.udp_adapter(), Entry::Vmess(proxy) if !proxy.udp)
@@ -1101,7 +1105,7 @@ async fn serve_session(
                 }
                 if let Some((selection, ..)) = &route_info
                     && let Policy::Proxy(entry) = &selection.policy
-                    && matches!(entry.udp_adapter(), Entry::Mieru(_) | Entry::Mux(_) | Entry::Snell(_) | Entry::Ssr(_) | Entry::Sudoku(_) | Entry::TrustTunnel(_) | Entry::Vless(_) | Entry::Vmess(_))
+                    && matches!(entry.udp_adapter(), Entry::Mieru(_) | Entry::Mux(_) | Entry::Snell(_) | Entry::Ssr(_) | Entry::Sudoku(_) | Entry::Naive(_) | Entry::TrustTunnel(_) | Entry::Vless(_) | Entry::Vmess(_))
                 {
                     let shared = snapshot.resolver.as_ref();
                     let open = retry_proxy_dial(|| async move {
@@ -1115,6 +1119,7 @@ async fn serve_session(
                             Entry::Mieru(proxy) => proxy.associate(config, resolver).await.map(Box::new).map(FramedAssociation::Mieru),
                             Entry::Ssr(proxy) => proxy.associate(config, resolver).await.map(Box::new).map(FramedAssociation::Ssr),
                             Entry::Sudoku(proxy) => proxy.associate(config, resolver).await.map(Box::new).map(FramedAssociation::Sudoku),
+                            Entry::Naive(proxy) => proxy.associate(address, config, resolver).await.map(Box::new).map(FramedAssociation::Naive),
                             Entry::TrustTunnel(proxy) => proxy.associate(config, resolver).await.map(Box::new).map(FramedAssociation::TrustTunnel),
                             Entry::Vless(proxy) => proxy.associate(address, config, resolver).await.map(FramedAssociation::Vless),
                             Entry::Vmess(proxy) => proxy.associate(address, config, resolver).await.map(Box::new).map(FramedAssociation::Vmess),

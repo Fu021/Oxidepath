@@ -39,6 +39,8 @@ pub(super) struct Hostinfo {
     pub os_version: String,
     pub package: String,
     pub hostname: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub request_tags: Vec<String>,
     pub no_logs_no_support: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub machine: String,

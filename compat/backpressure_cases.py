@@ -118,11 +118,14 @@ def observe(server_binary, client_binary, only=None):
         stream_origin() as echo, udp_socket(timeout=0) as fallback,
     ):
         directory = Path(temporary)
+        authority = certificate_authority(directory)
         certificate, key = issue_certificate(
-            directory, certificate_authority(directory), "lab",
+            directory, authority, "lab",
             "subjectAltName=DNS:lab.test\nextendedKeyUsage=serverAuth\n",
         )
-        cases = transfer_protocols(certificate.read_text(), key.read_text(), fallback_port=fallback.getsockname()[1])
+        cases = transfer_protocols(
+            certificate.read_text(), key.read_text(), ca=authority[0].read_text(), fallback_port=fallback.getsockname()[1],
+        )
         if only:
             cases = {name: case for name, case in cases.items() if name in only}
         ports = available_ports(2 * len(cases) + 2)

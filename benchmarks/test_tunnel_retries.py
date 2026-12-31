@@ -26,6 +26,21 @@ class TunnelTests(unittest.TestCase):
                     self.assertEqual(server["rules"], ["MATCH,DIRECT"])
                     self.assertEqual(client["rules"], ["MATCH,node"])
 
+    def test_naive_relays_use_the_test_ca_and_matching_transport(self):
+        ca, cert, key = Mock(), Mock(), Mock()
+        ca.read_text.return_value = "test-root"
+        for setup in (bench.tunnel_config, inbound.relay_config):
+            for protocol in ("http", "https", "quic"):
+                with self.subTest(setup=setup.__name__, protocol=protocol):
+                    server, client, _, _ = setup("naive-" + protocol, ((ca, None), cert, key), {}, "127.0.0.1")
+                    node, listener = client["proxies"][0], server["listeners"][0]
+                    self.assertEqual(node["protocol"], protocol)
+                    self.assertEqual(node["sni"], "anytls.test")
+                    self.assertNotIn("skip-cert-verify", node)
+                    self.assertEqual(node["ca"], "test-root")
+                    self.assertEqual("certificate" in listener, protocol != "http")
+                    self.assertEqual(listener.get("network", ["tcp"]), ["udp" if protocol == "quic" else "tcp"])
+
     def test_rejected_source_must_be_active_on_the_same_line(self):
         peers = {("127.0.0.1", 4000)}
         hit = "[TCP] dial DIRECT 127.0.0.1:4000 --> 127.0.0.1:5000 error: reject loopback connection to: t"

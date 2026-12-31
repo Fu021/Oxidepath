@@ -39,6 +39,10 @@ def config_text(proxy, extra=None):
 
 # 固定版拒绝时错误信息中的特征片段。
 DIAGNOSTICS = {
+    "tag-without-prefix": "tags must start with 'tag:'",
+    "tag-empty": "tag names must not be empty",
+    "tag-digit": "tag names must start with a letter",
+    "tag-underscore": "tag names can only contain numbers, letters, or dashes",
     "state-dir-outside-home": "not subpath of home directory",
     "dns-missing-name": "missing Tailscale proxy name",
     "dns-short-missing-name": "missing Tailscale proxy name",
@@ -71,6 +75,15 @@ def exercise_tailscale_config(binary):
         "dns-short-missing-name": (node(), {"dns": {"enable": True, "nameserver": ["ts://"]}}),
         "dns-unknown-proxy": (node(), {"dns": {"enable": True, "nameserver": ["tailscale://absent"]}}),
     }
+    for label, tags in {
+        "tag-valid": ["tag:edge-1", "tag:Office", "tag:A-"],
+        "tag-duplicate": ["tag:edge", "tag:edge"],
+        "tag-none": [], "tag-null": None, "tag-scalar": "tag:edge",
+        "tag-without-prefix": ["edge"], "tag-upper-prefix": ["TAG:edge"], "tag-empty": ["tag:"],
+        "tag-digit": ["tag:3edge"], "tag-leading-hyphen": ["tag:-proxy"],
+        "tag-underscore": ["tag:edge", "tag:data_center"], "tag-non-ascii": ["tag:x汉"],
+    }.items():
+        cases[label] = (node(**{"advertise-tags": tags}), {})
     results = {}
     for label, (proxy, extra) in cases.items():
         results[f"tailscale-config-{label}"] = run.check_config(
@@ -467,7 +480,44 @@ def observe(binary):
                     time.sleep(2)
                     results[f"tailscale-{label}"] = {"first": first,
                                                      "again": http_connect(mixed, peer4, echo, timeout=12)}
+    results.update(observe_tags(binary))
     return results
+
+
+def observe_tags(binary):
+    """单独的策略允许 lab 申请两项标签。登录后核对控制面的标签与状态文件的原顺序。"""
+    import base64
+    from tls_fixtures import certificate_authority
+
+    tags = ["tag:office", "tag:edge"]
+    policy = {
+        "tagOwners": {tag: ["lab@"] for tag in tags},
+        "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+    }
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        authority = certificate_authority(directory)
+        with coordination(directory, authority, policy=policy) as (control, url, _, _):
+            home = directory / "tagged"
+            home.mkdir()
+            mixed, api, dns = available_ports(3)
+            config = proxy_config(mixed, api, dns, authority, **{"control-url": url, "advertise-tags": tags})
+            config["log-level"] = "info"
+            with service(binary, config, mixed, authority, directory=home):
+                wait_for_controller(api)
+                # 以独立命名空间内的空地址触发惰性启动，不需要额外的对端。
+                http_connect(mixed, "100.64.0.50", 80, timeout=1)
+                link = wait_for(lambda: re.search(rf"{re.escape(url)}/register/([^\s\"]+)",
+                                                    (home / "proxy.log").read_text()), 20, "tag login URL")
+                control.run("auth", "register", "--auth-id", link[1], "--user", "lab")
+                wait_for(lambda: any(n.get("online") for n in control.nodes() or []), 30, "tagged node")
+                stored = json.loads((home / "tailscale" / "tailscaled.state").read_text())
+                profile = base64.b64decode(stored["_current-profile"]).decode()
+                prefs = json.loads(base64.b64decode(stored[profile]))
+                return {
+                    "tailscale-advertise-tags": sorted(control.node("edge").get("tags", [])),
+                    "tailscale-advertise-tags-state": prefs.get("AdvertiseTags"),
+                }
 
 
 if __name__ == "__main__":

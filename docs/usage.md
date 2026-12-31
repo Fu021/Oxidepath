@@ -1275,6 +1275,50 @@ AnyTLS 使用 TLS 校验证书并用 `password` 认证。`sni` 默认取 `server
 
 `min-idle-session` 控制清理时保留的空闲会话数，优先保留较新建立的连接，不会提前建连。配置重载失败后仍可复用原连接。重载成功后，新请求使用新连接池，已建立的流可以继续传输。
 
+## 配置 Naive 入站
+
+```yaml
+listeners:
+  - name: naive-server
+    type: naive
+    listen: 127.0.0.1
+    port: 8443
+    network: [tcp, udp]
+    certificate: server.pem
+    private-key: server-key.pem
+    users:
+      - username: edge
+        password: replace-with-your-password
+rules:
+  - AND,((IN-TYPE,NAIVE),(IN-NAME,naive-server),(IN-USER,edge)),DIRECT
+  - MATCH,REJECT
+```
+
+`network` 默认只开 TCP。提供证书和私钥后，TCP 可协商 HTTP/2 或 HTTP/1.1，加入 `udp` 后还可通过 QUIC 接受 HTTP/3。只用 `[udp]` 时不监听 TCP。不配证书和私钥的 TCP 监听器使用明文 HTTP/1.1，凭据也会以可读形式传输，只建议用于本机测试。
+
+每次 CONNECT 都单独验证 `Proxy-Authorization`。至少要有一个用户，用户名不能重复、为空或包含冒号。密码可以包含冒号。客户端与服务端可为两个方向各自协商前八帧填充。可用 `IN-USER` 匹配登录用户，TCP 目标与 UoT 数据报沿用同一组入站规则。
+
+## 配置 Naive 出站
+
+```yaml
+proxies:
+  - name: naive-node
+    type: naive
+    server: 127.0.0.1
+    port: 8443
+    protocol: https
+    sni: proxy.example.org
+    username: edge
+    password: replace-with-your-password
+    udp: true
+    udp-over-tcp: true
+    udp-over-tcp-version: 2
+```
+
+`protocol` 可以是 `http`、`https`（默认）或 `quic`。后两者校验服务器证书，默认用 `server` 作为证书名称。示例要求证书对 `proxy.example.org` 有效。自建 CA 可在 `ca` 字段直接放入 PEM 证书内容替换内置根证书，不能填文件名。可用 `extra-headers` 加入以 CRLF 分隔的自定义请求头。
+
+只有 `udp` 与 `udp-over-tcp` 同时开启才对应用提供 UDP，UoT 可以走上述任一传输，省略版本或填 0、1 时使用 v1，填 2 时使用 v2。HTTP/2 和 HTTP/3 按节点复用连接。`insecure-concurrency` 默认为一个分区，同一分区可并发转发多条流。`idle-timeout` 和 `tunnel-timeout` 以秒为单位，后者到期后下一次拨号更换连接，已有流可继续使用原连接。
+
 ## 配置 TrustTunnel 入站
 
 ```yaml
@@ -1637,6 +1681,8 @@ rules:
 ```
 
 节点在首次拨号或首次 `tailscale://` 查询时启动。登录状态以 tsnet 的文件布局保存在 `state-dir`（默认为主目录下的 `tailscale`，须通过安全路径检查），其中 `tailscaled.state` 与 `tailscaled.log.conf` 权限为 `0600`，重启后沿用同一节点，无需再次提供 `auth-key`。未提供 `auth-key` 且尚未登录时，日志输出认证链接，在网页上完成认证后自动登录，无需重启。`hostname` 默认为可执行文件名，`ephemeral: true` 注册临时节点。
+
+要在交互登录时申请节点标签，可在节点下配置 `advertise-tags: [tag:office, tag:edge]`。每个标签以小写 `tag:` 开头，名称以英文字母开头，其余字符只允许英文字母、数字和连字符。实际授予哪些标签取决于控制面策略。本项目用于回归的 Headscale 0.29.8 在预授权密钥注册时只采用密钥上的标签，若同时传入非空 `advertise-tags` 会拒绝注册。
 
 目标可以是尾网 IP、MagicDNS 全名或短名，域名经尾网 DNS 解析；无法解析的名称立即失败。`accept-routes: true` 才使用其他节点通告的子网路由，每次启动都按当前配置决定。`exit-node` 可写对端的尾网 IP、节点名或 `auto:any`，该对端须通告出口节点。`exit-node-allow-lan-access` 与固定版一样不改变用户态转发。名称服务器 `tailscale://<节点名>` 或 `ts://<节点名>` 经同名出站回答 MagicDNS，尾网外名称转给控制面下发的解析器，没有解析器时返回 SERVFAIL。
 

@@ -40,6 +40,7 @@ pub(super) struct Login {
 pub(super) struct Prefs<'a> {
     pub control_url: &'a str,
     pub hostname: &'a str,
+    pub advertise_tags: &'a [String],
     pub route_all: bool,
     pub exit_node_ip: &'a str,
     pub exit_node_id: &'a str,
@@ -237,7 +238,7 @@ impl Store {
             "WantRunning": true,
             "LoggedOut": false,
             "ShieldsUp": false,
-            "AdvertiseTags": null,
+            "AdvertiseTags": (!prefs.advertise_tags.is_empty()).then_some(prefs.advertise_tags),
             "Hostname": prefs.hostname,
             "NotepadURLs": false,
             "AdvertiseRoutes": null,
@@ -316,6 +317,7 @@ mod tests {
         let prefs = Prefs {
             control_url: "https://control.example",
             hostname: "edge",
+            advertise_tags: &[],
             route_all: true,
             exit_node_ip: "",
             exit_node_id: "",

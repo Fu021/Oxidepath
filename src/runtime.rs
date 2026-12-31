@@ -1618,7 +1618,7 @@ async fn bind_defaults(
 }
 
 /// The addresses mihomo lists for a started listener: one socket per address,
-/// then the UDP sockets of Shadowsocks and TrustTunnel listeners.
+/// then the UDP sockets of Shadowsocks, TrustTunnel and Naive listeners.
 fn listening_addresses(protocol: Protocol, bound: &[(Binding, BoundInbound)]) -> Vec<String> {
     let text = |local: io::Result<SocketAddr>| local.map(|local| local.to_string());
     let mut addresses = Vec::new();
@@ -1629,7 +1629,10 @@ fn listening_addresses(protocol: Protocol, bound: &[(Binding, BoundInbound)]) ->
             BoundInbound::Tcp(tcp, datagram) => {
                 addresses.push(text(tcp.local_addr()).unwrap_or_else(|_| fallback.clone()));
                 if let Some(datagram) = datagram
-                    && matches!(protocol, Protocol::Shadowsocks | Protocol::TrustTunnel)
+                    && matches!(
+                        protocol,
+                        Protocol::Shadowsocks | Protocol::TrustTunnel | Protocol::Naive
+                    )
                 {
                     udp.push(text(datagram.local_addr()).unwrap_or(fallback));
                 }

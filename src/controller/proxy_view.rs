@@ -123,6 +123,7 @@ impl Proxies {
                 | Entry::Sudoku(_)
                 | Entry::Trojan(_)
                 | Entry::TrustTunnel(_) => view.uot = true,
+                Entry::Naive(proxy) => view.uot = proxy.uot.is_some(),
                 Entry::Shadowsocks(proxy) => view.uot = proxy.uot.is_some(),
                 _ => {}
             }

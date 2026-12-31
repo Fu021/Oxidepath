@@ -302,9 +302,12 @@ def tunnel_options(protocol, credentials):
     if protocol == "ss-none":
         inbound, outbound = tunnel_options("ss", credentials)
         return inbound | {"cipher": "none"}, outbound | {"cipher": "none"}
-    _, certificate, private_key = credentials
+    authority, certificate, private_key = credentials
     if protocol not in DEFAULT_PROTOCOLS:
-        return transfer_protocols(certificate.read_text(), private_key.read_text())[protocol]
+        inbound, outbound = transfer_protocols(certificate.read_text(), private_key.read_text())[protocol]
+        if protocol.startswith("naive-"):
+            outbound = outbound | {"sni": "anytls.test", "ca": authority[0].read_text()}
+        return inbound, outbound
     server = {"type": protocol, "certificate": certificate.read_text(), "private-key": private_key.read_text()} | {
         "direct": {},
         "anytls": {"users": {"u": "p"}},

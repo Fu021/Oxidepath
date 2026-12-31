@@ -6,9 +6,10 @@ use futures_util::future::BoxFuture;
 
 use super::{
     AnyTlsAssociation, EasyTierAssociation, Entry, GostRelayAssociation, IpAssociation,
-    MieruAssociation, MuxAssociation, ShadowQuicAssociation, ShadowsocksAssociation,
-    SsrAssociation, SudokuAssociation, TrojanAssociation, TrustTunnelAssociation, TuicAssociation,
-    VlessAssociation, VmessAssociation, WireGuardAssociation,
+    MieruAssociation, MuxAssociation, NaiveAssociation, ShadowQuicAssociation,
+    ShadowsocksAssociation, SsrAssociation, SudokuAssociation, TrojanAssociation,
+    TrustTunnelAssociation, TuicAssociation, VlessAssociation, VmessAssociation,
+    WireGuardAssociation,
 };
 use crate::{
     config::Config,
@@ -30,6 +31,7 @@ pub(crate) enum PacketTransport {
     GostRelay(Box<GostRelayAssociation>),
     Ip(Box<IpAssociation>),
     ShadowQuic(Box<ShadowQuicAssociation>),
+    Naive(Box<NaiveAssociation>),
     TrustTunnel(Box<TrustTunnelAssociation>),
     Tuic(Box<TuicAssociation>),
     Vless(Box<VlessAssociation>),
@@ -132,6 +134,9 @@ impl PacketTransport {
             Entry::Sudoku(proxy) => {
                 Self::Sudoku(Box::new(Box::pin(proxy.associate(config, routed)).await?))
             }
+            Entry::Naive(proxy) => Self::Naive(Box::new(
+                Box::pin(proxy.associate(address, config, routed)).await?,
+            )),
             Entry::TrustTunnel(proxy) => {
                 Self::TrustTunnel(Box::new(Box::pin(proxy.associate(config, routed)).await?))
             }
@@ -160,6 +165,7 @@ impl PacketTransport {
             Self::Ip(proxy) => proxy.send(address, packet).await,
             Self::ShadowQuic(proxy) => proxy.send(address, packet).await,
             Self::Sudoku(proxy) => proxy.send(address, packet).await,
+            Self::Naive(proxy) => proxy.send(address, packet).await,
             Self::TrustTunnel(proxy) => proxy.send(address, packet).await,
             Self::Tuic(proxy) => proxy.send(address, packet).await,
             Self::Vless(proxy) => proxy.send(address, packet).await,
@@ -184,6 +190,7 @@ impl PacketTransport {
             Self::Ip(proxy) => proxy.receive().await,
             Self::ShadowQuic(proxy) => proxy.receive().await,
             Self::Sudoku(proxy) => proxy.receive().await,
+            Self::Naive(proxy) => proxy.receive().await,
             Self::TrustTunnel(proxy) => proxy.receive().await,
             Self::Tuic(proxy) => proxy.receive().await,
             Self::Vless(proxy) => proxy.receive().await,

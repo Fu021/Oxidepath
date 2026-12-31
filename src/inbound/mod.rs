@@ -36,6 +36,7 @@ mod jls;
 pub(crate) mod legacy;
 pub(crate) mod mieru;
 mod mux;
+mod naive;
 pub(crate) mod named;
 pub(crate) mod quic;
 mod reality;
@@ -91,6 +92,7 @@ pub enum Protocol {
     Tuic,
     ShadowQuic,
     TrustTunnel,
+    Naive,
     Sudoku,
     Mieru,
     Redir,
@@ -110,9 +112,9 @@ impl Protocol {
         matches!(self, Self::Hysteria2 | Self::Tuic | Self::ShadowQuic)
     }
 
-    /// TrustTunnel can serve HTTP/2 and HTTP/3 on the same port.
+    /// TrustTunnel and Naive can serve HTTP/2 and HTTP/3 on the same port.
     pub(crate) fn uses_quic_udp(self) -> bool {
-        self.is_quic() || self == Self::TrustTunnel
+        self.is_quic() || matches!(self, Self::TrustTunnel | Self::Naive)
     }
 
     /// The type name and suffix mihomo logs when a named listener starts,
@@ -133,6 +135,7 @@ impl Protocol {
             Self::Tuic => ("Tuic", "proxy"),
             Self::ShadowQuic => ("ShadowQuic", "proxy"),
             Self::TrustTunnel => ("TrustTunnel", "proxy"),
+            Self::Naive => ("Naive", "proxy"),
             Self::Sudoku => ("Sudoku", "inbound"),
             Self::Mieru => ("Mieru", "proxy"),
             Self::Redir => ("Redir", "proxy"),
@@ -157,6 +160,7 @@ impl Protocol {
             Self::Tuic => "DEFAULT-TUIC",
             Self::ShadowQuic => "DEFAULT-SHADOWQUIC",
             Self::TrustTunnel => "DEFAULT-TRUSTTUNNEL",
+            Self::Naive => "DEFAULT-NAIVE",
             Self::Sudoku => "DEFAULT-SUDOKU",
             Self::Mieru => "DEFAULT-MIERU",
             Self::Redir => "DEFAULT-REDIR",

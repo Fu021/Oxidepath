@@ -35,7 +35,7 @@ const CLIENT_FRAME: u32 = 16 << 10;
 const CLIENT_HEADERS: u32 = 10 << 20;
 
 const SERVER_WINDOW: u32 = 1 << 20;
-const SERVER_FRAME: u32 = 1 << 20;
+pub(crate) const SERVER_FRAME: u32 = 1 << 20;
 /// 1 MiB，另加 Go 为十个字段预留的开销。
 const SERVER_HEADERS: u32 = (1 << 20) + 320;
 const SERVER_STREAMS: u32 = 250;
@@ -275,7 +275,15 @@ pub(crate) async fn accept_with_frame<Io: AsyncRead + AsyncWrite + Unpin>(
     stream: Io,
     frame: u32,
 ) -> Result<Server<Io>, h2::Error> {
-    const IDLE: Duration = Duration::from_secs(30);
+    accept_with_limits(stream, frame, SERVER_HEADERS, Duration::from_secs(30)).await
+}
+
+pub(crate) async fn accept_with_limits<Io: AsyncRead + AsyncWrite + Unpin>(
+    stream: Io,
+    frame: u32,
+    headers: u32,
+    idle: Duration,
+) -> Result<Server<Io>, h2::Error> {
     let mut stream = Frames::new(stream);
     stream.linger = true;
     stream.greeting = Some(Greeting::new());
@@ -290,7 +298,7 @@ pub(crate) async fn accept_with_frame<Io: AsyncRead + AsyncWrite + Unpin>(
         .initial_window_size(SERVER_WINDOW)
         .initial_connection_window_size(SERVER_WINDOW)
         .max_frame_size(frame)
-        .max_header_list_size(SERVER_HEADERS)
+        .max_header_list_size(headers)
         // Go 立即忘记已结束的流，对迟到的 DATA 以 STREAM_CLOSED 重置，且不限次数。
         .max_concurrent_reset_streams(0)
         .max_local_error_reset_streams(None)
@@ -298,7 +306,7 @@ pub(crate) async fn accept_with_frame<Io: AsyncRead + AsyncWrite + Unpin>(
         .await?;
     Ok(Server {
         connection,
-        idle: Some(Idle::new(IDLE)),
+        idle: Some(Idle::new(idle)),
     })
 }
 

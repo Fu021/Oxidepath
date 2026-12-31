@@ -25,6 +25,7 @@ mod openvpn;
 mod packet;
 mod provider;
 pub(crate) use provider::subscription_info_json;
+mod naive;
 mod reality;
 mod restls;
 mod scalar;
@@ -99,6 +100,8 @@ use masque::{Masque, MasqueOptions};
 pub(crate) use mieru::Association as MieruAssociation;
 use mieru::{Mieru, MieruOptions};
 pub(crate) use mux::Association as MuxAssociation;
+pub(crate) use naive::Association as NaiveAssociation;
+use naive::{Naive, NaiveOptions};
 use openvpn::{OpenVpn, OpenVpnOptions};
 pub(crate) use provider::{ProxyProvider, RawProvider};
 pub(crate) use shadowquic::{
@@ -188,6 +191,8 @@ enum RawAdapter {
     ShadowQuic(ShadowQuicOptions),
     Mieru(MieruOptions),
     Sudoku(SudokuOptions),
+    #[serde(rename = "naive")]
+    Naive(NaiveOptions),
     #[serde(rename = "trusttunnel")]
     TrustTunnel(TrustTunnelOptions),
     Vless(VlessOptions),
@@ -248,6 +253,7 @@ pub(crate) enum Entry {
     ShadowQuic(Box<ShadowQuic>),
     Mieru(Box<Mieru>),
     Sudoku(Arc<Sudoku>),
+    Naive(Box<Naive>),
     TrustTunnel(TrustTunnel),
     Vless(Vless),
     Vmess(Box<Vmess>),
@@ -276,6 +282,7 @@ impl Entry {
             | Self::Snell(_)
             | Self::Sudoku(_)
             | Self::Trojan(_)
+            | Self::Naive(_)
             | Self::TrustTunnel(_)
             | Self::Tuic(_)
             | Self::Vmess(_) => true,
@@ -303,6 +310,7 @@ impl Entry {
             Self::Ssh(proxy) => &proxy.name,
             Self::Mieru(proxy) => &proxy.name,
             Self::Sudoku(proxy) => &proxy.name,
+            Self::Naive(proxy) => &proxy.name,
             Self::TrustTunnel(proxy) => &proxy.name,
             Self::Vless(proxy) => &proxy.name,
             Self::Vmess(proxy) => &proxy.name,
@@ -335,6 +343,7 @@ impl Entry {
             Self::Ssh(_) => "Ssh",
             Self::Mieru(_) => "Mieru",
             Self::Sudoku(_) => "Sudoku",
+            Self::Naive(_) => "Naive",
             Self::TrustTunnel(_) => "TrustTunnel",
             Self::Vless(_) => "Vless",
             Self::Vmess(_) => "Vmess",
@@ -365,6 +374,7 @@ impl Entry {
             Self::Ssh(_) => false,
             Self::Mieru(proxy) => proxy.udp,
             Self::Sudoku(_) => true,
+            Self::Naive(proxy) => proxy.udp,
             Self::TrustTunnel(proxy) => proxy.udp,
             Self::Vless(proxy) => proxy.udp,
             Self::Vmess(proxy) => proxy.udp,
@@ -397,6 +407,7 @@ impl Entry {
             Self::Ssh(proxy) => &proxy.server,
             Self::Mieru(proxy) => &proxy.server,
             Self::Sudoku(proxy) => &proxy.server,
+            Self::Naive(proxy) => &proxy.server,
             Self::TrustTunnel(proxy) => &proxy.server,
             Self::Vless(proxy) => &proxy.server,
             Self::Vmess(proxy) => &proxy.server,
@@ -425,6 +436,7 @@ impl Entry {
             Self::Ssh(proxy) => &proxy.dialer_proxy,
             Self::Mieru(proxy) => &proxy.dialer_proxy,
             Self::Sudoku(proxy) => &proxy.dialer_proxy,
+            Self::Naive(proxy) => &proxy.dialer_proxy,
             Self::TrustTunnel(proxy) => &proxy.dialer_proxy,
             Self::Vmess(proxy) => &proxy.dialer_proxy,
             Self::WireGuard(proxy) => &proxy.dialer_proxy,
@@ -477,6 +489,7 @@ impl Entry {
             Self::Ssh(node) => Some(&node.dialing),
             Self::Mieru(node) => Some(&node.dialing),
             Self::Sudoku(node) => Some(&node.dialing),
+            Self::Naive(node) => Some(&node.dialing),
             Self::TrustTunnel(node) => Some(&node.dialing),
             Self::Tuic(node) => Some(&node.dialing),
             Self::Hysteria2(node) => Some(node.dialing()),
@@ -510,6 +523,7 @@ impl Entry {
             Self::Ssh(proxy) => &proxy.id,
             Self::Mieru(proxy) => &proxy.id,
             Self::Sudoku(proxy) => &proxy.id,
+            Self::Naive(proxy) => &proxy.id,
             Self::TrustTunnel(proxy) => &proxy.id,
             Self::Vless(proxy) => &proxy.id,
             Self::Vmess(proxy) => &proxy.id,
@@ -542,6 +556,7 @@ impl Entry {
             Self::Ssh(proxy) => &proxy.health,
             Self::Mieru(proxy) => &proxy.health,
             Self::Sudoku(proxy) => &proxy.health,
+            Self::Naive(proxy) => &proxy.health,
             Self::TrustTunnel(proxy) => &proxy.health,
             Self::Vless(proxy) => &proxy.health,
             Self::Vmess(proxy) => &proxy.health,
@@ -597,6 +612,7 @@ impl Entry {
             RawAdapter::Ssh(options) => Self::Ssh(Ssh::new(options, directory)?),
             RawAdapter::Mieru(options) => Self::Mieru(Box::new(Mieru::new(options)?)),
             RawAdapter::Sudoku(options) => Self::Sudoku(Arc::new(Sudoku::new(options)?)),
+            RawAdapter::Naive(options) => Self::Naive(Box::new(Naive::new(options)?)),
             RawAdapter::TrustTunnel(options) => {
                 Self::TrustTunnel(TrustTunnel::new(options, directory)?)
             }

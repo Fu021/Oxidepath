@@ -130,6 +130,11 @@ pub(super) async fn status(
 }
 
 pub(super) async fn read_response(receive: &mut quinn::RecvStream) -> io::Result<u16> {
+    let block = read_response_block(receive).await?;
+    decode_status(&block).ok_or_else(|| invalid("missing HTTP/3 status"))
+}
+
+pub(super) async fn read_response_block(receive: &mut quinn::RecvStream) -> io::Result<Vec<u8>> {
     while let Some(kind) = read_varint(receive).await? {
         let length = read_varint(receive)
             .await?
@@ -143,7 +148,7 @@ pub(super) async fn read_response(receive: &mut quinn::RecvStream) -> io::Result
             .await
             .map_err(io::Error::other)?;
         if kind == FRAME_HEADERS {
-            return decode_status(&block).ok_or_else(|| invalid("missing HTTP/3 status"));
+            return Ok(block);
         }
     }
     Err(io::ErrorKind::UnexpectedEof.into())

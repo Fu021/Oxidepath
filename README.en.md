@@ -65,7 +65,7 @@ Across 48 tests covering 12 protocols, the geometric mean of Oxidepath's through
 | Area | Supported |
 | --- | --- |
 | **Common protocols** (outbound and inbound) | Shadowsocks, VMess, VLESS, Trojan, AnyTLS, Hysteria2, TUIC, Snell, SOCKS5, HTTP |
-| **More protocols** (outbound and inbound) | TrustTunnel, ShadowQUIC, Sudoku, Mieru |
+| **More protocols** (outbound and inbound) | TrustTunnel, ShadowQUIC, Sudoku, Mieru, [Naive](docs/usage.md#配置-naive-入站) |
 | **Outbound only** | ShadowsocksR, Hysteria v1, WireGuard (including AmneziaWG), OpenVPN, MASQUE, SSH, GOST Relay, EasyTier, ZeroTier, Tailscale |
 | **Transports and camouflage** | TLS, REALITY, Vision, ECH, WebSocket, gRPC, XHTTP, ShadowTLS, ResTLS, JLS, and multiplexing. Available combinations depend on the protocol |
 | **System integration** | TUN, transparent proxying (REDIRECT and TPROXY), and port forwarding, depending on the platform |
@@ -76,7 +76,7 @@ Across 48 tests covering 12 protocols, the geometric mean of Oxidepath's through
 Main limitations today:
 
 - TUN is supported on Linux, Windows, macOS, and Android, while FreeBSD has no TUN support. TPROXY requires Linux or Android. See the [platform notes](docs/usage.md#其他平台的系统接入) for permissions and limitations.
-- Naive, Sudoku v2 forwarding, Tailscale `advertise-tags`, and the standalone `yq` command are not yet supported. Some less common protocol options and transport combinations are not covered yet.
+- Naive and Tailscale `advertise-tags` require a build from current source. The alpha.14 binaries predate these features. Sudoku v2 forwarding and the standalone `yq` command are not yet supported. Some less common protocol options and transport combinations are not covered yet.
 
 The [compatibility matrix](compat/README.md) lists tested combinations and remaining differences for each protocol. The [usage guide](docs/usage.md) shows how to configure them. Both are in Chinese.
 

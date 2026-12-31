@@ -44,6 +44,7 @@ fn serve_named<'a>(
         Server::Vmess(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
         Server::AnyTls(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
         Server::TrustTunnel(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
+        Server::Naive(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
         Server::Sudoku(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
         Server::Mieru(server) => Box::pin(server.serve(stream, peer, snapshot, manager)),
         Server::Hysteria2Realm(server) => Box::pin(server.serve(stream, peer.source.ip())),

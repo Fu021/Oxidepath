@@ -42,7 +42,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `listener/tuic/`、`transport/tuic/` | `inbound/tuic.rs`、`tunnel/tuic/`，与 Hysteria2 共用 `inbound/quic.rs` |
 | `adapter/outbound/shadowquic.go`、`listener/shadowquic/`、`transport/shadowquic/` | `outbound/shadowquic.rs` 和 `inbound/shadowquic.rs` 通过 `quinn-jls` 建立认证连接，共用 `tunnel/shadowquic.rs` 的请求帧和 UDP 上下文。`vendor/quinn-proto-jls/` 的 `TransportConfig::shadowquic` 开关控制双向 Initial 填充、QUIC 固定位、突发发送、握手重传、往返时间采样和路径 MTU 探测间隔，默认关闭。开启时两端都不协商随机化固定位，避免有效短包进入回退路径。分包的 ClientHello 在认证完成前由 `connection/jls.rs` 按连接、来源 IP 和监听器限制缓存，成功后释放，认证失败时按原顺序回退。`tunnel/shadowquic/` 负责带宽协商和按连接切换拥塞控制器，和 Hysteria2 共用 `tunnel/brutal.rs` 的丢包补偿算法。`inbound/shadowquic/fallback.rs` 通过内部 UDP 会话转发版本探测和认证失败的流量 |
 | `listener/sing_hysteria2/` | `inbound/hysteria2.rs`、`inbound/hysteria2/masquerade.rs`、`tunnel/hysteria2/server.rs` |
-| quic-go 的 HTTP/3 服务端 | `tunnel/http3.rs` 逐流解析帧并写出应答，Hysteria2 与 TrustTunnel 入站共用，错误码和关闭原因与 quic-go 相同。`tunnel/http3/qpack.rs` 只使用静态表，`tunnel/http3/headers.rs` 按 Go 的规则检查请求首部。Huffman 编解码在 `tunnel/huffman.rs`，与 HPACK 共用 |
+| quic-go 的 HTTP/3 服务端 | `tunnel/http3.rs` 逐流解析帧并写出应答，Hysteria2、Naive 与 TrustTunnel 入站共用，错误码和关闭原因与 quic-go 相同。`tunnel/http3/qpack.rs` 只使用静态表，`tunnel/http3/headers.rs` 按 Go 的规则检查请求首部。Huffman 编解码在 `tunnel/huffman.rs`，与 HPACK 共用 |
 | `listener/hysteria2_realm/` | `inbound/hysteria2_realm.rs`、`inbound/hysteria2_realm/sessions.rs` |
 | `transport/mekya/` | `outbound/vmess/mekya.rs` 轮询、合并请求并读取响应。`inbound/vmess/mekya.rs` 按 HTTP 会话标识分流。两端共用 `tunnel/mekya.rs` 的包长编码及 `tunnel/mkcp/` 的可靠传输。 |
 | `transport/kcptun/` | `tunnel/kcptun/` 负责 KCP 会话、数据报加解密、纠删码、Snappy 压缩与 smux 子流。出站通过 `outbound/shadowsocks.rs` 选择 UDP 拨号路径，入站由 `inbound/shadowsocks.rs` 将子流交给 Shadowsocks 处理。 |
@@ -63,6 +63,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `adapter/outbound/singmux.go`、`listener/inbound/mux.go` | `outbound/mux.rs` 管理复用会话和出站子流，`inbound/mux.rs` 解析入站子流并分发 TCP 与 UDP。两端共用 `outbound/mux/` 的填充和 smux v1 传输适配，等待读取时驱动底层缓冲区刷新。`outbound/mux/brutal.rs` 处理带宽交换子流和 TCP 套接字选项，协商参数与 QUIC 拥塞控制相互独立。 |
 | `adapter/outbound/sudoku.go`、`listener/sudoku/`、`transport/sudoku/` | `outbound/sudoku.rs`、`inbound/sudoku.rs` 共用 `tunnel/sudoku/`。进程内复用与密钥无关的唯一题面，各表按密钥排列并按配置生成线缆字节。`tunnel/sudoku/mux.rs` 负责 KIP 复用帧和每条流的读写状态，出站维护共享会话，入站逐流分派目标。`tunnel/sudoku/websocket.rs` 将同一套握手消息放入 HTTP 升级请求与响应，升级后使用通用 WebSocket 字节流。`tunnel/sudoku/split/` 处理 HTTP 会话令牌、串行上传与分块下行。监听器按会话维护序号和下行读端，出站为每次请求沿用节点的拨号链 |
 | `adapter/outbound/mieru.go`、`listener/mieru/`、mieru 协议库 | `outbound/mieru.rs`、`inbound/mieru.rs`，共用 `tunnel/mieru/`（流量模式、密钥与元数据、TCP 流和 UDP 可靠传输底层），入站在底层 TCP 读写处记录活动并回收空闲连接，出站 UDP 可复用 `outbound/socks5.rs` 的关联与逐跳计量 |
+| `listener/naive/`、`adapter/outbound/naive.go` | `inbound/naive.rs` 负责逐请求认证和入站分流，`outbound/naive.rs` 管理服务器身份验证、CONNECT 和复用连接。`tunnel/naive.rs` 处理帧填充，数据报共用 `tunnel/uot.rs`。 |
 | `listener/trusttunnel/`、`transport/trusttunnel/` | `inbound/trusttunnel.rs`（HTTP/3 经 `inbound/quic.rs` 与 `tunnel/http3.rs`）、`outbound/trusttunnel.rs`，共用 `tunnel/trusttunnel.rs` |
 | `listener/redir/`、`listener/tproxy/` | `inbound/transparent.rs`；`tproxy_iptables.go` 的自动规则对应 `iptables.rs`，按相同顺序调用 `ip`、`sysctl` 和 `iptables` |
 | `listener/sing_tun/` | `inbound/tun.rs` |

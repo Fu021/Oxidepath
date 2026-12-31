@@ -12,8 +12,8 @@ use tokio_rustls::TlsAcceptor;
 use super::{
     Binding, Protocol,
     access::Credentials,
-    anytls, hysteria2, hysteria2_realm, mieru, shadowquic, shadowsocks, snell, sudoku, tls, trojan,
-    trusttunnel, tuic,
+    anytls, hysteria2, hysteria2_realm, mieru, naive, shadowquic, shadowsocks, snell, sudoku, tls,
+    trojan, trusttunnel, tuic,
     tunnel::{self, Tunnel},
     vless, vmess,
 };
@@ -43,6 +43,7 @@ enum Kind {
     ShadowQuic,
     #[serde(rename = "trusttunnel")]
     TrustTunnel,
+    Naive,
     Sudoku,
     Mieru,
     Tunnel,
@@ -253,6 +254,7 @@ pub(super) enum Server {
     Tuic(Box<tuic::Server>),
     ShadowQuic(Box<shadowquic::Server>),
     TrustTunnel(Box<trusttunnel::Server>),
+    Naive(Box<naive::Server>),
     Sudoku(Box<sudoku::Server>),
     Mieru(Box<mieru::Server>),
 }
@@ -344,6 +346,7 @@ impl NamedListener {
             Kind::Tuic => Protocol::Tuic,
             Kind::ShadowQuic => Protocol::ShadowQuic,
             Kind::TrustTunnel => Protocol::TrustTunnel,
+            Kind::Naive => Protocol::Naive,
             Kind::Sudoku => Protocol::Sudoku,
             Kind::Mieru => Protocol::Mieru,
             Kind::Tunnel => return Self::parse_tunnel(raw, address, ports),
@@ -487,7 +490,7 @@ impl NamedListener {
             tls_options.client_auth_type = "";
             tls_options.client_auth_cert = "";
         }
-        let mut trusttunnel_udp = false;
+        let mut http3_udp = false;
         let mut udp_only = false;
         let jls_options = raw.jls_config.filter(|options| options.enable);
         let supports_wrapper = matches!(
@@ -798,6 +801,42 @@ impl NamedListener {
                 server.map(|server| Server::Hysteria2(Box::new(server))),
                 None,
             )
+        } else if protocol == Protocol::Naive {
+            let Some(Users::List(list)) = raw.users else {
+                return Err("naive: users must be a list".into());
+            };
+            let mut users = BTreeMap::new();
+            for user in list {
+                let User::Password {
+                    username: Some(name),
+                    password,
+                } = user
+                else {
+                    return Err("naive: username and password required".into());
+                };
+                if users.insert(name.clone(), password).is_some() {
+                    return Err(format!("naive: duplicate username {name:?}"));
+                }
+            }
+            let options = naive::Options {
+                users,
+                networks: raw.network.unwrap_or_default(),
+                congestion: raw.congestion_controller.unwrap_or_default(),
+                cwnd: raw.cwnd.unwrap_or_default(),
+                profile: raw.bbr_profile.unwrap_or_default(),
+            };
+            let server = match naive::Server::new(options, directory, tls_options) {
+                Ok(server) => {
+                    http3_udp = server.quic.is_some();
+                    Some(Server::Naive(Box::new(server)))
+                }
+                Err(error) => {
+                    start_error.get_or_insert_with(|| error.to_string());
+                    ports.clear();
+                    None
+                }
+            };
+            (None, server, None)
         } else if protocol == Protocol::TrustTunnel {
             let users = match raw.users {
                 Some(Users::List(list)) => list
@@ -828,7 +867,7 @@ impl NamedListener {
                 };
                 (has("tcp"), has("udp"))
             };
-            trusttunnel_udp = udp;
+            http3_udp = udp;
             let congestion = crate::tunnel::tuic::congestion_controller(
                 raw.congestion_controller.as_deref().unwrap_or_default(),
                 raw.cwnd.unwrap_or_default(),
@@ -1188,7 +1227,7 @@ impl NamedListener {
                 .collect(),
             protocol,
             udp: protocol.is_quic()
-                || trusttunnel_udp
+                || http3_udp
                 || udp_only
                 || protocol.supports_udp() && raw.udp.unwrap_or(default_udp),
             tunnels: Vec::new(),
@@ -1300,6 +1339,7 @@ impl NamedListener {
             address,
             protocol: self.protocol,
             tcp: !matches!(&self.server, Some(Server::TrustTunnel(server)) if !server.tcp)
+                && !matches!(&self.server, Some(Server::Naive(server)) if !server.tcp)
                 && !matches!(&self.server, Some(Server::Shadowsocks(server)) if server.kcptun.is_some())
                 && !matches!(&self.server, Some(Server::Mieru(server)) if server.udp)
                 && !matches!(&self.server, Some(Server::Vmess(server)) if server.mkcp.is_some()),
@@ -1310,6 +1350,7 @@ impl NamedListener {
                 Some(Server::Vmess(server)) => server.mkcp.as_ref().map(|cfg| cfg.revision()),
                 Some(Server::Hysteria2(server)) => Some(server.revision),
                 Some(Server::Tuic(server)) => Some(server.revision),
+                Some(Server::Naive(server)) => Some(server.revision),
                 Some(Server::ShadowQuic(server)) => Some(server.revision),
                 _ => None,
             },

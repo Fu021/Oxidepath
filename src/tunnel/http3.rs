@@ -34,6 +34,29 @@ use super::{
 pub(crate) use headers::Head;
 use headers::Refusal;
 
+/// 静态 QPACK，应答必须只有一个 :status，且伪字段先于普通头。
+pub(crate) fn response_head(block: &[u8]) -> io::Result<(StatusCode, HeaderMap)> {
+    let bad = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid HTTP/3 response headers",
+        )
+    };
+    let mut decoder = qpack::Decoder::new(block).map_err(|_| bad())?;
+    let mut status = None;
+    let mut headers = HeaderMap::new();
+    while let Some((name, value)) = decoder.next().map_err(|_| bad())? {
+        if name.as_ref() == b":status" && status.is_none() && headers.is_empty() {
+            status = Some(StatusCode::from_bytes(&value).map_err(|_| bad())?);
+        } else {
+            let name = header::HeaderName::from_lowercase(&name).map_err(|_| bad())?;
+            let value = HeaderValue::from_bytes(&value).map_err(|_| bad())?;
+            headers.try_append(name, value).map_err(|_| bad())?;
+        }
+    }
+    Ok((status.ok_or_else(bad)?, headers))
+}
+
 pub(crate) const NO_ERROR: u32 = 0x100;
 const STREAM_CREATION_ERROR: u32 = 0x103;
 const CLOSED_CRITICAL_STREAM: u32 = 0x104;
@@ -58,6 +81,7 @@ const CONTROL: [u8; 10] = [0x00, 0x04, 0x07, 0x06, 0x80, 0x10, 0x00, 0x00, 0x08,
 pub(crate) struct Connection {
     quic: quinn::Connection,
     _control: SendStream,
+    max_headers: usize,
     control: AtomicBool,
     encoder: AtomicBool,
     decoder: AtomicBool,
@@ -65,11 +89,21 @@ pub(crate) struct Connection {
 
 impl Connection {
     pub(crate) async fn start(quic: quinn::Connection) -> io::Result<Self> {
+        Self::start_with_limit(quic, headers::LIMIT).await
+    }
+
+    pub(crate) async fn start_with_limit(
+        quic: quinn::Connection,
+        max_headers: usize,
+    ) -> io::Result<Self> {
         let mut control = quic.open_uni().await?;
-        control.write_all(&CONTROL).await?;
+        let mut settings = CONTROL;
+        settings[4..8].copy_from_slice(&(0x80000000 | max_headers as u32).to_be_bytes());
+        control.write_all(&settings).await?;
         Ok(Self {
             quic,
             _control: control,
+            max_headers,
             control: AtomicBool::new(false),
             encoder: AtomicBool::new(false),
             decoder: AtomicBool::new(false),
@@ -144,14 +178,14 @@ impl Connection {
             }
             Err(_) => return refuse(send, reader, REQUEST_INCOMPLETE),
         };
-        let head = if length > headers::LIMIT as u64 {
+        let head = if length > self.max_headers as u64 {
             Err(Refusal::TooLarge)
         } else {
             let mut block = vec![0; length as usize];
             if reader.read_exact(&mut block).await.is_err() {
                 return refuse(send, reader, REQUEST_INCOMPLETE);
             }
-            headers::request(&block)
+            headers::request(&block, self.max_headers)
         };
         let head = match head {
             Ok(head) => head,

@@ -139,6 +139,7 @@ const INBOUND_TYPES: &[&str] = &[
     "MIERU",
     "SUDOKU",
     "TRUSTTUNNEL",
+    "NAIVE",
     "SHADOWQUIC",
     "INNER",
 ];

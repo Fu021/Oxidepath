@@ -36,13 +36,13 @@ struct Pseudo {
     protocol: Vec<u8>,
 }
 
-pub(super) fn request(block: &[u8]) -> Result<Head, Refusal> {
+pub(super) fn request(block: &[u8], limit: usize) -> Result<Head, Refusal> {
     let mut pseudo = Pseudo::default();
     let mut headers = HeaderMap::new();
     let mut length: Option<Vec<u8>> = None;
     let mut cookies: Vec<u8> = Vec::new();
     let mut regular = false;
-    fields(block, |name, value| {
+    fields(block, limit, |name, value| {
         if name.starts_with(b":") {
             let slot = match name {
                 b":method" => &mut pseudo.method,
@@ -110,7 +110,7 @@ pub(super) fn request(block: &[u8]) -> Result<Head, Refusal> {
 
 /// 校验尾部字段，内容本身没有用处。
 pub(super) fn trailers(block: &[u8]) -> Result<(), Refusal> {
-    fields(block, |name, value| {
+    fields(block, LIMIT, |name, value| {
         if name.starts_with(b":") {
             return Err(Refusal::Message);
         }
@@ -146,10 +146,10 @@ pub(super) fn trailers(block: &[u8]) -> Result<(), Refusal> {
 
 fn fields(
     block: &[u8],
+    mut left: usize,
     mut accept: impl FnMut(&[u8], &[u8]) -> Result<(), Refusal>,
 ) -> Result<(), Refusal> {
     let mut decoder = Decoder::new(block).map_err(|_| Refusal::Encoding)?;
-    let mut left = LIMIT;
     while let Some((name, value)) = decoder.next().map_err(|_| Refusal::Encoding)? {
         left = left
             .checked_sub(name.len() + value.len() + 32)

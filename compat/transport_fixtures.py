@@ -94,10 +94,17 @@ def shadowquic_pair(fallback_port=9):
     )
 
 
-def transfer_protocols(certificate, key, *, fallback_port=9):
+def transfer_protocols(certificate, key, *, ca="", fallback_port=9):
     """背压和吞吐测试额外比较 QUIC 拥塞控制和 XHTTP 收发模式。"""
     result = protocols(certificate, key)
     result["shadowquic"] = shadowquic_pair(fallback_port)
+    user = {"username": "u", "password": PASSWORD}
+    for protocol in ("http", "https", "quic"):
+        tls = {} if protocol == "http" else {"certificate": certificate, "private-key": key}
+        result["naive-" + protocol] = (
+            {"type": "naive", "users": [user], "network": ["udp" if protocol == "quic" else "tcp"], **tls},
+            {"type": "naive", "protocol": protocol, "ca": ca, "sni": "lab.test", **user},
+        )
     inbound, outbound = result["vless-xhttp"]
     for mode in ("stream-up", "stream-one"):
         result[f"vless-xhttp-{mode}"] = (

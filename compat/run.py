@@ -196,6 +196,7 @@ from node_failure_cases import exercise_dial_attempts, exercise_node_failures, e
 from sudoku_cases import exercise_sudoku, exercise_sudoku_mux, exercise_sudoku_sing
 from sudoku_split_cases import exercise_sudoku_http
 from sudoku_ws_cases import exercise_sudoku_websocket
+from naive_cases import exercise_naive, exercise_naive_client, exercise_naive_config, exercise_naive_wire
 from trusttunnel_cases import exercise_trusttunnel
 from trusttunnel_inbound_cases import exercise_trusttunnel_inbound
 from trusttunnel_wire_cases import exercise_trusttunnel_wire
@@ -1350,6 +1351,10 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(steady(exercise_hysteria2_hop, binary, reference, running_service, check_config, socks_address,
     ))
+    results.update(steady(exercise_naive_config, binary, check_config))
+    results.update(steady(exercise_naive_wire, binary, running_service))
+    results.update(steady(exercise_naive_client, binary, running_service))
+    results.update(steady(exercise_naive, binary, reference, running_service, socks_address))
     results.update(steady(exercise_trusttunnel, binary, reference, running_service, check_config, socks_address))
     results.update(steady(exercise_trusttunnel_inbound, binary, reference, running_service, check_config, socks_address))
     # The TrustTunnel request recorder is built next to the DoH fixture.
@@ -1551,6 +1556,8 @@ def main():
                           help="Run the sing-mux carrier and interoperability cases.")
     protocol.add_argument("--hysteria2-inbound-only", dest="subset", action="store_const", const="hysteria2-inbound",
                           help="Run Hysteria2 inbound, obfuscation and UoT cases.")
+    protocol.add_argument("--naive-only", dest="subset", action="store_const", const="naive",
+                          help="Run Naive CONNECT, authentication, padding and UoT cases.")
     protocol.add_argument("--sudoku-only", dest="subset", action="store_const", const="sudoku",
                           help="Run only Sudoku inbound, outbound and multiplexing cases.")
     protocol.add_argument("--ssh-only", dest="subset", action="store_const", const="ssh",
@@ -1677,6 +1684,13 @@ def main():
                     return exercise_smux(binary, reference, running_service, check_config, socks_address)
                 if args.subset == "hysteria2-inbound":
                     return exercise_hysteria2_inbound(binary, reference, running_service, check_config, socks_address)
+                if args.subset == "naive":
+                    return (
+                        exercise_naive_config(binary, check_config)
+                        | exercise_naive_wire(binary, running_service)
+                        | exercise_naive_client(binary, running_service)
+                        | exercise_naive(binary, reference, running_service, socks_address)
+                    )
                 if args.subset == "sudoku":
                     return (
                         exercise_sudoku(binary, reference, running_service, check_config, socks_address)
