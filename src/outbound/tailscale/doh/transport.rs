@@ -149,21 +149,26 @@ impl Pool {
         }
     }
 
-    async fn checkout(
-        &self,
-        connect: impl Future<Output = io::Result<Session>>,
-    ) -> io::Result<(Session, bool)> {
+    async fn checkout<F>(&self, connect: impl FnOnce() -> F) -> io::Result<(Session, bool)>
+    where
+        F: Future<Output = io::Result<Session>>,
+    {
         let _dialing = self.dialing.lock().await;
-        tokio::pin!(connect);
+        if let Some(session) = self.take() {
+            return Ok((session, true));
+        }
+        // Allocate the large TLS handshake state only on a cache miss.
+        let mut connect = Box::pin(connect());
         loop {
-            if let Some(session) = self.take() {
-                return Ok((session, true));
-            }
             // An HTTP/1.1 request can finish while the next connection is
             // opening. Prefer the returned session and drop the pending dial.
             tokio::select! {
                 biased;
-                () = self.returned.notified() => {}
+                () = self.returned.notified() => {
+                    if let Some(session) = self.take() {
+                        return Ok((session, true));
+                    }
+                }
                 result = &mut connect => {
                     let session = result?;
                     if let Some(shared) = session.share() {
@@ -228,7 +233,7 @@ impl Client {
     pub(super) async fn post(&self, forwarder: &Forwarder, body: Bytes) -> io::Result<Bytes> {
         let mut retried = false;
         loop {
-            let (mut session, cached) = self.pool.checkout(self.connect(forwarder)).await?;
+            let (mut session, cached) = self.pool.checkout(|| self.connect(forwarder)).await?;
             let url = &self.url;
             let request = match session.sender {
                 Sender::H1(_) => Request::post(&url[Position::BeforePath..Position::AfterQuery]),
@@ -287,7 +292,7 @@ mod tests {
     async fn finished_http1_request_can_satisfy_a_pending_dial() {
         let pool = Pool::default();
         let (session, _server) = http1_session().await;
-        let waiting = pool.checkout(std::future::pending());
+        let waiting = pool.checkout(std::future::pending);
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
         pool.recycle(session);
@@ -297,6 +302,18 @@ mod tests {
             .unwrap();
         assert!(cached && matches!(reused.sender, Sender::H1(_)));
         assert!(pool.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_session_does_not_construct_a_handshake() {
+        let pool = Pool::default();
+        let (session, _server) = http1_session().await;
+        pool.recycle(session);
+        let (_, cached) = pool
+            .checkout(|| -> std::future::Ready<_> { panic!("unexpected dial") })
+            .await
+            .unwrap();
+        assert!(cached);
     }
 
     #[tokio::test]
@@ -314,11 +331,11 @@ mod tests {
     async fn cancelling_checkout_leaves_the_next_handshake_available() {
         let pool = Pool::default();
         {
-            let waiting = pool.checkout(std::future::pending());
+            let waiting = pool.checkout(std::future::pending);
             tokio::pin!(waiting);
             assert!(futures_util::poll!(&mut waiting).is_pending());
         }
-        let failed = pool.checkout(async { Err(io::ErrorKind::NotConnected.into()) });
+        let failed = pool.checkout(|| async { Err(io::ErrorKind::NotConnected.into()) });
         assert_eq!(
             timeout(Duration::from_secs(1), failed)
                 .await
