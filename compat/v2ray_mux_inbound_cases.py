@@ -132,6 +132,8 @@ def xudp_sessions(port, authority, protocol, connect, client, stream, origin):
             except OSError as error:
                 if error.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
                     raise
+                # A late reply also makes the reference discard its closed write-back target.
+                origin.sendto(b"late for closed", second)
                 time.sleep(0.02)
         with connect(port, authority) as (other, reader):
             third = start(other, b'third')

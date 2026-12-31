@@ -380,7 +380,7 @@ Shadowsocks 插件用例连接固定版 `simple-obfs` 和 ShadowTLS 上游，覆
 
 XUDP 首帧用例（`compat/xudp_global_cases.py`）在回环上使用固定版的 VLESS 和 VMess 服务端。VMess 的载荷用 `cipher: zero` 观测。14 项检查分别核对新建帧和后继帧、相同地址不同端口、不同地址相同端口、保持源套接字跨连接改换目标，以及仅作为 Shadowsocks 前置拨号代理时的标识省略。首帧按源地址与端口生成 8 字节非零 ID，只比较长度和相等关系。
 
-XUDP 入站用例（`compat/v2ray_mux_inbound_cases.py`）在 VLESS、VMess 的明文和 TLS 连接上各复用同一 8 字节标识和相同的 Mux 流号。固定版与 oxidepath 都让两条并发连接各用自己的 UDP 源端口，后发的连接先收到回包也不影响先前的连接。关闭第二条后，原端口可被重新绑定，第一条仍复用原来的端口。用例占住刚释放的端口后再次连接，确认即使标识相同也能建立独立的会话。
+XUDP 入站用例（`compat/v2ray_mux_inbound_cases.py`）在 VLESS、VMess 的明文和 TLS 连接上各复用同一 8 字节标识和相同的 Mux 流号。固定版与 oxidepath 都让两条并发连接各用自己的 UDP 源端口，后发的连接先收到回包也不影响先前的连接。关闭第二条后，第一条仍复用原来的端口。固定版会保留已关闭连接的 UDP 端口，实测等待 5 秒仍未释放，收到迟到的回包后才提前回收。oxidepath 会随连接关闭释放端口。用例在端口仍占用时补发迟到回包，确认原端口可重绑，并占住它再次连接，验证相同标识仍能建立独立的会话。
 
 VLESS 用例使用固定版 mihomo 的 VLESS 入站验证 UUID 认证、TCP 半关闭和 UDP 多目标转发，并在 TLS 上重复验证 XUDP 和 packetaddr。独立的 TLS 夹具记录 SNI、ALPN 和请求头，分段发送 VLESS 响应头及附加数据，验证客户端能完整收到应用载荷。
 
