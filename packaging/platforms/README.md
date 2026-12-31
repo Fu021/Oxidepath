@@ -107,6 +107,8 @@ macOS 测试显式设置 `dns-mode: hijack`，通过 `scutil --dns` 验证系统
 
 Windows、macOS、Linux、OpenWrt 的隔离环境和 Android 模拟器还会开启 `--route-recovery`。脚本确认测试网卡、目标网段、路由表或网关后，删除本次 TUN 在 `198.51.100.0/24` 上的路由。路由自动恢复后，必须能再次通过代理转发。只有完成上述核对才会删除路由，不要在日用主机上执行。
 
+Windows 冒烟为混合入站、控制器和 DNS 从 20000–49151 中选择回环端口，逐个确认 TCP 与 UDP 都可绑定。避开[系统默认动态端口段](https://learn.microsoft.com/en-us/troubleshoot/windows-server/networking/default-dynamic-port-range-tcpip-chang)，降低创建 Wintun 后原 UDP 端口在重启时被系统保留的概率。正常退出、强杀后的恢复和重启仍使用原端口。
+
 Windows 的隔离测试还用独立的 Wintun 句柄保留一张随机命名的网卡。尝试创建同名 TUN 后，核对原网卡的名称、GUID、地址、DNS、MTU、优先级和路由。热重载测试修改本次 TUN 的 MTU，核对网卡身份和实际转发。
 
 Android 的完整测试需要支持 root 调试的隔离设备。删除路由和包名分流测试只允许在模拟器执行。脚本用两个不同身份的探针建立连接，检查控制器返回的 UID、进程启动名和共享 UID 名；第二个探针只将本次客户端切换到 shell 用户（UID 2000），再从独立线程发起请求。`--android-packages` 另用已安装的系统包 `com.android.shell`（UID 2000）与 root 对比 `include-package` 和 `exclude-package` 的 TUN 分流路径，并在切换后核对网络残留；该能力依赖内核支持 `uidrange` 策略路由规则，API 24 模拟器为 Linux 3.18，因此工作流在 API 30 和 API 34 模拟器上启用此项。只跑 `-v` 和 `-t` 不需要安装探针。

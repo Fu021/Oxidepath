@@ -13,10 +13,12 @@ TUN 的内存分别在空闲、8 个并发下载尚未结束时和结束 3 秒�
 import argparse
 import concurrent.futures
 import contextlib
+import errno
 import http.client
 import http.server
 import json
 import os
+import random
 import re
 import shlex
 import shutil
@@ -191,24 +193,30 @@ def first_address(answer):
 
 
 def free_ports(count):
-    sockets = []
-    try:
+    ports = []
+    with contextlib.ExitStack() as reserved:
         # 同一端口还要用于 UDP，两种协议都空闲才可用。
-        while len(sockets) < 2 * count:
-            tcp = socket.socket()
-            tcp.bind(("127.0.0.1", 0))
-            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                udp.bind(tcp.getsockname())
-            except OSError:
-                tcp.close()
-                udp.close()
-                continue
-            sockets += [tcp, udp]
-        return [tcp.getsockname()[1] for tcp in sockets[::2]]
-    finally:
-        for item in sockets:
-            item.close()
+        for _ in range(128 * count):
+            # Windows 新建 Wintun 后可能重新划分动态端口，令之前可以绑定
+            # 的 UDP 端口在重启时返回 WSAEACCES。保留同端口重启检查。
+            port = random.randrange(20_000, 49_152) if sys.platform == "win32" else 0
+            with contextlib.ExitStack() as pair:
+                tcp = pair.enter_context(socket.socket())
+                udp = pair.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                try:
+                    tcp.bind(("127.0.0.1", port))
+                    udp.bind(tcp.getsockname())
+                except OSError as exc:
+                    if exc.errno not in (errno.EADDRINUSE, errno.EACCES, 10013, 10048):
+                        raise
+                    continue
+                ports.append(tcp.getsockname()[1])
+                reserved.enter_context(pair.pop_all())
+            if len(ports) == count:
+                break
+    if len(ports) != count:
+        raise Failure(f"could not reserve {count} loopback ports for TCP and UDP")
+    return ports
 
 
 class Fixtures:

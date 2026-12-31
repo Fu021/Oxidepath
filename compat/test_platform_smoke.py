@@ -3,6 +3,7 @@
 import concurrent.futures
 import contextlib
 import ctypes
+import errno
 import io
 import json
 from pathlib import Path
@@ -14,6 +15,39 @@ from unittest.mock import MagicMock, Mock, patch
 
 import platform_smoke as smoke
 import windows_guard
+
+
+class PortTests(unittest.TestCase):
+    @staticmethod
+    def sockets(count):
+        sockets = [MagicMock() for _ in range(count)]
+        for sock in sockets:
+            sock.__enter__.return_value = sock
+        return sockets
+
+    def test_windows_avoids_dynamic_range_and_checks_both_protocols(self):
+        sockets = self.sockets(8)
+        sockets[0].bind.side_effect = OSError(errno.EADDRINUSE, "TCP busy")
+        sockets[3].bind.side_effect = OSError(10013, "UDP reserved")
+        for i, tcp in enumerate(sockets[::2]):
+            tcp.getsockname.return_value = ("127.0.0.1", 20_000 + i)
+        with patch.object(smoke.sys, "platform", "win32"), \
+                patch.object(smoke.random, "randrange", side_effect=range(20_000, 20_004)) as choose, \
+                patch.object(smoke.socket, "socket", side_effect=sockets):
+            self.assertEqual(smoke.free_ports(2), [20_002, 20_003])
+        self.assertTrue(all(c.args == (20_000, 49_152) for c in choose.call_args_list))
+        for i, sock in enumerate(sockets):
+            sock.__exit__.assert_called_once()
+            if i != 1:
+                sock.bind.assert_called_once_with(("127.0.0.1", 20_000 + i // 2))
+
+    def test_unrelated_bind_failure_propagates_and_releases_reservations(self):
+        sockets = self.sockets(4)
+        sockets[-1].bind.side_effect = OSError(errno.EINVAL, "invalid")
+        with patch.object(smoke.socket, "socket", side_effect=sockets), self.assertRaises(OSError):
+            smoke.free_ports(2)
+        for sock in sockets:
+            sock.__exit__.assert_called_once()
 
 
 class WindowsMemoryTests(unittest.TestCase):
