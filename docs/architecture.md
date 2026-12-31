@@ -39,7 +39,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `listener/sing_vless/`、`listener/trojan/`、`transport/vless/encryption/` | `inbound/vless.rs`、`inbound/trojan.rs`，VLESS 出入站共用 `tunnel/vless_encryption.rs` 与 `tunnel/vision.rs` |
 | `listener/sing_vmess/`、`listener/sing_shadowsocks/` | `inbound/vmess.rs`（握手在 `tunnel/vmess.rs`）、`inbound/shadowsocks.rs`。VMess 与 VLESS 共用 `inbound/v2ray_mux.rs`。 |
 | `sing-shadowsocks` 与 `sing-shadowsocks2` 的传统方法 | `tunnel/shadowaead.rs` 负责传统 AEAD、流加密和 `none` 的流与数据报，出入站共用。`tunnel/shadowaead/methods.rs` 列出方法并封装各原语，`aez.rs` 和 `lea.rs` 分别实现 AEZ v5 与 LEA。AEAD-2022 由 `vendor/shadowsocks/` 和 `vendor/shadowsocks-crypto/` 处理。 |
-| `adapter/outbound/tailscale.go` | `outbound/tailscale/node.rs` 处理控制面更新、直连与中继选择。每轮最多处理 32 个已排队的包，复用原来的封装缓冲。Linux 直连套接字用 `outbound/tailscale/udp/offload.rs` 处理 UDP 分段与合并，分段发送失败时从队首按原始包边界重试。 |
+| `adapter/outbound/tailscale.go` | `outbound/tailscale/node.rs` 处理控制面更新、直连与中继选择。每轮最多处理 32 个已排队的包，复用原来的封装缓冲。Linux 直连套接字用 `outbound/tailscale/udp/offload.rs` 处理 UDP 分段与合并，分段发送失败时从队首按原始包边界重试。`outbound/tailscale/doh.rs` 按尾网快照整理已知解析器、HTTPS 优先级和普通 DNS 延迟，同一快照内复用 HTTP 会话。 |
 | `adapter/outbound/wireguard.go` | `outbound/wireguard.rs` 管理对端、路由和会话，`tunnel/ip_device.rs` 把 IP 包分给 `tunnel/ip_tcp/` 的 TCP 引擎和 smoltcp 的 UDP 套接字 |
 | `adapter/outbound/hysteria.go`、`transport/hysteria/` | `outbound/hysteria.rs`、`tunnel/hysteria.rs` 与 `tunnel/hysteria/` |
 | `listener/tuic/`、`transport/tuic/` | `inbound/tuic.rs`、`tunnel/tuic/`，与 Hysteria2 共用 `inbound/quic.rs` |

@@ -314,6 +314,7 @@ from zerotier_cases import exercise_zerotier, exercise_zerotier_config
 from zerotier_transport_cases import exercise_zerotier_transport
 from tailscale_cases import exercise_tailscale, exercise_tailscale_config
 from tailscale_direct_cases import exercise_tailscale_direct
+from tailscale_doh_cases import exercise_tailscale_doh
 
 
 ROOT = Path(__file__).resolve().parent
@@ -1095,6 +1096,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     results.update(steady(exercise_tailscale_config, binary))
     results.update(steady(exercise_tailscale, binary))
     results.update(steady(exercise_tailscale_direct, binary))
+    results.update(steady(exercise_tailscale_doh, binary, doh_h2_fixture))
     results.update(steady(exercise_controller_overrides, binary))
     results.update(steady(exercise_controller_unix, binary, running_process, check_config))
     results.update(steady(exercise_controller_tls, binary, running_process, check_config))

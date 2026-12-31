@@ -2,6 +2,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -13,7 +14,10 @@ use hickory_proto::{
     },
 };
 
-use super::tailcfg::{DnsConfig, Node};
+use super::{
+    doh::{Endpoint, Plan},
+    tailcfg::{DnsConfig, Node},
+};
 
 const TTL: u32 = 5;
 const NEGATIVE_TTL: u32 = 10;
@@ -29,14 +33,14 @@ pub(super) struct Snapshot {
     nodes: HashMap<String, Vec<IpAddr>>,
     pointers: HashMap<IpAddr, String>,
     local: Vec<String>,
-    routes: Vec<(String, Vec<String>)>,
-    defaults: Vec<String>,
+    routes: Vec<(String, Arc<[Endpoint]>)>,
+    defaults: Arc<[Endpoint]>,
 }
 
 pub(super) enum Outcome {
     Reply(Message),
     /// Not a MagicDNS name: forward the query to these resolvers (empty: SERVFAIL).
-    Forward(Vec<String>),
+    Forward(Arc<[Endpoint]>),
 }
 
 fn fqdn(name: &str) -> String {
@@ -132,22 +136,21 @@ impl Snapshot {
                 snapshot.local.push(format!("{octet}.100.in-addr.arpa."));
             }
         }
-        snapshot.defaults = dns.resolvers.iter().map(|r| r.addr.clone()).collect();
+        let mut plan = Plan::default();
+        let defaults = if dns.resolvers.is_empty() && exit_node {
+            &dns.fallback_resolvers
+        } else {
+            &dns.resolvers
+        };
+        snapshot.defaults = plan.endpoints(defaults);
         for (route, resolvers) in &dns.routes {
             let route = fqdn(route);
             match resolvers {
-                Some(list) if !list.is_empty() => snapshot
-                    .routes
-                    .push((route, list.iter().map(|r| r.addr.clone()).collect())),
+                Some(list) if !list.is_empty() => {
+                    snapshot.routes.push((route, plan.endpoints(list)))
+                }
                 _ => snapshot.local.push(route),
             }
-        }
-        if snapshot.defaults.is_empty() && exit_node {
-            snapshot.defaults = dns
-                .fallback_resolvers
-                .iter()
-                .map(|r| r.addr.clone())
-                .collect();
         }
         snapshot
     }
@@ -166,7 +169,7 @@ impl Snapshot {
             .map(String::as_str)
     }
 
-    fn resolvers_for(&self, name: &str) -> Vec<String> {
+    fn resolvers_for(&self, name: &str) -> Arc<[Endpoint]> {
         self.routes
             .iter()
             .filter(|(suffix, _)| contains(suffix, name))

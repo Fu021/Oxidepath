@@ -80,12 +80,12 @@ def http_upstream(certificate=None, key=None):
 
 
 @contextmanager
-def h2_upstream(fixture, backend, certificate, key):
+def h2_upstream(fixture, backend, certificate, key, *, bind=None):
     host, port = backend.server_address
     with (
         tempfile.NamedTemporaryFile() as log,
         subprocess.Popen(
-            [fixture, f"{host}:{port}", certificate, key],
+            [fixture, f"{host}:{port}", certificate, key, *([bind] if bind else [])],
             stdout=subprocess.PIPE, stderr=log, text=True,
         ) as process,
     ):

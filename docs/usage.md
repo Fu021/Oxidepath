@@ -1784,6 +1784,8 @@ rules:
 
 目标可以是尾网 IP、MagicDNS 全名或短名，域名经尾网 DNS 解析；无法解析的名称立即失败。`accept-routes: true` 才使用其他节点通告的子网路由，每次启动都按当前配置决定。`exit-node` 可写对端的尾网 IP、节点名或 `auto:any`，该对端须通告出口节点。`exit-node-allow-lan-access` 与固定版一样不改变用户态转发。名称服务器 `tailscale://<节点名>` 或 `ts://<节点名>` 经同名出站回答 MagicDNS，尾网外名称转给控制面下发的解析器，没有解析器时返回 SERVFAIL。
 
+控制面下发已知公共 DNS 地址时，优先经 HTTPS POST 查询。普通 IP 地址可在 500 毫秒后经 UDP 和 TCP 查询，同一服务商同一地址族的备用地址再等 200 毫秒。编码了 NextDNS 配置的 IPv6 地址仅走 HTTPS。显式 HTTPS 只接受固定版已知的服务商和路径（包括带配置标识的 NextDNS 和 Control D），使用系统根证书和 TLS 1.3，可协商 HTTP/2。未知 HTTPS 地址不转给系统 DNS。控制面下发的 HTTP 对端也使用 POST。这些规则只适用于尾网解析器。
+
 控制面连接只信任系统根证书，自签证书可用 `SSL_CERT_FILE` 指定，`tls.custom-certificates` 不生效。控制面与 DERP 连接使用节点的 `interface-name`、`routing-mark` 和 `dialer-proxy`。
 
 与对端通信时优先经 UDP 直连。节点向各 DERP 区域做 STUN 探测，选出时延最低的归属区域，并通告本机和公网地址，再与对端互发探测打洞。直连建立前以及失效后，数据经 DERP 中继，不会中断。设置了 `dialer-proxy` 时，直连的 UDP 也经前置代理发出，前置节点须支持 UDP。UDP 完全不通时改按 TLS 握手时延选择归属区域。路由器支持 NAT-PMP、PCP 或 UPnP 时会自动申请端口映射，把映射地址一并通告，节点关闭时释放；设置了 `dialer-proxy` 时不申请。两端都是对称型 NAT 且都没有端口映射时无法直连，此时若尾网中有节点提供 UDP 中继（`tailscale set --relay-server-port`）且访问规则授权使用（`tailscale.com/cap/relay`），数据经该节点中继，否则经 DERP。本机不为其他节点提供中继。

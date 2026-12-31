@@ -18,10 +18,11 @@ use super::{
     super::ip_session::Session,
     control::Dial,
     dns::{self, Outcome},
+    doh::Endpoint,
     node::Netmap,
 };
 use crate::{
-    dns::{DohServer, exchange_frame, first_response, parse_datagram},
+    dns::{exchange_frame, first_response, parse_datagram},
     egress,
     tunnel::{BoxedProxyStream, Target},
 };
@@ -60,17 +61,19 @@ impl Forwarder {
 
     async fn exchange(
         &self,
-        server: &str,
+        server: &Endpoint,
         packet: &[u8],
         request: &Message,
     ) -> io::Result<Message> {
-        if server.starts_with("https://") || server.starts_with("http://") {
-            let server = DohServer::parse(server)?;
-            let stream = self.connect(&server.target()?).await?;
-            return Box::pin(server.exchange_on(stream, request)).await;
-        }
-        let address = resolver_address(server)
-            .ok_or_else(|| io::Error::other(format!("unrecognized resolver type {server:?}")))?;
+        let address = match server {
+            Endpoint::Web(client) => return Box::pin(client.query(self, request)).await,
+            Endpoint::Plain(address, delay) => {
+                if !delay.is_zero() {
+                    tokio::time::sleep(*delay).await;
+                }
+                *address
+            }
+        };
         let target = Target {
             host: address.ip().to_string(),
             port: address.port(),
@@ -91,7 +94,7 @@ impl Forwarder {
         Ok(reply)
     }
 
-    async fn connect(&self, target: &Target) -> io::Result<BoxedProxyStream> {
+    pub(super) async fn connect(&self, target: &Target) -> io::Result<BoxedProxyStream> {
         let dial = &self.dial;
         match target.host.trim_matches(['[', ']']).parse::<IpAddr>() {
             Ok(ip) if self.netmap.route(ip).is_some() => {
@@ -202,13 +205,4 @@ impl Forwarder {
         }
         Ok(found)
     }
-}
-
-fn resolver_address(text: &str) -> Option<SocketAddr> {
-    if let Ok(address) = text.parse::<SocketAddr>() {
-        return Some(address);
-    }
-    text.parse::<IpAddr>()
-        .ok()
-        .map(|ip| SocketAddr::new(ip, 53))
 }

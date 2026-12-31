@@ -4,6 +4,7 @@ mod control;
 mod derp;
 mod disco;
 mod dns;
+mod doh;
 mod exit;
 mod forward;
 mod keys;
