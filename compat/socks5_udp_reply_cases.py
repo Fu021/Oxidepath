@@ -6,10 +6,12 @@ IPv4 或 IPv6 未指定地址、非零 REP、错误的版本号、域名地址�
 客户端收到的回包。随后在正常关联下，中继依次发回保留字段非零、分片号非零、地址类型未知、域名
 地址的回包，以及从另一个端口发出的回包，再发一个正常回包，检查哪些回包送达客户端，
 以及第二个数据报是否重新建立关联。最后让节点经同时解析到 `127.0.0.1` 与 `::1`、优先 IPv6 的
-域名连接服务端，比较未指定中继地址时数据报发往哪个地址族。
+域名连接服务端，比较未指定中继地址时数据报发往哪个地址族。用第二个 IPv4 地址与同端口的
+IPv6 地址区分显式中继和控制连接，检查 IPv4 映射地址，并在每条关联上完成两次回显。
 """
 
 import argparse
+import errno
 from contextlib import contextmanager
 import json
 import os
@@ -33,6 +35,7 @@ EXPECTED = Path(__file__).resolve().parent / "socks5_udp_reply_expected.json"
 KEPT = {"rep-failure": [[10, [], []], [20, [], []]]}
 TARGET = "127.0.0.2"
 SETTLE = 4
+OTHER = "127.0.0.3"
 
 
 def ipv4(address, port):
@@ -52,6 +55,18 @@ def bind_cases(relay):
     }
 
 
+def relay_cases(port):
+    def ipv6(host):
+        return b"\x05\x00\x00\x04" + socket.inet_pton(socket.AF_INET6, host) + port.to_bytes(2, "big")
+
+    return {
+        "other": b"\x05\x00\x00" + ipv4(OTHER, port),
+        "mapped": ipv6("::ffff:" + OTHER),
+        "mapped-any": ipv6("::ffff:0.0.0.0"),
+        "ipv6": ipv6("::1"),
+    }
+
+
 VALID = b"\x00\x00\x00" + ipv4("127.0.0.9", 9) + b"valid"
 REPLIES = {
     "valid": [VALID],
@@ -65,7 +80,7 @@ REPLIES = {
 
 
 class Relay:
-    """A UDP relay on 127.0.0.1 and ::1 with one port that records datagrams and answers the
+    """A UDP relay on 127.0.0.1, 127.0.0.3 and ::1 with one port that records datagrams and answers the
     first one of each round."""
 
     def __init__(self):
@@ -74,12 +89,17 @@ class Relay:
             self.socket.bind((LOOPBACK, 0))
             self.port = self.socket.getsockname()[1]
             self.socket6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            self.other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
+                self.other.bind((OTHER, self.port))
                 self.socket6.bind(("::1", self.port))
                 break
-            except OSError:
+            except OSError as error:
                 self.socket.close()
                 self.socket6.close()
+                self.other.close()
+                if error.errno != errno.EADDRINUSE:
+                    raise
         self.stranger = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.stranger.bind((LOOPBACK, 0))
         self.received = []
@@ -87,7 +107,7 @@ class Relay:
         self.stop = threading.Event()
         self.workers = [
             threading.Thread(target=self.serve, args=(relay, label), daemon=True)
-            for relay, label in ((self.socket, ""), (self.socket6, "v6:"))
+            for relay, label in ((self.socket, ""), (self.other, "other:"), (self.socket6, "v6:"))
         ]
         for worker in self.workers:
             worker.start()
@@ -112,7 +132,7 @@ class Relay:
         self.stop.set()
         for worker in self.workers:
             worker.join()
-        for relay in (self.socket, self.socket6, self.stranger):
+        for relay in (self.socket, self.other, self.socket6, self.stranger):
             relay.close()
 
 
@@ -194,6 +214,26 @@ def round_trip(mixed, port, relay, accepted, replies):
         return [first, second]
 
 
+def relay_echo(mixed, relay, accepted):
+    """For successful associations each reply confirms delivery before the next send."""
+    control, address = associate(mixed)
+    with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(SETTLE)
+        header = b"\x00\x00\x00" + ipv4(TARGET, 20000)
+        start = accepted[0]
+        observed = []
+        for payload in (b"first", b"second"):
+            relay.received.clear()
+            relay.replies = [VALID]
+            client.sendto(header + payload, address)
+            try:
+                reply = [client.recv(65535).hex()]
+            except TimeoutError:
+                reply = []
+            observed.append([accepted[0] - start, list(relay.received), reply])
+        return observed
+
+
 def exercise(binary):
     from run import running_process
 
@@ -202,6 +242,8 @@ def exercise(binary):
     try:
         cases = [*bind_cases(relay.port).items(), *(("reply-" + name, None) for name in REPLIES)]
         cases += [(f"dual-{name}", bind_cases(relay.port)[name]) for name in ("unspecified", "unspecified6", "ipv4")]
+        echoes = relay_cases(relay.port)
+        cases += [(prefix + name, value) for prefix in ("", "dual-") for name, value in echoes.items()]
         for label, reply in cases:
             answer = reply if reply is not None else bind_cases(relay.port)["ipv4"]
             dual = label.startswith("dual-")
@@ -221,8 +263,11 @@ def exercise(binary):
                 with running_process(binary, json.dumps(config), controller):
                     wait_for_controller(controller)
                     wait_for_stream(mixed, echo)
-                    replies = REPLIES.get(label.removeprefix("reply-"), []) if reply is None else []
-                    observed = round_trip(mixed, 20000, relay, accepted, replies)
+                    if label.removeprefix("dual-") in echoes:
+                        observed = relay_echo(mixed, relay, accepted)
+                    else:
+                        replies = REPLIES.get(label.removeprefix("reply-"), []) if reply is None else []
+                        observed = round_trip(mixed, 20000, relay, accepted, replies)
                     if dual:
                         # Happy Eyeballs may reach the server over both families, so only the
                         # relay family is compared.
