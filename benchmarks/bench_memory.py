@@ -263,7 +263,26 @@ def warm_up(proxy, port):
                 raise
 
 
-def measure_scenario(binary, config, files, load, extra):
+def measure_reloads(controller, config_path, sample, count=10, settle_seconds=0):
+    """每次重载都等 3 秒。保留常规的第 1 和第 10 次，长测再按十次取样。"""
+    samples = {}
+    for index in range(1, count + 1):
+        request = urllib.request.Request(
+            f"http://{LOOPBACK}:{controller}/configs?force=true", data=json.dumps({"path": str(config_path)}).encode(),
+            headers={"Content-Type": "application/json"}, method="PUT",
+        )
+        with urllib.request.urlopen(request, timeout=60) as response:
+            response.read()
+        time.sleep(3)
+        if index == 1 or index % 10 == 0 or index == count:
+            samples[f"reloaded-{index}"] = sample()
+    if settle_seconds:
+        time.sleep(settle_seconds)
+        samples["reload_settled"] = sample()
+    return samples
+
+
+def measure_scenario(binary, config, files, load, extra, reload_count=10, reload_settle_seconds=0):
     proxy, controller = available_ports(2)
     config = extra | {"mixed-port": proxy, "external-controller": f"{LOOPBACK}:{controller}"} | config
     samples = {}
@@ -271,6 +290,9 @@ def measure_scenario(binary, config, files, load, extra):
         def sample():
             # 只在阶段边界读取完整映射，不改变传输期间的峰值采样频率。
             point = memory(process.pid)
+            if reload_count != 10 or reload_settle_seconds:
+                for folder, key in (("fd", "open_files"), ("task", "threads")):
+                    point[key] = sum(1 for _ in Path(f"/proc/{process.pid}/{folder}").iterdir())
             with Path(f"/proc/{process.pid}/smaps").open(errors="replace") as smaps:
                 return point | executable_pages(smaps, binary)
 
@@ -286,15 +308,8 @@ def measure_scenario(binary, config, files, load, extra):
                 samples["downloaded"] = sample()
             time.sleep(28)
             samples["disconnected"] = sample()
-            for count in range(1, 11):
-                request = urllib.request.Request(
-                    f"http://{LOOPBACK}:{controller}/configs?force=true", data=json.dumps({"path": str(directory / "config.yaml")}).encode(),
-                    headers={"Content-Type": "application/json"}, method="PUT",
-                )
-                urllib.request.urlopen(request, timeout=60).read()
-                time.sleep(3)
-                if count in (1, 10):
-                    samples[f"reloaded-{count}"] = sample()
+            samples.update(measure_reloads(controller, directory / "config.yaml", sample, reload_count,
+                                           reload_settle_seconds))
     return samples
 
 
@@ -492,6 +507,10 @@ def main():
     parser.add_argument("--geosite", type=Path, help="GeoSite.dat for the GeoSite scenarios")
     parser.add_argument("--suite", choices=("scenarios", "connections", "udp", "full"),
                         help="default: scenarios and connections. full rotates programs with the complete configuration")
+    parser.add_argument("--reload-count", type=int, default=10,
+                        help="Reload the complete configuration this many times per round (full suite, minimum 10).")
+    parser.add_argument("--reload-settle-seconds", type=int, default=0,
+                        help="Wait this many additional seconds for a final sample after reloading (full suite).")
     add_udp_routes(parser)
     parser.add_argument("--udp-after-close", choices=("quiet", "echo"),
                         help="sample up to 91s after closing UDP clients, optionally send one echo at 66s")
@@ -507,6 +526,10 @@ def main():
         parser.error("--protocol, --burst-bytes and --relay-host require connection measurements")
     if args.suite == "full" and not args.geosite:
         parser.error("--suite full requires --geosite")
+    if args.reload_count < 10 or args.reload_settle_seconds < 0:
+        parser.error("--reload-count must be at least 10 and --reload-settle-seconds must be nonnegative")
+    if (args.reload_count != 10 or args.reload_settle_seconds) and args.suite != "full":
+        parser.error("--reload-count and --reload-settle-seconds require --suite full")
     destination, via, route_flag = udp_selection(args)
     if via and args.suite != "udp":
         parser.error(f"{route_flag} requires --suite udp")
@@ -551,11 +574,14 @@ def main():
             order = list(binaries)
             rounds = []
             report["full"] = {"connections": CONNECTIONS, "download_bytes": DOWNLOAD, "rounds": rounds}
+            if args.reload_count != 10 or args.reload_settle_seconds:
+                report["full"].update(reload_count=args.reload_count, reload_settle_seconds=args.reload_settle_seconds)
             for number in range(1, len(order) + 1):
                 scenario_name = f"all-{number}"
                 row = {}
                 for name in order:
-                    samples = attempt(measure_scenario, binaries[name], config, files, True, EXTRA.get(name, {}))
+                    samples = attempt(measure_scenario, binaries[name], config, files, True, EXTRA.get(name, {}),
+                                      args.reload_count, args.reload_settle_seconds)
                     if samples is not None:
                         row[name] = samples
                         print(scenario_name, name, [s["rss_mib"] for s in samples.values()], file=sys.stderr, flush=True)

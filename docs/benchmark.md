@@ -92,6 +92,8 @@ python3 benchmarks/bench_memory_tun.py --meow <meow 路径> \
 
 `--suite full` 只复测完整配置。按参与对比的程序数决定轮数，每轮把排在首位的程序移到末尾，让每个程序在每种顺序下各启动一次。每次都建立 1,000 条连接，每条下载 2,000,000 字节，全部关闭 28 秒后测一次，再连续重载十次。阶段切换时额外读取 `/proc/<pid>/smaps`，记录主程序可执行段的常驻量和对齐情况。传输期间仍只读内存汇总，避免扫描所有映射影响峰值采样。
 
+要观察长期重载，在 `--suite full` 下追加 `--reload-count 100 --reload-settle-seconds 90`。每次重载完成后等 3 秒，在第 1 次、此后每 10 次和最后一次采样。全部完成后额外静置 90 秒再读一次。长测同时记录文件描述符数和线程数，可识别随重载持续增长的资源。默认仍重载 10 次。
+
 只测客户端转发连接时，可在 `bench_memory.py` 的命令末尾追加 `--suite connections --burst-bytes 262144 --protocol vmess vmess-ws ss2022-aes-128 hysteria2 tuic`。新增协议沿用背压测试的回环配置，服务端使用固定版 mihomo。测试服务端时，在 `bench_memory_inbound.py` 的命令末尾追加 `--burst-bytes 262144 --protocol vmess vmess-ws shadowsocks-2022 hysteria2 tuic`，改由固定版 mihomo 作客户端。
 
 Naive 可选 `naive-http`、`naive-https`、`naive-quic`。默认单会话下，出站试验在 HTTPS 第 251 条、QUIC 第 101 条同时保持的连接上停止，固定版和候选程序一致。仅在 500 条连接的内存测试中，后两种传输的客户端使用 `insecure-concurrency: 5`，并在原始结果的 `relay_client_overrides` 中记录。额外会话会影响流量特征，程序默认配置及单流吞吐量测试均不作此调整。Sudoku v2 对应 `sudoku-v2`、`sudoku-v2-entropy`、`sudoku-v2-quic` 和 `sudoku-v2-http`。首字节等待期限短于沉默测试的采样间隔，故仅统计中转。对照程序若明确拒绝相关节点或监听器类型，记录为 `skipped`，连接失败仍记为失败。

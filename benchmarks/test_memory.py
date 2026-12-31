@@ -15,6 +15,30 @@ import bench_memory_tun as tun
 import bench_udp
 
 
+class ReloadTests(unittest.TestCase):
+    @patch("bench_memory.time.sleep")
+    @patch("bench_memory.urllib.request.urlopen")
+    def test_reload_samples_preserve_the_default_and_the_last_interval(self, urlopen, sleep):
+        def sample():
+            return urlopen.call_count
+
+        default = bench.measure_reloads(1080, "config.yaml", sample)
+        self.assertEqual(default, {"reloaded-1": 1, "reloaded-10": 10})
+        self.assertEqual(urlopen.call_count, 10)
+        self.assertEqual(sleep.call_count, 10)
+        urlopen.reset_mock()
+        sleep.reset_mock()
+        samples = bench.measure_reloads(1080, "config.yaml", sample, 23, 60)
+        self.assertEqual(samples, {"reloaded-1": 1, "reloaded-10": 10, "reloaded-20": 20,
+                                   "reloaded-23": 23, "reload_settled": 23})
+        self.assertEqual(urlopen.call_count, 23)
+        self.assertEqual(sleep.call_count, 24)
+        sleep.assert_called_with(60)
+        request, = urlopen.call_args.args
+        self.assertEqual(request.get_method(), "PUT")
+        self.assertEqual(json.loads(request.data), {"path": "config.yaml"})
+
+
 class RelayConfigTests(unittest.TestCase):
     def test_naive_memory_partitions_apply_to_both_directions(self):
         from pathlib import Path
