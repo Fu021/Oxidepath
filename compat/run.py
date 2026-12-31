@@ -169,7 +169,7 @@ from trojan_inbound_cases import exercise_trojan_inbound
 from tcp_proxy_options_cases import exercise_tcp_proxy_options
 from trojan_ss_cases import exercise_trojan_ss
 from trojan_transport_inbound_cases import exercise_trojan_transport_inbound
-from ssh_cases import exercise_ssh, exercise_ssh_dialer
+from ssh_cases import exercise_ssh, exercise_ssh_composite, exercise_ssh_dialer
 from mieru_cases import exercise_mieru, exercise_mieru_dialer, exercise_mieru_idle
 from mieru_sub_cases import exercise_mierus_links
 from ssr_cases import exercise_ssr
@@ -1371,6 +1371,7 @@ def exercise(binary, mrs, reference, xhttp_h3_fixture, doq_fixture, doh_h2_fixtu
     ))
     results.update(steady(exercise_udp_dual_stack, binary, running_service, socks_address))
     results.update(steady(exercise_ssh, binary, running_service, check_config, socks_address))
+    results.update(steady(exercise_ssh_composite, binary, Path(doh_h2_fixture).with_name("ssh_fixture"), running_service, check_config))
     results.update(steady(exercise_ssh_dialer, binary, reference, running_service))
     results.update(steady(exercise_sudoku, binary, reference, running_service, check_config, socks_address))
     results.update(steady(exercise_sudoku_mux, binary, reference, running_service, socks_address))
@@ -1656,6 +1657,9 @@ def main():
         doh_h2_fixture = args.doh_h2_fixture or ROOT.parent / "target/debug/examples/doh_h2_fixture"
         trusttunnel_fixture = doh_h2_fixture.with_name("trusttunnel_fixture").resolve()
         masque_ip_fixture = doh_h2_fixture.with_name("masque_ip_fixture").resolve()
+        ssh_fixture = doh_h2_fixture.with_name("ssh_fixture").resolve()
+        if args.subset == "ssh" and not ssh_fixture.is_file():
+            parser.error("build the ssh_fixture example next to doh_h2_fixture")
         shadowquic_fixture = doh_h2_fixture.with_name("shadowquic_fixture").resolve()
         if args.subset in {"shadowquic", "shadowquic-extension"} and not shadowquic_fixture.is_file():
             parser.error("build the shadowquic_fixture example next to doh_h2_fixture")
@@ -1727,6 +1731,7 @@ def main():
                 if args.subset == "ssh":
                     return (
                         exercise_ssh(binary, running_service, check_config, socks_address)
+                        | exercise_ssh_composite(binary, ssh_fixture, running_service, check_config)
                         | exercise_ssh_dialer(binary, reference, running_service)
                     )
                 if args.subset == "mieru":
@@ -1812,6 +1817,8 @@ def main():
         parser.error("build the trusttunnel_fixture example next to doh_h2_fixture")
     if not doh_h2_fixture.with_name("masque_ip_fixture").is_file():
         parser.error("build the masque_ip_fixture example next to doh_h2_fixture")
+    if not doh_h2_fixture.with_name("ssh_fixture").is_file():
+        parser.error("build the ssh_fixture example next to doh_h2_fixture")
     if not doh_h2_fixture.with_name("shadowquic_fixture").is_file():
         parser.error("build the shadowquic_fixture example next to doh_h2_fixture")
     with tempfile.TemporaryDirectory() as directory:

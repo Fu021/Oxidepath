@@ -26,7 +26,7 @@ use crate::{
 
 use super::{Dialing, HealthHistory, group::invalid};
 
-/// golang.org/x/crypto/ssh's default host-key preference: ECDSA, then RSA, then Ed25519.
+/// Match the reference order, with the composite key after conventional keys.
 const HOST_KEY_ALGORITHMS: &[Algorithm] = &[
     Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP256,
@@ -45,6 +45,7 @@ const HOST_KEY_ALGORITHMS: &[Algorithm] = &[
     },
     Algorithm::Rsa { hash: None },
     Algorithm::Ed25519,
+    Algorithm::MlDsa44Ed25519,
 ];
 
 #[derive(Default, Deserialize)]
@@ -282,16 +283,37 @@ impl Ssh {
 }
 
 /// Mirrors `ssh.ParseAuthorizedKey`: `[options] <type> <base64> [comment]`.
-fn parse_authorized_key(line: &str) -> io::Result<PublicKey> {
-    let error = || invalid("parse host key :<nil>");
-    let line = line.trim();
-    if let Ok(key) = PublicKey::from_openssh(line) {
-        return Ok(key);
+fn parse_authorized_key(text: &str) -> io::Result<PublicKey> {
+    fn decode(line: &str) -> Option<PublicKey> {
+        let mut fields = line.split([' ', '\t']).filter(|field| !field.is_empty());
+        // Keep the declared type so ssh-key checks it against the encoded key.
+        PublicKey::from_openssh(&format!("{} {}", fields.next()?, fields.next()?)).ok()
     }
-    // Skip a leading options field such as `cert-authority` or `no-pty,from="..."`.
-    let mut fields = line.splitn(2, char::is_whitespace);
-    fields.next();
-    PublicKey::from_openssh(fields.next().ok_or_else(error)?.trim_start()).map_err(|_| error())
+
+    for line in text.lines() {
+        let line = line.split('\r').next().unwrap_or_default().trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(key) = decode(line) {
+            return Ok(key);
+        }
+        // A single options field can include spaces and escaped quotes.
+        let mut quoted = false;
+        for (index, byte) in line.bytes().enumerate() {
+            match byte {
+                b'"' if index == 0 || line.as_bytes()[index - 1] != b'\\' => quoted = !quoted,
+                b' ' | b'\t' if !quoted => {
+                    if let Some(key) = decode(&line[index + 1..]) {
+                        return Ok(key);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    Err(invalid("parse host key :<nil>"))
 }
 
 #[cfg(test)]
@@ -307,5 +329,19 @@ mod tests {
         let optioned = parse_authorized_key(&format!("no-pty,from=\"127.0.0.1\" {KEY}")).unwrap();
         assert_eq!(plain.key_data(), optioned.key_data());
         assert!(parse_authorized_key("not a key").is_err());
+    }
+
+    #[test]
+    fn host_keys_skip_comments_and_only_split_unquoted_options() {
+        let expected = parse_authorized_key(KEY).unwrap();
+        let tabbed = KEY.replace(' ', "\t  ");
+        let line = format!("# disabled\r\n\ncommand=\"echo \\\"a b\\\"\",no-pty\t{tabbed}");
+        assert_eq!(
+            parse_authorized_key(&line).unwrap().key_data(),
+            expected.key_data()
+        );
+        assert!(parse_authorized_key(&format!(" # {KEY}")).is_err());
+        assert!(parse_authorized_key(&format!("command=\"echo {KEY}")).is_err());
+        assert!(parse_authorized_key(&KEY.replace("ssh-ed25519", "ssh-rsa")).is_err());
     }
 }

@@ -124,7 +124,7 @@ class Session:
         names = ("xhttp_h3_fixture", "doq_fixture", "doh_h2_fixture")
         self.fixtures = [examples / name for name in names]
         required = [*self.fixtures, self.wireguard, *(
-            examples / name for name in ("trusttunnel_fixture", "masque_ip_fixture", "shadowquic_fixture")
+            examples / name for name in ("trusttunnel_fixture", "masque_ip_fixture", "shadowquic_fixture", "ssh_fixture")
         )]
         if missing := [str(path) for path in required if not path.is_file()]:
             raise SystemExit(f"build the compatibility fixtures first: {', '.join(missing)}")

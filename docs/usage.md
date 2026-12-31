@@ -1457,7 +1457,11 @@ SSH 出站在一条共享连接上为每个 TCP 目标打开 `direct-tcpip` 通�
 
 `private-key` 可直接填写含 `PRIVATE KEY` 的 PEM 文本，也可填写配置目录或 `SAFE_PATHS` 内的文件路径，支持 OpenSSH、PEM、PKCS#8 格式和带口令的私钥。认证先尝试私钥，再尝试 `password`。私钥、口令或 `host-key` 无效时配置加载失败。
 
-省略 `host-key` 时接受任何服务器密钥。填写后只接受列出的密钥，格式与 `authorized_keys` 中的一行相同。默认依次优先 ECDSA、RSA 和 Ed25519 主机密钥，服务器同时提供 RSA 和 Ed25519 时会收到 RSA 密钥。可用 `host-key-algorithms` 指定算法，例如 `ssh-ed25519`。SSH 出站不转发 UDP，匹配到它的 UDP 流量会继续匹配后续规则。客户端标识随机取 `SSH-2.0-OpenSSH_7.0`–`7.9` 或 `8.0`–`8.8`。
+省略 `host-key` 时接受任何服务器密钥。填写后只接受列出的公钥。每个列表项按 `authorized_keys` 格式读取首个有效密钥，跳过空行、`#` 注释行和前置选项。要允许多个密钥，请分别列为独立项。默认依次优先 ECDSA、RSA 和 Ed25519 主机密钥。可用 `host-key-algorithms` 指定算法，例如 `ssh-ed25519`。
+
+当前源码还可用 `ssh-mldsa44-ed25519` 复合密钥验证主机和认证用户。默认协商顺序排在 Ed25519 之后。要限制服务器只使用这种密钥，可设置 `host-key-algorithms: [ssh-mldsa44-ed25519]`，同时在 `host-key` 列出受信任的公钥。alpha.14 未提供这一算法。
+
+SSH 出站不转发 UDP，匹配到它的 UDP 流量会继续匹配后续规则。客户端标识随机取 `SSH-2.0-OpenSSH_7.0`–`7.9` 或 `8.0`–`8.8`。
 
 ## 配置 Sudoku 入站
 

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import select
 import shutil
 import socket
 import socketserver
@@ -145,6 +146,82 @@ def ssh_node(name, port, **options):
     # An unprivileged sshd can only log in the account it runs as.
     username = pwd.getpwuid(os.getuid()).pw_name
     return {"name": name, "type": "ssh", "server": LOOPBACK, "port": port, "username": username} | options
+
+
+@contextmanager
+def ssh_echo_fixture(fixture, *, ed25519=False):
+    args = ["--ed25519"] if ed25519 else []
+    with tempfile.TemporaryDirectory() as directory, subprocess.Popen(
+        [fixture.resolve(), *args], cwd=directory, stdout=subprocess.PIPE, text=True
+    ) as process:
+        try:
+            if not select.select([process.stdout], [], [], TIMEOUT * 3)[0]:
+                raise TimeoutError("SSH fixture did not publish its loopback port")
+            info = json.loads(process.stdout.readline())
+            yield info, (Path(directory) / "user.key").read_bytes()
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=TIMEOUT)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+def exercise_ssh_composite(binary, fixture, running_service, check_config):
+    algorithm = "ssh-mldsa44-ed25519"
+    results = {}
+    with ssh_echo_fixture(fixture) as (info, private), stream_origin() as ready:
+        files = {"user.key": private}
+        options = {
+            "username": "fixture", "private-key": "user.key", "host-key": [info["host"]],
+        }
+        host = info["host"]
+        for label, fields in (
+            ("public", {"host-key": [info["host"]]}),
+            ("private", {"private-key": "user.key"}),
+            ("both", options),
+            ("inline", options | {"private-key": private.decode()}),
+            ("authorized", {"host-key": ["no-pty " + info["host"]]}),
+            ("quoted", {"host-key": ['command="echo hello",no-pty ' + host]}),
+            ("escaped", {"host-key": ['command="echo \\"hello world\\"",no-pty ' + host]}),
+            ("comment", {"host-key": ["# fixture\n\n" + host]}),
+            ("tabs", {"host-key": [host.replace(" ", "\t")]}),
+            ("tabs-option", {"host-key": ["no-pty\t" + host.replace(" ", "\t")]}),
+            ("spaces", {"host-key": [host.replace(" ", "   ")]}),
+            ("comment-only", {"host-key": ["# " + host]}),
+            ("unclosed", {"host-key": ['command="echo hello ' + host]}),
+            ("mismatch", {"host-key": [host.replace(algorithm, "ssh-ed25519")]}),
+            ("algorithm", {"host-key-algorithms": [algorithm]}),
+        ):
+            config = {"proxies": [ssh_node("Check", info["port"], **fields)]}
+            results[f"ssh-composite-config-{label}"] = check_config(binary, json.dumps(config), files=files)
+        nodes = {
+            "default": {},
+            "explicit": {"host-key-algorithms": [algorithm]},
+            "options": {"host-key": ['# ' + info["mismatch"] + '\ncommand="echo hello",no-pty\t' + host]},
+            "first-only": {"host-key": [info["mismatch"] + "\n" + host]},
+            "wrong-host": {"host-key": [info["mismatch"]]},
+            "wrong-algorithm": {"host-key-algorithms": ["ssh-ed25519"]},
+        }
+        proxy, *targets = available_ports(1 + len(nodes))
+        config = {
+            "mixed-port": proxy,
+            "proxies": [ssh_node(name, info["port"], **(options | extra)) for name, extra in nodes.items()],
+            "rules": [
+                f"DST-PORT,{ready},DIRECT",
+                *(f"DST-PORT,{port},{name}" for name, port in zip(nodes, targets)),
+                "MATCH,REJECT",
+            ],
+        }
+        with running_service(binary, json.dumps(config), proxy, files=files):
+            wait_for_stream(proxy, ready)
+            for name, port in zip(nodes, targets):
+                try:
+                    result = stream_probe(proxy, LOOPBACK, port, STREAM_PAYLOAD, timeout=TIMEOUT * 2)
+                except ConnectionError:
+                    result = False
+                results[f"ssh-composite-tcp-{name}"] = result
+    return results
 
 
 def exercise_ssh(binary, running_service, check_config, socks_address):
