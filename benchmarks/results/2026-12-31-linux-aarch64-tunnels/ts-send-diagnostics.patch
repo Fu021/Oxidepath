@@ -1,0 +1,124 @@
+--- a/src/outbound/tailscale/mod.rs
++++ b/src/outbound/tailscale/mod.rs
+@@ -417 +417,5 @@
+-        let session = Session::new(&netmap.addresses, MTU, STACK, remote).await?;
++        let mut stack = STACK;
++        if let Ok(name) = std::env::var("OXIDEPATH_TEST_TCP") {
++            stack.congestion = Algorithm::named(name.split('-').next().unwrap_or_default());
++        }
++        let session = Session::new(&netmap.addresses, MTU, stack, remote).await?;
+--- a/src/tunnel/ip_tcp/connection.rs
++++ b/src/tunnel/ip_tcp/connection.rs
+@@ -112,0 +113,6 @@
++    started_for_test: Instant,
++    sampled_for_test: Instant,
++    losses_for_test: u64,
++    timeouts_for_test: u64,
++    samples_for_test: u64,
++    algorithm_for_test: Algorithm,
+@@ -214,0 +221,6 @@
++            started_for_test: now,
++            sampled_for_test: now,
++            losses_for_test: 0,
++            timeouts_for_test: 0,
++            samples_for_test: 0,
++            algorithm_for_test: algorithm,
+@@ -1244,0 +1257,14 @@
++        self.losses_for_test += settled.lost.len() as u64;
++        self.timeouts_for_test += u64::from(timeout);
++        self.samples_for_test += 1;
++        if now.saturating_duration_since(self.sampled_for_test) >= Duration::from_millis(250) {
++            self.sampled_for_test = now;
++            eprintln!("tcp_sample {:?} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
++                self.algorithm_for_test, now.saturating_duration_since(self.started_for_test).as_millis(),
++                self.control.window(), self.in_flight, self.acknowledged, self.next,
++                self.peer_limit.saturating_sub(self.acknowledged),
++                self.losses_for_test, self.timeouts_for_test, self.samples_for_test,
++                settled.smoothed_rtt.as_micros(), settled.min_rtt.as_micros(),
++                u8::from(settled.window_limited), u8::from(settled.recovering),
++                self.packet, self.sacked_segments);
++        }
+--- a/src/tunnel/ip_tcp/congestion.rs
++++ b/src/tunnel/ip_tcp/congestion.rs
+@@ -120,0 +121,3 @@
++                if window.fixed_origin {
++                    window.peak = 0.0;
++                }
+@@ -184,0 +188,3 @@
++    prior_window: f64,
++    fixed_origin: bool,
++    consider_prior: bool,
+@@ -268,0 +275,3 @@
++            prior_window: 0.0,
++            fixed_origin: std::env::var("OXIDEPATH_TEST_TCP").unwrap_or_default().contains("-fixed"),
++            consider_prior: std::env::var("OXIDEPATH_TEST_TCP").unwrap_or_default().contains("-prior"),
+@@ -320 +329,8 @@
+-        let peak = self.peak.max(window);
++        if self.fixed_origin && self.epoch.is_none() {
++            self.peak = self.peak.max(window);
++        }
++        let peak = if self.fixed_origin {
++            self.peak
++        } else {
++            self.peak.max(window)
++        };
+@@ -329 +345,2 @@
+-        let alpha = if epoch.reno < peak {
++        let prior = if self.consider_prior { self.prior_window } else { peak };
++        let alpha = if epoch.reno < prior {
+@@ -346,0 +364 @@
++        self.prior_window = window;
+--- a/src/outbound/tailscale/node.rs
++++ b/src/outbound/tailscale/node.rs
+@@ -915,0 +916,4 @@
++        let diagnostic = std::env::var("OXIDEPATH_TEST_TCP").unwrap_or_default();
++        let tx_batch = if diagnostic.contains("-wide") { 48 }
++            else if diagnostic.contains("-narrow") { 8 }
++            else { PACKET_BATCH };
+@@ -928 +932 @@
+-                count = outgoing.recv_many(&mut packets, PACKET_BATCH) => {
++                count = outgoing.recv_many(&mut packets, tx_batch) => {
+--- a/benchmarks/bench_tunnel.py
++++ b/benchmarks/bench_tunnel.py
+@@ -5 +5 @@
+-链路就绪后先下载再上传，各持续固定秒数。需要 `ip`、`tc`、`nft` 和 compat 中锁定的 Tailscale、Headscale、ZeroTier。
++诊断上传前只下载一秒用于预热。需要 `ip`、`tc`、`nft` 和 compat 中锁定的 Tailscale、Headscale、ZeroTier。
+@@ -29 +29,3 @@
+-QUEUE = 20_000
++QUEUE = int(os.environ.get("OXIDEPATH_TEST_QUEUE", "20000"))
++RATE = int(os.environ.get("OXIDEPATH_TEST_RATE_MBIT", "0"))
++RATE_ARGS = ["rate", f"{RATE}mbit"] if RATE else []
+@@ -160 +162 @@
+-                        "delay", f"{rtt / 2}ms", "loss", f"{loss}%", "seed", str(seeds[dev])], check=True)
++                        "delay", f"{rtt / 2}ms", "loss", f"{loss}%", "seed", str(seeds[dev]), *RATE_ARGS], check=True)
+@@ -162,0 +165,3 @@
++        if RATE and (queue.get("options", {}).get("rate", {}).get("rate") != RATE * 125000
++                     or queue["options"].get("limit") != QUEUE):
++            raise RuntimeError(f"incorrect netem rate/limit on {dev}: {queue}")
+@@ -192 +197 @@
+-        result[label + "_mbps"] = run(mode, options.seconds)
++        result[label + "_mbps"] = run(mode, 1 if mode == "d" else options.seconds)
+@@ -282 +287 @@
+-                                                 "limit", QUEUE, "delay", f"{rtt / 2}ms", "loss", f"{loss}%"), check=True)
++                                                 "limit", QUEUE, "delay", f"{rtt / 2}ms", "loss", f"{loss}%", *RATE_ARGS), check=True)
+@@ -296 +301,14 @@
+-                    return measure(run, pid, options, interfaces, path=peer.path, peer_pid=server.pid, link=(rtt, loss))
++                    result = measure(run, pid, options, interfaces, path=peer.path, peer_pid=server.pid, link=(rtt, loss))
++                    fields = "ms cwnd inflight acked next peer_window losses timeouts acks srtt_us min_us limited recovering packets sacked".split()
++                    samples = []
++                    policy = os.environ["OXIDEPATH_TEST_TCP"].split("-")[0]
++                    for line in (directory / "proxy.log").read_text(errors="replace").splitlines():
++                        parts = line.split()
++                        if len(parts) == 17 and parts[0]=='tcp_sample':
++                            assert parts[1].lower() == policy
++                            samples.append(dict(zip(fields, map(int, parts[2:]), strict=True)))
++                    if policy in ('cubic', 'reno', 'bbr', 'bbr3'):
++                        assert samples, "missing TCP counters"
++                        result['tcp'] = samples
++
++                    return result
+@@ -523 +541 @@
+-        "netem_seed": args.netem_seed,
++        "netem_seed": args.netem_seed, "rate_mbit": RATE, "queue_packets": QUEUE,
+@@ -543,0 +562 @@
++                        env=os.environ | {"OXIDEPATH_TEST_TCP": name},

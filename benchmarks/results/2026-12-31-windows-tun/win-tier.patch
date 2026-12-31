@@ -1,0 +1,244 @@
+--- a/vendor/netstack-smoltcp/src/tcp.rs
++++ b/vendor/netstack-smoltcp/src/tcp.rs
+@@ -5,0 +6 @@
++        Arc,
+@@ -7 +7,0 @@
+-        Arc,
+@@ -28 +27,0 @@
+-        mpsc::{unbounded_channel, Receiver, Sender, UnboundedReceiver, UnboundedSender},
+@@ -29,0 +29 @@
++        mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, unbounded_channel},
+@@ -34,0 +35 @@
++    Runner,
+@@ -37 +37,0 @@
+-    Runner,
+@@ -57,0 +58,2 @@
++    recv_buffer_size: u32,
++    recv_idle: bool,
+@@ -72 +74,9 @@
+-            recv_buffer: RingBuffer::new(vec![0u8; recv_buffer_size as usize]),
++            recv_buffer: RingBuffer::new(
++                if std::env::var("OXIDEPATH_TEST_RING").as_deref() == Ok("oxidepath") {
++                    vec![0u8; recv_buffer_size as usize]
++                } else {
++                    Vec::new()
++                },
++            ),
++            recv_buffer_size,
++            recv_idle: false,
+@@ -109,0 +120,21 @@
++    }
++
++    fn check_idle_receive(
++        &mut self,
++        now: Instant,
++        next_check: &mut Option<Instant>,
++    ) -> Option<RingBuffer<'static, u8>> {
++        if self.recv_buffer.capacity() == 0 || !self.recv_buffer.is_empty() {
++            self.recv_idle = false;
++            return None;
++        }
++        if self.recv_idle || self.recv_state == TcpSocketState::Closed {
++            self.recv_idle = false;
++            return Some(std::mem::replace(
++                &mut self.recv_buffer,
++                RingBuffer::new(Vec::new()),
++            ));
++        }
++        self.recv_idle = true;
++        *next_check = Some(now + Duration::from_secs(1));
++        None
+@@ -240 +271,3 @@
+-                    error!("invalid TCP err: {err}, src_ip: {src_ip}, dst_ip: {dst_ip}, payload: {payload:?}");
++                    error!(
++                        "invalid TCP err: {err}, src_ip: {src_ip}, dst_ip: {dst_ip}, payload: {payload:?}"
++                    );
+@@ -283,0 +317,2 @@
++        let mode = std::env::var("OXIDEPATH_TEST_RING").unwrap_or_default();
++        let lazy_read = mode != "oxidepath";
+@@ -305 +340,12 @@
+-                let (window, bridge) = receive.capacities(sockets.len());
++                let n = sockets.len();
++                let (mut window, mut bridge) = receive.capacities(n);
++                if n < 160 && lazy_read && (n < 144 || mode != "big144") {
++                    window = match mode.as_str() {
++                        "flat112" => 112 * 1024,
++                        "flat128" => 128 * 1024,
++                        "tier96" if n >= receive.large_slots => 96 * 1024,
++                        "tier128" if n >= receive.large_slots => 128 * 1024,
++                        _ => 160 * 1024,
++                    };
++                    bridge = 40 * 1024;
++                }
+@@ -391,0 +438,10 @@
++                if socket.can_recv() {
++                    control.recv_idle = false;
++                    if control.recv_buffer.capacity() == 0 {
++                        let size = control.recv_buffer_size;
++                        drop(control);
++                        let ring = RingBuffer::new(vec![0u8; size as usize]);
++                        control = connection.control.lock();
++                        control.recv_buffer = ring;
++                    }
++                }
+@@ -493,0 +550,5 @@
++                    let recycled = if lazy_read {
++                        control.check_idle_receive(before_poll, &mut next_check)
++                    } else {
++                        None
++                    };
+@@ -495,0 +557 @@
++                    drop(recycled);
+--- a/compat/platform_smoke.py
++++ b/compat/platform_smoke.py
+@@ -141 +141,28 @@
+-        read_head(stream)
++        request = read_head(stream)
++        if host == TUN_LOAD_HOST and request.startswith(b"GET /hold-uploads "):
++            stream.sendall(b"ready")
++            for _ in range(4):
++                if receive(stream, len(TUN_CHUNK)) != TUN_CHUNK:
++                    raise ValueError("wrong upload")
++            for _ in range(4):
++                stream.sendall(TUN_CHUNK)
++            if not self.server.resume.wait(240):
++                raise TimeoutError("held for too long")
++            stream.settimeout(90)
++            if receive(stream, 4) != b"wake":
++                raise ValueError("bad resume marker")
++            stream.sendall(b"done")
++            return
++        if host == TUN_LOAD_HOST and request.startswith(b"GET /ring/"):
++            _, direction, chunks = request.split(b" ")[1].split(b"/")[1:]
++            assert int(chunks) in (256, 2048)
++            if direction == b"down":
++                for _ in range(int(chunks)):
++                    stream.sendall(TUN_CHUNK)
++            else:
++                stream.sendall(b"ready")
++                for _ in range(int(chunks)):
++                    if receive(stream, len(TUN_CHUNK)) != TUN_CHUNK:
++                        raise ValueError("unexpected POST content")
++            stream.sendall(b"done")
++            return
+@@ -1174,0 +1202,93 @@
++    def connection_memory(self):
++        node = self.fixtures.node_server
++        node.resume = threading.Event()
++        held = []
++        def pair():
++            time.sleep(0.01)
++            stream = socket.create_connection((TUN_LOAD_HOST, 80), timeout=90)
++            try:
++                stream.sendall(b"GET /hold-uploads HTTP/1.0\r\nHost: smoke\r\n\r\n")
++                if receive(stream, 5) != b"ready":
++                    raise ValueError("missing server acknowledgement")
++                for _ in range(4):
++                    stream.sendall(TUN_CHUNK)
++                for _ in range(4):
++                    if receive(stream, len(TUN_CHUNK)) != TUN_CHUNK:
++                        raise ValueError("wrong download")
++                return stream
++            except BaseException:
++                stream.close()
++                raise
++
++        with contextlib.ExitStack() as cleanup:
++            try:
++                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
++                    for count in (32, 128, 256, 512):
++                        for stream in pool.map(lambda _: pair(), range(count - len(held))):
++                            held.append(cleanup.enter_context(stream))
++                        self.memory[f"{count}.held"] = self.host.rss()
++                        print("held-rss", os.environ["OXIDEPATH_TEST_RING"], count, self.memory, flush=True)
++                        if count == 128:
++                            self.ring_rates(held=128)
++                        if count == 512:
++                            time.sleep(3)
++                            self.memory["512.idle"] = self.host.rss()
++                            for stream in held:
++                                stream.sendall(b"wake")
++            finally:
++                node.resume.set()
++            for stream in held:
++                if receive(stream, 4) != b"done":
++                    raise ValueError("missing reply")
++        time.sleep(28)
++        self.memory["512.settled"] = self.host.rss()
++
++
++    def ring_rates(self, held=0):
++        def host_tcp():
++            import ctypes
++            mib = (ctypes.c_uint32 * 15)()
++            status = ctypes.windll.iphlpapi.GetTcpStatisticsEx(ctypes.byref(mib), socket.AF_INET)
++            if status:
++                raise OSError(status, "GetTcpStatisticsEx")
++            return list(mib[9:12])
++
++        def send(direction, chunks):
++            with socket.create_connection((TUN_LOAD_HOST, 80), timeout=30) as stream:
++                stream.sendall(f"GET /ring/{direction}/{chunks} HTTP/1.0\r\nHost: smoke\r\n\r\n".encode())
++                if direction == "down":
++                    for _ in range(chunks):
++                        if receive(stream, len(TUN_CHUNK)) != TUN_CHUNK:
++                            raise ValueError("bad download")
++                else:
++                    if receive(stream, 5) != b"ready":
++                        raise ValueError("not ready")
++                    for _ in range(chunks):
++                        stream.sendall(TUN_CHUNK)
++                if receive(stream, 4) != b"done":
++                    raise ValueError("no receipt")
++
++        if not held:
++            self.bursts = []
++        for count, chunks in [(1, 2048), (8, 256)]:
++            for index in range(3):
++                for direction in ("down", "up"):
++                    with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
++                        before = host_tcp()
++                        t = time.perf_counter()
++                        jobs = [pool.submit(send, direction, chunks) for _ in range(count)]
++                        for job in jobs:
++                            job.result()
++                        elapsed = time.perf_counter() - t
++                        delta = [(b-a) & 0xffffffff for a, b in zip(before, host_tcp())]
++                    size = count * chunks * len(TUN_CHUNK)
++                    self.bursts.append({"held":held, "index":index, "flows":count, "mode":direction, "bytes":size,
++                                        "tcp_segments_in_out_retrans":delta, "seconds":elapsed, "mbps":size*8e-6/elapsed})
++                    print("ring", os.environ["OXIDEPATH_TEST_RING"], self.bursts[-1], flush=True)
++        if held:
++            return
++        self.memory["burst.loaded"] = self.host.rss()
++        time.sleep(28)
++        self.memory["burst.settled"] = self.host.rss()
++        return "ok"
++
+@@ -1286,0 +1407,2 @@
++            self.ring_rates()
++            self.connection_memory()
+@@ -1548,6 +1670,9 @@
+-    with Fixtures() as fixtures:
+-        programs = {}
+-        if arguments.reference:
+-            programs["mihomo"] = arguments.reference
+-        programs["oxidepath"] = arguments.program
+-        for name, program in programs.items():
++    programs = {}
++    if arguments.reference:
++        programs["mihomo"] = arguments.reference
++    programs["oxidepath"] = arguments.program
++    for name in ('flat112', 'flat128', 'flat160', 'tier96', 'tier128', 'big144'):
++        programs[name] = arguments.program
++    for name, program in programs.items():
++        with Fixtures() as fixtures:
++            os.environ["OXIDEPATH_TEST_RING"] = name
+@@ -1557 +1682 @@
+-                          arguments.windows_strict, arguments.route_recovery)
++                          arguments.windows_strict, route_recovery=False)
+@@ -1564,0 +1690 @@
++            report[name]["bursts"] = getattr(smoke, "bursts", [])
+@@ -1566,0 +1693,2 @@
++    for name in ('flat112', 'flat128', 'flat160', 'tier96', 'tier128', 'big144'):
++        failures += compare(report[name]["results"], reference["results"])

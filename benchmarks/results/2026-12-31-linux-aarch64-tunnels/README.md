@@ -560,3 +560,60 @@ python3 -B benchmarks/bench_tunnel_memory.py --summarize tmp/zt-history-verified
 | probe | 819ccee | 24.0 | 27.9 / 27.9 / 28.0 / 28.0 | 28.2 | 25.1 |
 
 旧版在未协商 SACK 时由首个检查点的 39.2 增至 70.6 MiB，修复版由 35.5 变为 34.1 MiB。BBRv3 触发重传后旧版由 42.3 增至 86.9 MiB，修复版四个读数均在 27.9 至 28.0 MiB 之间。两组均已消除本次复现的持续增长。这里只测了 ZeroTier 内的 TCP 和一次受控丢包，不能外推到所有隧道的所有报文序列。
+
+## Tailscale 上传和拥塞控制
+
+在 f5d14db 上用 `git apply --unidiff-zero` 应用[诊断补丁](ts-send-diagnostics.patch)。[工作流 53036321823](https://github.com/Fu021/Oxidepath/actions/runs/53036321823) 构建 Linux ARM64 musl 优化包，解包后可执行文件 SHA-256 为 `d3ce1b17ff7679794b43c0a87d06aec64b466bf87808e0bd3bb7fa1cf821059e`。诊断版按名称选择算法并约每 250 ms 输出一次采样。仅下载 1 秒预热，上传结束后等待对端确认接收的总字节数。各程序每轮轮换次序，使用相同的丢包种子，核实全程直连。诊断版没有 819ccee 的历史记录回收，RSS 只用于本组内比较。meow-rs 的支持范围见[试跑](meow-tunnels.json)。
+
+```sh
+python3 -B benchmarks/bench_tunnel.py "mihomo=$mihomo" \
+  "cubic-fixed-prior=$binary" "bbr=$binary" "bbr3=$binary" \
+  --networks tailscale --body random --diagnostics --links 170:0.5 --rounds 3 \
+  --seconds 20 --netem-seed 20261231 > tmp/tx-loss-multi.jsonl
+```
+
+- `cubic-base` 为原 CUBIC，`cubic-fixed-prior` 固定拥塞避免阶段的曲线起点、区分退让前的窗口、超时后重置峰值。`-wide` 同时把一次发送的上限从 32 提高到 48。`bbr` 和 `bbr3` 分别选择已有的 BBR 和 BBRv3 实现。
+- [tx-loss](tx-loss.jsonl) 和 [tx-packets](tx-packets.jsonl) 各一轮，在上面程序列表中的 `cubic-fixed-prior` 前插入 `cubic-base`，前者还在其后加入 `cubic-fixed-prior-wide`。[tx-loss-multi](tx-loss-multi.jsonl) 和 [tx-packets-multi](tx-packets-multi.jsonl) 各三轮。四组均为 170 ms RTT、每向丢包 0.5%，名字含 `packets` 的使用 `--segment-before-netem`，即在进入队列前分段。另一组保留分段卸载，不能横向比较丢弃个数。
+- [tx-clean](tx-clean.jsonl) 为 50 ms RTT、无损，12 秒。[tx-limit](tx-limit.jsonl) 使用 `OXIDEPATH_TEST_RATE_MBIT=30 OXIDEPATH_TEST_QUEUE=248` 和 `--segment-before-netem`，双向各 30 Mbit/s、队列上限 248 个包，100 ms RTT，无随机丢包，15 秒。[tx-short](tx-short.jsonl) 为 20 ms RTT、每向丢包 0.2%、先分段、12 秒。[tx-local](tx-local.jsonl) 无额外延迟与丢包，保留卸载，10 秒。均为三轮。
+
+下表按列取中位数。CPU 按实际时间和上传吞吐折算，RSS 单位为 MiB。内部计数来自本轮累计确认字节最多的 TCP 连接。RTT 取这一连接的平滑值，判丢率与超时取最后一条采样中的累计值，可能漏掉最后一小段。判丢率是判丢次数除以发送报文数，与上行 `up0` 队列的净丢弃数口径不同。
+
+| 场景 | 程序 | 上传 Mbit/s | 实际秒数 | CPU 秒/GiB | 负载前 / 峰值 RSS | 平滑 RTT 中位数 / 最大值（ms） | 判丢 % | 超时 | 上行队列丢弃 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| tx-loss | mihomo | 2.97 | 51.0 | 24.88 | 49.4 / 81.7  | — / — | — | — | 16 |
+| tx-loss | cubic-base | 1.84 | 38.0 | 100.71 | 25.4 / 26.8  | 170 / 300 | 2.17 | 0 | 30 |
+| tx-loss | cubic-fixed-prior | 1.77 | 41.5 | 87.09 | 25.3 / 26.8  | 170 / 261 | 0.80 | 0 | 30 |
+| tx-loss | cubic-fixed-prior-wide | 1.65 | 43.3 | 90.61 | 25.3 / 27.0  | 170 / 171 | 0.49 | 0 | 26 |
+| tx-loss | bbr | 35.45 | 21.1 | 30.63 | 25.3 / 42.7  | 170 / 195 | 0.70 | 0 | 107 |
+| tx-loss | bbr3 | 26.72 | 21.0 | 35.77 | 25.3 / 40.2  | 170 / 311 | 0.78 | 0 | 96 |
+| tx-packets | mihomo | 1.01 | 64.7 | 48.88 | 48.8 / 59.3  | — / — | — | — | 39 |
+| tx-packets | cubic-base | 1.63 | 45.2 | 102.24 | 25.3 / 26.8  | 171 / 277 | 2.64 | 0 | 43 |
+| tx-packets | cubic-fixed-prior | 1.33 | 50.9 | 94.31 | 25.3 / 27.2  | 171 / 309 | 3.24 | 0 | 39 |
+| tx-packets | bbr | 2.77 | 27.4 | 125.30 | 25.3 / 28.4  | 170 / 231 | 2.99 | 0 | 44 |
+| tx-packets | bbr3 | 21.09 | 21.9 | 42.43 | 25.3 / 40.5  | 170 / 274 | 0.96 | 0 | 267 |
+| tx-loss-multi | mihomo | 3.01 | 41.5 | 30.29 | 49.2 / 78.8  | — / — | — | — | 16 |
+| tx-loss-multi | cubic-fixed-prior | 1.62 | 48.3 | 90.67 | 25.3 / 27.1  | 170 / 201 | 2.25 | 0 | 30 |
+| tx-loss-multi | bbr | 2.76 | 28.0 | 112.47 | 25.3 / 28.1  | 171 / 307 | 3.27 | 0 | 37 |
+| tx-loss-multi | bbr3 | 41.04 | 21.0 | 26.59 | 25.3 / 48.9  | 170 / 192 | 0.81 | 0 | 106 |
+| tx-packets-multi | mihomo | 1.00 | 67.8 | 51.09 | 49.5 / 62.9  | — / — | — | — | 38 |
+| tx-packets-multi | cubic-fixed-prior | 1.29 | 52.6 | 86.29 | 25.3 / 26.9  | 171 / 213 | 3.07 | 0 | 39 |
+| tx-packets-multi | bbr | 18.09 | 22.2 | 54.28 | 25.3 / 34.2  | 170 / 203 | 0.83 | 0 | 168 |
+| tx-packets-multi | bbr3 | 43.19 | 21.3 | 30.77 | 25.3 / 46.1  | 171 / 187 | 0.79 | 0 | 467 |
+| tx-clean | mihomo | 511.55 | 12.2 | 7.63 | 49.2 / 370.8  | — / — | — | — | 0 |
+| tx-clean | cubic-fixed-prior | 606.93 | 12.3 | 6.63 | 25.3 / 83.5  | 51 / 60 | 0.00 | 0 | 0 |
+| tx-clean | bbr | 594.74 | 12.3 | 6.87 | 25.3 / 75.8  | 51 / 56 | 0.00 | 0 | 0 |
+| tx-clean | bbr3 | 601.36 | 12.2 | 7.68 | 25.3 / 66.1  | 51 / 55 | 0.00 | 0 | 0 |
+| tx-limit | mihomo | 12.82 | 19.4 | 282.22 | 48.9 / 81.6  | — / — | — | — | 2788 |
+| tx-limit | cubic-fixed-prior | 26.26 | 16.8 | 93.37 | 25.3 / 29.6  | 129 / 140 | 0.35 | 0 | 156 |
+| tx-limit | bbr | 25.66 | 16.9 | 91.87 | 25.3 / 30.2  | 117 / 140 | 0.96 | 0 | 431 |
+| tx-limit | bbr3 | 26.02 | 16.7 | 91.66 | 25.3 / 30.0  | 102 / 140 | 0.79 | 0 | 346 |
+| tx-short | mihomo | 15.79 | 16.6 | 33.85 | 49.4 / 84.9  | — / — | — | — | 55 |
+| tx-short | cubic-fixed-prior | 17.58 | 14.7 | 46.00 | 25.4 / 29.9  | 20 / 30 | 1.40 | 0 | 50 |
+| tx-short | bbr | 32.67 | 15.0 | 41.25 | 25.4 / 38.1  | 20 / 47 | 21.68 | 0 | 134 |
+| tx-short | bbr3 | 202.19 | 12.2 | 17.36 | 25.4 / 53.2  | 21 / 45 | 1.06 | 0 | 507 |
+| tx-local | mihomo | 1547.64 | 10.1 | 7.00 | 49.8 / 304.7  | — / — | — | — | 0 |
+| tx-local | cubic-fixed-prior | 1477.85 | 10.1 | 5.36 | 25.5 / 83.4  | 4 / 9 | 0.00 | 0 | 0 |
+| tx-local | bbr | 1414.35 | 10.1 | 5.58 | 25.5 / 82.9  | 4 / 8 | 0.00 | 0 | 0 |
+| tx-local | bbr3 | 1412.64 | 10.1 | 5.58 | 25.5 / 87.8  | 4 / 13 | 0.00 | 0 | 0 |
+
+BBRv3 在 170 ms、每向 0.5% 随机丢包的两种队列中都改善上传。三轮保留分段卸载时为 23.31 / 57.12 / 41.04 Mbit/s，逐包丢失时为 63.16 / 43.19 / 17.47 Mbit/s。逐包丢失时 BBR 的三轮分别为 6.46 / 32.61 / 18.09 Mbit/s，最后一轮略高于 BBRv3。20 ms、每向 0.2% 时 BBRv3 也有提升。无随机丢包时，50 ms 无损链路与 30 Mbit/s 限速链路下，相对修正后的 CUBIC 中位数都低约 1%，零附加延迟时低 4.4%。以上均为定向上传试验，不能替代双向生产构建的对照。
