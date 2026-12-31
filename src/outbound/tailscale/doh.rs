@@ -11,7 +11,6 @@ use std::{
 };
 
 use hickory_proto::op::Message;
-use tokio::sync::Mutex;
 use url::{Host, Url};
 
 use super::{forward::Forwarder, tailcfg};
@@ -101,7 +100,7 @@ impl Plan {
 pub(super) struct Client {
     url: Url,
     targets: Box<[Target]>,
-    session: Mutex<Option<transport::Session>>,
+    pool: transport::Pool,
 }
 
 impl Client {
@@ -129,7 +128,7 @@ impl Client {
         Some(Self {
             url,
             targets,
-            session: Mutex::new(None),
+            pool: transport::Pool::default(),
         })
     }
 

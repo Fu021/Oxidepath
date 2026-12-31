@@ -49,7 +49,7 @@ enum Sender {
     H2(http2::SendRequest<Full<Bytes>>),
 }
 
-pub(super) struct Session {
+struct Session {
     sender: Sender,
     driver: Arc<AbortOnDropHandle<()>>,
     last_used: Arc<Mutex<Instant>>,
@@ -110,6 +110,72 @@ impl Session {
     }
 }
 
+/// A new handshake must not block delivery of an answer from another connection.
+/// Serialize handshakes so concurrent queries share the first HTTP/2 session.
+#[derive(Default)]
+pub(super) struct Pool {
+    idle: Mutex<Option<Session>>,
+    dialing: tokio::sync::Mutex<()>,
+    returned: tokio::sync::Notify,
+}
+
+impl Pool {
+    fn take(&self) -> Option<Session> {
+        let mut idle = self.idle.lock().unwrap();
+        let session = idle.take()?;
+        if session.driver.is_finished() {
+            return None;
+        }
+        *idle = session.share();
+        Some(session)
+    }
+
+    fn recycle(&self, session: Session) {
+        let mut idle = self.idle.lock().unwrap();
+        if idle.as_ref().is_none_or(|other| other.driver.is_finished()) {
+            *idle = Some(session);
+            drop(idle);
+            self.returned.notify_one();
+        }
+    }
+
+    fn discard(&self, session: &Session) {
+        let mut idle = self.idle.lock().unwrap();
+        if idle
+            .as_ref()
+            .is_some_and(|other| Arc::ptr_eq(&other.driver, &session.driver))
+        {
+            *idle = None;
+        }
+    }
+
+    async fn checkout(
+        &self,
+        connect: impl Future<Output = io::Result<Session>>,
+    ) -> io::Result<(Session, bool)> {
+        let _dialing = self.dialing.lock().await;
+        tokio::pin!(connect);
+        loop {
+            if let Some(session) = self.take() {
+                return Ok((session, true));
+            }
+            // An HTTP/1.1 request can finish while the next connection is
+            // opening. Prefer the returned session and drop the pending dial.
+            tokio::select! {
+                biased;
+                () = self.returned.notified() => {}
+                result = &mut connect => {
+                    let session = result?;
+                    if let Some(shared) = session.share() {
+                        *self.idle.lock().unwrap() = Some(shared);
+                    }
+                    return Ok((session, false));
+                }
+            }
+        }
+    }
+}
+
 impl Client {
     async fn dial(&self, forwarder: &Forwarder) -> io::Result<BoxedProxyStream> {
         // Try the next address immediately on failure, or after a short head start.
@@ -159,23 +225,10 @@ impl Client {
         Ok(Session::new(Sender::H1(sender), driver))
     }
 
-    async fn checkout(&self, forwarder: &Forwarder) -> io::Result<(Session, bool)> {
-        let mut slot = self.session.lock().await;
-        if let Some(session) = slot.take()
-            && !session.driver.is_finished()
-        {
-            *slot = session.share();
-            return Ok((session, true));
-        }
-        let session = self.connect(forwarder).await?;
-        *slot = session.share();
-        Ok((session, false))
-    }
-
     pub(super) async fn post(&self, forwarder: &Forwarder, body: Bytes) -> io::Result<Bytes> {
         let mut retried = false;
         loop {
-            let (mut session, cached) = self.checkout(forwarder).await?;
+            let (mut session, cached) = self.pool.checkout(self.connect(forwarder)).await?;
             let url = &self.url;
             let request = match session.sender {
                 Sender::H1(_) => Request::post(&url[Position::BeforePath..Position::AfterQuery]),
@@ -190,13 +243,7 @@ impl Client {
             let response = match session.send(request).await {
                 Ok(response) => response,
                 Err(error) => {
-                    let mut slot = self.session.lock().await;
-                    if slot
-                        .as_ref()
-                        .is_some_and(|other| Arc::ptr_eq(&other.driver, &session.driver))
-                    {
-                        *slot = None;
-                    }
+                    self.pool.discard(&session);
                     if !cached || retried {
                         return Err(io::Error::other(error));
                     }
@@ -219,9 +266,67 @@ impl Client {
                 .to_bytes();
             *session.last_used.lock().unwrap() = Instant::now();
             if matches!(session.sender, Sender::H1(_)) {
-                self.session.lock().await.get_or_insert(session);
+                self.pool.recycle(session);
             }
             return Ok(packet);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn http1_session() -> (Session, tokio::io::DuplexStream) {
+        let (client, server) = tokio::io::duplex(1024);
+        let (sender, driver) = http1::handshake(TokioIo::new(client)).await.unwrap();
+        (Session::new(Sender::H1(sender), driver), server)
+    }
+
+    #[tokio::test]
+    async fn finished_http1_request_can_satisfy_a_pending_dial() {
+        let pool = Pool::default();
+        let (session, _server) = http1_session().await;
+        let waiting = pool.checkout(std::future::pending());
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        pool.recycle(session);
+        let (reused, cached) = timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cached && matches!(reused.sender, Sender::H1(_)));
+        assert!(pool.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_request_does_not_discard_a_different_connection() {
+        let pool = Pool::default();
+        let (failed, _first) = http1_session().await;
+        let (ready, _second) = http1_session().await;
+        let driver = ready.driver.clone();
+        pool.recycle(ready);
+        pool.discard(&failed);
+        assert!(Arc::ptr_eq(&pool.take().unwrap().driver, &driver));
+    }
+
+    #[tokio::test]
+    async fn cancelling_checkout_leaves_the_next_handshake_available() {
+        let pool = Pool::default();
+        {
+            let waiting = pool.checkout(std::future::pending());
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+        }
+        let failed = pool.checkout(async { Err(io::ErrorKind::NotConnected.into()) });
+        assert_eq!(
+            timeout(Duration::from_secs(1), failed)
+                .await
+                .unwrap()
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::NotConnected
+        );
     }
 }

@@ -2,6 +2,7 @@
 
 from base64 import urlsafe_b64decode
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, ExitStack
 from http.server import ThreadingHTTPServer
 import json
@@ -12,7 +13,7 @@ import ssl
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import time
 from typing import NamedTuple
 from urllib.parse import urlsplit, parse_qs
@@ -46,6 +47,8 @@ class Handler(DnsHttpUpstream):
 
     def reply(self, packet):
         name, _ = read_name(packet, 12)
+        if before_reply := getattr(self.server, "before_reply", None):
+            before_reply(name)
         host = self.headers["Host"].partition(":")[0]
         agent = self.headers.get("User-Agent", "")
         if agent.startswith(("tailscaled/", "oxidepath/")):
@@ -195,6 +198,52 @@ def rename_sessions(lab):
             for name, key in before.items()}
 
 
+def available_session(lab):
+    """Pause the second TLS handshake until both DNS replies can use the first connection."""
+    server, = (s for s in lab.endpoints if s.server_address == ("8.8.8.8", 443))
+    active, dialing = Event(), Event()
+    answer, accept = Event(), Event()
+    first, second = "active.public.test", "waiter.public.test"
+    original = server.get_request
+
+    def hold_response(name):
+        if name == first + ".":
+            active.set()
+            if not answer.wait(10):
+                raise RuntimeError("first answer was not released")
+
+    def hold_handshake():
+        if active.is_set():
+            dialing.set()
+            if not accept.wait(10):
+                raise RuntimeError("second handshake was not released")
+        return original()
+
+    server.before_reply = hold_response
+    server.get_request = hold_handshake
+    with ThreadPoolExecutor(2) as workers:
+        try:
+            a = workers.submit(dns_query, lab.dns, first, 1)
+            if not active.wait(5):
+                raise RuntimeError("first request did not reach the HTTP/1.1 resolver")
+            b = workers.submit(dns_query, lab.dns, second, 1)
+            if not dialing.wait(5):
+                raise RuntimeError("second request did not dial the busy resolver")
+            answer.set()
+            done, _ = wait([a, b], timeout=2)
+        finally:
+            answer.set()
+            accept.set()
+            server.get_request = original
+            del server.before_reply
+        replies = [a.result(), b.result()]
+        return {
+            "tailscale-doh-busy-delivered": [a in done, b in done],
+            "tailscale-doh-busy-reused": server.sessions[first + "."] == server.sessions[second + "."],
+            "tailscale-doh-busy-answers": replies,
+        }
+
+
 def observe(binary, h2_fixture):
     with resolver_lab(binary, h2_fixture) as lab:
         dns, endpoints = lab.dns, lab.endpoints
@@ -218,6 +267,7 @@ def observe(binary, h2_fixture):
             second = sessions.get("v6." + suffix)
             results["tailscale-doh-reuse-" + suffix[:-1]] = bool(first and first[1] and first == second)
         results.update(rename_sessions(lab))
+        results.update(available_session(lab))
         return results
 
 
