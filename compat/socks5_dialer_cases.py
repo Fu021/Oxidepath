@@ -46,12 +46,34 @@ def exercise_socks5_dialer(binary, reference, running_service, socks_address):
     ))
     cases.extend([("ss", "group"), ("ss", "deny"), ("ss-uot1", "middle")])
     cases.extend((name, "ipv6") for name in ("ss", "ss-uot1", "ss-uot2", "socks", "vmess"))
+    cases.extend((name, mode) for name in ("socks", "ss") for mode in ("burst", "middle-burst"))
     return {
         f"socks5-dialer-{name}-{mode}": relay_case(
             binary, reference, running_service, socks_address, *nodes[name], mode,
         )
         for name, mode in cases
     }
+
+
+def burst_replies(relay, peer, client, proxy, socks_address):
+    # 一次请求后可收到多条来自不同地址的回复。交替使用两种头长，跨过两个 16 包的批次。
+    frames = []
+    total = 0
+    for index in range(37):
+        payload = bytes([index]) * index
+        host = "::1" if index % 2 else LOOPBACK
+        frame = b"\0\0\0" + socks_address(host, 13000 + index) + payload
+        relay.sendto(frame, peer)
+        frames.append(frame)
+        total += len(payload)
+    received = []
+    for _ in frames:
+        try:
+            received.append(client.recvfrom(65535))
+        except TimeoutError:
+            break
+    expected = [(frame, (LOOPBACK, proxy)) for frame in frames]
+    return {"received": len(received), "exact": sorted(received) == sorted(expected)}, total
 
 
 def relay_case(binary, reference, running_service, socks_address, inbound, outbound, mode):
@@ -69,7 +91,7 @@ def relay_case(binary, reference, running_service, socks_address, inbound, outbo
             ],
             "rules": (["NETWORK,UDP,REJECT"] if mode == "deny" else []) + ["MATCH,DIRECT"],
         }
-        middle = mode == "middle"
+        middle = mode in ("middle", "middle-burst")
         via_group = mode in ("group", "group-disabled", "disabled-group")
         proxies = [
             {
@@ -122,6 +144,12 @@ def relay_case(binary, reference, running_service, socks_address, inbound, outbo
                     break
                 received += len(payload)
                 sent.append(forwarded == returned == packet and source == (LOOPBACK, proxy))
+            extra, reply_bytes = {}, None
+            if mode.endswith("burst") and sent:
+                burst, size = burst_replies(relay, peer, client, proxy, socks_address)
+                extra["burst"] = burst
+                if burst["exact"]:
+                    reply_bytes = received + size
             relay_port = relay.getsockname()[1]
 
             def forwarded_through_first(state):
@@ -136,7 +164,7 @@ def relay_case(binary, reference, running_service, socks_address, inbound, outbo
             return {
                 "datagrams": sent, "control": wait_association(upstream),
                 "via": forwarded_through_first(remote), "peers": len(peers),
-                **tracking(local, before, relay_port, mid, received),
+                **extra, **tracking(local, before, relay_port, mid, received, reply_bytes=reply_bytes),
             }
 
 

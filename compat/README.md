@@ -27,7 +27,7 @@ python3 compat/behavior.py compare behavior.json
 
 `record` 的每个工作进程有独立的网络和进程命名空间，默认同时运行 CPU 核数两倍的用例组。`--shard 2/4` 只运行四份中的第二份，按 `durations.json` 中的耗时分配。加上 `--reference` 时另记录两轮固定版。与基线不符的组等其他进程结束后单独重跑一次，两轮中有一轮实际返回了基线值的项视为一致，缺项与返回 `null` 分开判断。`compare` 会对这些组给出警告。分片记录在 `first_differences` 中保留首次不同的值，在 `retry_differences` 中保留重跑时与首次已匹配项不同的值。`compare` 只读取记录。每个分片必须有候选记录，记录固定版时两个轮次都要齐全。漏跑、重复、多出计划之外的组、执行失败或与对应的预期值不同都会报错。JSON 对象的键序可以不同，列表顺序必须相同，布尔值与数字分开比较。改正基线后可用原来的记录重新比较。`--durations compat/durations.json` 可更新耗时。
 
-`expected.json` 保存固定版的 14,289 项主对照结果。其中 14,263 项要求候选与固定版一致，另有 26 项按 `observations.py` 的 `DEVIATIONS` 检查。前置直连时的代理节点解析占 6 项，SOCKS5 拨号重试、统一延迟、DNS 规则集加载、清空 DNS 缓存和 Hysteria2 Realm 客户端各占 1 项，配置查询命令 `yq` 占 15 项。独立脚本在各自的 `KEPT` 中记录差异，单独计数。文中 `#` 加数字指 mihomo 仓库的 issue 或拉取请求。
+`expected.json` 保存固定版的 14,293 项主对照结果。其中 14,267 项要求候选与固定版一致，另有 26 项按 `observations.py` 的 `DEVIATIONS` 检查。前置直连时的代理节点解析占 6 项，SOCKS5 拨号重试、统一延迟、DNS 规则集加载、清空 DNS 缓存和 Hysteria2 Realm 客户端各占 1 项，配置查询命令 `yq` 占 15 项。独立脚本在各自的 `KEPT` 中记录差异，单独计数。文中 `#` 加数字指 mihomo 仓库的 issue 或拉取请求。
 
 本次升级新增 20 项主对照，覆盖 Mieru 半包读取期限、端口、UID 与 DSCP 的越界值、命名监听器数字端口、代理组测速的 `keep-fixed=true` 和无效参数、Sudoku v1 的 `padding-rate` 与 v2 专用选项校验，以及 v2 两个密钥生成命令。旧式 Shadowsocks 链接的 2 项和 Trojan 的 4 项已从主差异中移除，独立的 URL 用例也取消了 2 项例外。GeoSite 和 GeoIP 更新失败时，Go protobuf 在不同架构的 `proto:` 后可能使用普通空格或不换行空格，比较时仅统一该条报错中的这个字符。
 
@@ -224,6 +224,8 @@ Shadowsocks 2022 UDP 包长用例（`compat/ss2022_datagram_cases.py`）覆盖 A
 原生 UDP 拨号链用例（`compat/datagram_chain_cases.py`）让 Shadowsocks 或 ShadowsocksR 节点通过显式前置代理连接回环中继。51 组对照覆盖 20 种前置协议或传输组合、两层与三层代理、主机名、IPv6 中继、选择组和拒绝规则。客户端从同一源端口交替向两个目标发送数据，校验回包、空载荷和关联复用。另在前置代理上核对中继目标，在本地控制器上逐跳核对选路和字节计数，关闭首跳后等待所有相关 UDP 连接消失。最后的 768 字节载荷大于前三个报文连同封装的总量，用于确认各层计数已经记入最后一包。ShadowsocksR 的回环互通只测 `origin` 和 `plain`，使用与其 UDP 报文格式相同的 Shadowsocks 流加密入站。
 
 SOCKS5 拨号链用例（`compat/socks5_dialer_cases.py`）让固定版运行首跳服务，最后一跳用回环 SOCKS5 服务记录协商与中继。上游写出中继地址后再登记控制连接，测试分别读取请求和登记结果，避免在登记之前就按空队列判为未连接。38 项检查覆盖同一关联交替发送 IPv4、IPv6 空载荷与 IPv4、回复源端口变化、选择组和三层中继。控制器需要分别显示内层与全局计数，删除内层记录会结束整条 UDP 链。自 v1.19.36 起，Shadowsocks 的 UoT v1 与 v2 内层上传均只计载荷。显式首跳为 Shadowsocks 或 SOCKS5 时，禁用该节点或选择组的 UDP 不会阻止拨号链使用它的 UDP 能力。前一跳按规则拒绝 UDP 时，只能建立控制连接。
+
+另有 4 项突发回复对照。首跳分别使用 SOCKS5 或 Shadowsocks，再选择是否增加一跳 SOCKS5。末端在同一 UDP 会话连续发回 37 条报文，交替使用 IPv4、IPv6 源地址，逐包改变端口和载荷长度，含一条空载荷。核对客户端收到的完整报文集合、代理端口、每跳上传与下载字节数，以及控制器关闭会话后的清理。
 
 节点宽松性用例对 18 种出站类型分别检查空名称、空服务器、端口 0、超出范围、负数、字符串、空字符串和缺省端口的配置检查结果。与固定版一致，空名称和空服务器可以加载（Mieru 除外，Sudoku 要求服务器），端口按弱类型读取，范围到拨号时才检查；缺省或空字符串端口报错，Hysteria 与 Hysteria2 的端口可省略。空名称节点出现在控制器列表中，可被代理组引用并转发。空服务器在解析时失败。经记录请求的 HTTP CONNECT 拨号代理连接时，13 种出站对 0、65535、65536、70000 和 -1 端口的请求与固定版一致：超出范围或负数的端口按 0 端口发起 CONNECT，AnyTLS 按 16 位回绕（70000 为 4464，-1 为 65535），Mieru 与 Sudoku 在配置检查时拒绝 0 及超出范围的端口。不经拨号代理时，固定版对超出范围的端口报告无效端口，Oxidepath 向 0 端口拨号，两者都不建立连接。证书指纹无效（含浏览器名称）时，HTTP、SOCKS5 的 TLS、Hysteria、Hysteria2、TUIC 和 Restls 插件在配置检查时报错，Trojan、VLESS、VMess、AnyTLS、TrustTunnel、GOST Relay 及 Shadowsocks 的 v2ray-plugin、shadow-tls 插件照常加载，连接时与固定版一样在 TCP 连通后、发出 ClientHello 前断开；格式有效但不匹配的指纹照常握手，不走 TLS 的节点忽略该字段。
 

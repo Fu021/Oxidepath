@@ -46,7 +46,7 @@ pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const ASSOCIATE_TIMEOUT: Duration = Duration::from_secs(10);
 const QUEUE_SIZE: usize = 128;
 const MAX_CLIENTS: usize = 1024;
-/// 直连会话每次被唤醒后最多连续转发的回包数。
+/// 直连和 SOCKS5 会话每次被唤醒后最多连续转发的回包数。
 const REPLY_BATCH: usize = 16;
 
 pub(super) struct Packet {
@@ -724,7 +724,7 @@ async fn send_reply(
     encoded: &mut Vec<u8>,
 ) {
     if let Some(guard) = guard {
-        // 同一轮 select 里关闭通知和回包可能同时就绪。直接转发还会一次取出
+        // 同一轮 select 里关闭通知和回包可能同时就绪。直连和 SOCKS5 还会一次取出
         // 多个包，因此每次计数、回送前都要确认会话没有被控制器关闭。
         if *guard.cancelled.borrow() {
             return;
@@ -1348,9 +1348,24 @@ async fn serve_session(
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_socks5(relay, &mut proxy_buffer) => {
-                let Ok(size) = result else { break };
-                let Some((source, payload)) = parse_reply(&proxy_buffer[..size]) else { break };
-                send_reply(reply.as_mut(), source, payload, &reverse, guard.as_ref(), &mut encoded).await;
+                let mut result = result;
+                let mut remaining = REPLY_BATCH;
+                let failed = loop {
+                    let Ok(size) = result else { break true };
+                    let Some((source, payload)) = parse_reply(&proxy_buffer[..size]) else { break true };
+                    send_reply(reply.as_mut(), source, payload, &reverse, guard.as_ref(), &mut encoded).await;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break false;
+                    }
+                    let Some(next) = association.as_ref().and_then(|relay| relay.datagrams.try_recv(&mut proxy_buffer)) else {
+                        break false;
+                    };
+                    result = next;
+                };
+                if failed {
+                    break;
+                }
                 expires = Instant::now() + IDLE_TIMEOUT;
             }
             result = receive_trojan(trojan.as_mut()) => {

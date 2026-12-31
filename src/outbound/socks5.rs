@@ -156,14 +156,19 @@ impl Socks5Datagrams {
     pub async fn recv_any_source(&self, buffer: &mut [u8]) -> io::Result<usize> {
         loop {
             let size = self.socket.recv(buffer).await?;
-            if let Some(data) = self.headers.strip_relay(&buffer[..size]) {
-                let len = data.len();
-                if len != size {
-                    buffer.copy_within(size - len..size, 0);
-                }
+            if let Some(len) = self.strip_relay(&mut buffer[..size]) {
                 return Ok(len);
             }
         }
+    }
+
+    fn strip_relay(&self, packet: &mut [u8]) -> Option<usize> {
+        let len = self.headers.strip_relay(packet)?.len();
+        let offset = packet.len() - len;
+        if offset != 0 {
+            packet.copy_within(offset.., 0);
+        }
+        Some(len)
     }
 }
 
@@ -270,6 +275,19 @@ impl Socks5Relay {
         match self {
             Self::Socket(socket) => socket.recv_any_source(buffer).await,
             Self::Proxy(path) => path.receive(buffer, false).await,
+        }
+    }
+
+    /// Take one already queued reply. A wrapped packet transport must be
+    /// polled through its asynchronous reader.
+    pub(crate) fn try_recv(&self, buffer: &mut [u8]) -> Option<io::Result<usize>> {
+        let Self::Socket(path) = self else {
+            return None;
+        };
+        match path.socket.try_recv(buffer) {
+            Ok(len) => path.strip_relay(&mut buffer[..len]).map(Ok),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
+            Err(err) => Some(Err(err)),
         }
     }
 
@@ -1070,5 +1088,30 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(&buf[..size], b"roamed");
+
+        // Queued replies use the same outer source check and inner header
+        // parsing, including a change in the address family and header size.
+        let path = Socks5Relay::Socket(datagrams);
+        assert!(path.try_recv(&mut buf).is_none());
+        let mut v6 = header("127.0.0.1", 4000);
+        v6.extend_from_slice(&header("::1", 5002));
+        v6.extend_from_slice(b"second");
+        relay.send_to(&bad, target).await.unwrap();
+        relay.send_to(&v6, target).await.unwrap();
+        let size = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let Socks5Relay::Socket(socket) = &path else {
+                unreachable!()
+            };
+            loop {
+                socket.socket().readable().await.unwrap();
+                if let Some(result) = path.try_recv(&mut buf) {
+                    break result.unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(&buf[..size], b"second");
+        assert!(path.try_recv(&mut buf).is_none());
     }
 }
