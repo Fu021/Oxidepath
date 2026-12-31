@@ -17,7 +17,7 @@ use crate::{
     dns::Resolver,
     egress,
     outbound::{Entry, PacketTransport, shadowsocks::decode_datagram},
-    tunnel::{Target, check_dialer_cycle, uot, with_dialer_path},
+    tunnel::{Target, check_dialer_cycle, with_dialer_path},
 };
 
 enum Path {
@@ -27,7 +27,6 @@ enum Path {
     Proxy {
         proxy: PacketTransport,
         relay: SocketAddr,
-        uot_v1: bool,
     },
 }
 
@@ -72,14 +71,7 @@ pub(in crate::outbound) async fn shared_datagrams(
                 PacketTransport::relay(config, resolver, adapter, relay),
             )
             .await?;
-            Path::Proxy {
-                proxy,
-                relay,
-                uot_v1: matches!(
-                    adapter,
-                    Entry::Shadowsocks(node) if matches!(node.uot, Some(uot::Version::V1))
-                ),
-            }
+            Path::Proxy { proxy, relay }
         }
     };
     Ok(SharedDatagrams {
@@ -97,7 +89,6 @@ impl SharedDatagrams {
     ) -> io::Result<()> {
         let frame = self.headers.frame_to(address, packet)?;
         let frame = frame.as_deref().unwrap_or(packet);
-        let mut overhead = 0;
         match &mut self.path {
             Path::Direct(socket) => {
                 // 某个目标不可达时按丢包处理，不影响其他目标使用的端口。
@@ -107,23 +98,16 @@ impl SharedDatagrams {
             Path::Relayed(socket) => {
                 socket.send(frame).await?;
             }
-            Path::Proxy {
-                proxy,
-                relay,
-                uot_v1,
-            } => {
+            Path::Proxy { proxy, relay } => {
                 let target = if self.headers.prefix.is_empty() {
                     address
                 } else {
                     *relay
                 };
                 Box::pin(proxy.send(target, frame)).await?;
-                if *uot_v1 {
-                    overhead = if target.is_ipv4() { 9 } else { 21 };
-                }
             }
         }
-        self.headers.sent(frame.len(), packet.len(), overhead);
+        self.headers.sent(frame.len(), packet.len());
         Ok(())
     }
 
@@ -163,7 +147,7 @@ impl Path {
                         return Ok(reply);
                     }
                 }
-                Self::Proxy { proxy, relay, .. } => {
+                Self::Proxy { proxy, relay } => {
                     let (source, frame) = Box::pin(proxy.receive()).await?;
                     if headers.prefix.is_empty() {
                         headers.strip_relay(&frame);
@@ -201,10 +185,9 @@ impl RelayHeaders {
         Ok(Some(frame))
     }
 
-    fn sent(&self, frame: usize, payload: usize, overhead: usize) {
+    fn sent(&self, frame: usize, payload: usize) {
         for relay in &self.accounting {
             relay.guard.uploaded(match relay.header_size {
-                0 => frame + overhead,
                 size if size <= self.outer_header_len => frame - size,
                 _ => payload,
             });

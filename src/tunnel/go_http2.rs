@@ -279,7 +279,12 @@ pub(crate) async fn accept_with_frame<Io: AsyncRead + AsyncWrite + Unpin>(
     let mut stream = Frames::new(stream);
     stream.linger = true;
     stream.greeting = Some(Greeting::new());
-    let connection = h2::server::Builder::new()
+    let mut builder = h2::server::Builder::new();
+    if frame == MUX_FRAME {
+        // sing-mux 在初始 SETTINGS 中启用扩展 CONNECT。
+        builder.enable_connect_protocol();
+    }
+    let connection = builder
         .header_table_size(HEADER_TABLE)
         .max_concurrent_streams(SERVER_STREAMS)
         .initial_window_size(SERVER_WINDOW)

@@ -339,8 +339,28 @@ async fn read_loop(
         Keys::Server(users) => (None, Some(users)),
     };
     let mut first = true;
+    let deadline = super::pattern::segment_timeout();
     loop {
-        let result = read_segment(underlay, reader, &mut receive, users.as_deref(), first).await;
+        // A completely idle transport can wait for the next deadline. A partial
+        // segment must finish before the current one, even if its reads reset the idle timer.
+        let mut started = false;
+        let result = match timeout(
+            deadline,
+            read_segment(
+                underlay,
+                reader,
+                &mut receive,
+                users.as_deref(),
+                first,
+                &mut started,
+            ),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) if !started => continue,
+            Err(_) => return,
+        };
         let segment = match result {
             Ok(segment) => segment,
             Err(Failure::Drain) => {
@@ -417,11 +437,17 @@ async fn read_segment(
     receive: &mut Option<Cipher>,
     users: Option<&Users>,
     first: bool,
+    started: &mut bool,
 ) -> Result<Segment, Failure> {
     // Each direction's first segment carries the nonce.
     let mut header = vec![0; if first { NONCE } else { 0 } + METADATA + TAG];
+    let n = reader.read(&mut header).await.map_err(|_| Failure::Close)?;
+    if n == 0 {
+        return Err(Failure::Close);
+    }
+    *started = true;
     reader
-        .read_exact(&mut header)
+        .read_exact(&mut header[n..])
         .await
         .map_err(|_| Failure::Close)?;
     let replayed = is_replay(&header, None) && first;

@@ -32,7 +32,7 @@ use crate::{
         go_error::read_full,
         inner, reach_server, select_dialer,
         statistics::{Guard, SessionEnd, make_id},
-        uot, with_dialer_path,
+        with_dialer_path,
     },
 };
 
@@ -123,7 +123,7 @@ impl Socks5Datagrams {
             Some(relay) => self.socket.send_to(&frame, relay).await?,
             None => self.socket.send(&frame).await?,
         };
-        self.headers.uploaded(size, 0);
+        self.headers.uploaded(size);
         Ok(size)
     }
 
@@ -133,7 +133,7 @@ impl Socks5Datagrams {
             Some(relay) => self.socket.try_send_to(&frame, relay)?,
             None => self.socket.try_send(&frame)?,
         };
-        self.headers.uploaded(size, 0);
+        self.headers.uploaded(size);
         Ok(size)
     }
 
@@ -178,14 +178,9 @@ impl RelayHeaders {
         Cow::Owned(frame)
     }
 
-    fn uploaded(&self, size: usize, extra: usize) {
+    fn uploaded(&self, size: usize) {
         for relay in &self.accounting {
-            let bytes = if relay.header_size == 0 {
-                size + extra
-            } else {
-                size.saturating_sub(relay.header_size)
-            };
-            relay.guard.uploaded(bytes);
+            relay.guard.uploaded(size.saturating_sub(relay.header_size));
         }
     }
 
@@ -235,7 +230,6 @@ pub(crate) struct ProxiedRelay {
     proxy: PacketTransport,
     relay: SocketAddr,
     headers: RelayHeaders,
-    upload_overhead: usize,
 }
 
 impl From<Socks5Association> for Socks5Outbound {
@@ -266,7 +260,7 @@ impl Socks5Relay {
             Self::Proxy(path) => {
                 let frame = path.headers.frame(packet);
                 Box::pin(path.proxy.send(path.relay, &frame)).await?;
-                path.headers.uploaded(frame.len(), path.upload_overhead);
+                path.headers.uploaded(frame.len());
                 Ok(())
             }
         }
@@ -750,19 +744,11 @@ pub(super) async fn outbound_datagrams(
         PacketTransport::relay(config, resolver, adapter, path.relay),
     )
     .await?;
-    // 固定版的 UoT v1 把地址、端口和长度也计入这一级上传，v2 只计载荷。
-    let upload_overhead = match adapter {
-        Entry::Shadowsocks(node) if matches!(node.uot, Some(uot::Version::V1)) => {
-            if path.relay.is_ipv4() { 9 } else { 21 }
-        }
-        _ => 0,
-    };
     Ok(Socks5Association {
         datagrams: Socks5Relay::Proxy(ProxiedRelay {
             proxy,
             relay: path.relay,
             headers: path.headers,
-            upload_overhead,
         }),
         control: path.control,
     })

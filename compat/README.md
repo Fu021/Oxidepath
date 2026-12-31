@@ -27,9 +27,9 @@ python3 compat/behavior.py compare behavior.json
 
 `record` 的每个工作进程有独立的网络和进程命名空间，默认同时运行 CPU 核数两倍的用例组。`--shard 2/4` 只运行四份中的第二份，按 `durations.json` 中的耗时分配。加上 `--reference` 时另记录两轮固定版。与基线不符的组等其他进程结束后单独重跑一次，两轮中有一轮实际返回了基线值的项视为一致，缺项与返回 `null` 分开判断。`compare` 会对这些组给出警告。分片记录在 `first_differences` 中保留首次不同的值，在 `retry_differences` 中保留重跑时与首次已匹配项不同的值。`compare` 只读取记录。每个分片必须有候选记录，记录固定版时两个轮次都要齐全。漏跑、重复、多出计划之外的组、执行失败或与对应的预期值不同都会报错。JSON 对象的键序可以不同，列表顺序必须相同，布尔值与数字分开比较。改正基线后可用原来的记录重新比较。`--durations compat/durations.json` 可更新耗时。
 
-`expected.json` 保存固定版的 12,290 项主对照结果。其中 12,279 项要求候选与固定版一致，另有 11 项按 `observations.py` 的 `DEVIATIONS` 检查。前置直连时的代理节点解析占 6 项，SOCKS5 拨号重试、统一延迟、DNS 规则集加载、清空 DNS 缓存和 Hysteria2 Realm 客户端各占 1 项。独立脚本在各自的 `KEPT` 中记录差异，单独计数。文中 `#` 加数字指 mihomo 仓库的 issue 或拉取请求。
+`expected.json` 保存固定版的 12,291 项主对照结果。其中 12,280 项要求候选与固定版一致，另有 11 项按 `observations.py` 的 `DEVIATIONS` 检查。前置直连时的代理节点解析占 6 项，SOCKS5 拨号重试、统一延迟、DNS 规则集加载、清空 DNS 缓存和 Hysteria2 Realm 客户端各占 1 项。独立脚本在各自的 `KEPT` 中记录差异，单独计数。文中 `#` 加数字指 mihomo 仓库的 issue 或拉取请求。
 
-本次升级新增 19 项主对照，覆盖端口、UID 与 DSCP 的越界值、命名监听器数字端口、代理组测速的 `keep-fixed=true` 和无效参数、Sudoku v1 的 `padding-rate` 与 v2 专用选项校验，以及 v2 两个密钥生成命令。旧式 Shadowsocks 链接的 2 项和 Trojan 的 4 项已从主差异中移除，独立的 URL 用例也取消了 2 项例外。
+本次升级新增 20 项主对照，覆盖 Mieru 半包读取期限、端口、UID 与 DSCP 的越界值、命名监听器数字端口、代理组测速的 `keep-fixed=true` 和无效参数、Sudoku v1 的 `padding-rate` 与 v2 专用选项校验，以及 v2 两个密钥生成命令。旧式 Shadowsocks 链接的 2 项和 Trojan 的 4 项已从主差异中移除，独立的 URL 用例也取消了 2 项例外。GeoSite 和 GeoIP 更新失败时，Go protobuf 在不同架构的 `proto:` 后可能使用普通空格或不换行空格，比较时仅统一该条报错中的这个字符。
 
 v1.19.36 的新增功能仍有缺口。Naive 入站、出站及其 UoT，Sudoku v2 的数据转发，Tailscale 的 `advertise-tags` 和独立的 `yq` 命令尚未实现。Sudoku v2 的密钥生成与转发分开验证。Tailscale 标签配置通过校验不代表已向控制面通告，订阅的 `override-expr` 也不等同于独立的 `yq` 命令。
 
@@ -128,7 +128,7 @@ Linux 手动路由有一处已知差异。顶层 `ipv6: true` 且同时关闭 `t
 | TUIC 入站 | `type: tuic` 命名 QUIC/UDP 监听器，同端口接入 v4 令牌及 v5 UUID/密码，支持 0-RTT 早期连接接入与认证，TCP IPv4/IPv6/域名、并发流与拒绝，原生数据报、QUIC 单向流、UoT v1/v2、UDP 多目标、会话隔离、分片和空载荷、入站类型和 UUID 选路及连接元数据、ECH 握手与错误密钥拒绝 | 旧版 BBR、其他配置和重连边界 |
 | TrustTunnel 入站 | `type: trusttunnel` 命名监听器，TLS 上的 HTTP/2 与 HTTP/1.1（不协商 ALPN，按 HTTP/2 前言识别），`network` 含 `udp` 时同端口提供 HTTP/3，仅 `udp` 时不监听 TCP；Basic 认证先于方法检查（407、405），`_check` 返回 200、`_icmp` 返回 501，未配置用户时全部拒绝；HTTP/1.1 的 `CONNECT` 请求体立即结束、回包以分块编码返回并保持长连接；TCP 域名及 IPv4/IPv6、问候数据、半关闭、`IN-TYPE`/`IN-NAME` 与连接元数据，`_udp2` 的 IPv4/IPv6、空数据报、同一会话与客户端隔离；缺少证书时配置检查通过、监听启动失败，`ech-key` 加密 ClientHello，HTTP/2 与 HTTP/3 连接空闲 30 秒后的 GOAWAY 与关闭 | ICMP 处理、0-RTT、sing-mux 子流 |
 | Sudoku 入站 | `type: sudoku` 命名监听器，与出站相同的密钥、记录层、表、下行与填充组合，多表时按握手探测并按客户端提示切换下行表；legacy 伪装头可有可无，关闭伪装后拒绝带头的客户端；TCP 与 UoT、KIP 会话内并行 TCP 流与半关闭、`IN-TYPE`/`IN-NAME` 与连接元数据；握手失败时把已读字节转发给 `fallback`（经规则选路），未配置时断开；仅缺少 `key` 时配置检查失败，表配置错误时监听启动失败，其余选项错误时监听照常启动、逐个拒绝连接；`ws` 和 `auto` 监听器的 WebSocket 升级、认证头和查询参数、提前握手、拒绝响应及回退转发；HTTP 流式与轮询隧道的会话授权、分块读写、重复上传、序号跳跃、下行替换、FIN、关闭与回退转发；sing-mux 及带填充的 h2mux | 无令牌单连接 POST 的完整双向传输、长时间空闲与回收、外部 TLS 终止器互通、`handshake-timeout` 超时时序 |
-| Mieru 入站 | `type: mieru` 命名监听器的 TCP 与 UDP 传输、多用户、`traffic-pattern` 与 `user-hint-is-mandatory`；TCP 与 UDP 关联、`IN-TYPE`/`IN-NAME`、`IN-USER` 与连接元数据；完整重放无应答且不再拨号，单独重放首部或发送无效首部至少静默 1 秒。完整重放的关闭时机会随随机读取长度变化。TCP 空闲超时回收未握手连接和已建立的静默会话，收到半包或写出数据时刷新计时 | 固定版另有随主机名变化的单段读取期限，Oxidepath 未复现该期限对半包的提前关闭；多条复用会话共享空闲计时的边界、流量配额、UDP 关联的地址映射按关联而非按底层连接 |
+| Mieru 入站 | `type: mieru` 命名监听器的 TCP 与 UDP 传输、多用户、`traffic-pattern` 与 `user-hint-is-mandatory`；TCP 与 UDP 关联、`IN-TYPE`/`IN-NAME`、`IN-USER` 与连接元数据；完整重放无应答且不再拨号，单独重放首部或发送无效首部至少静默 1 秒。完整重放的关闭时机会随随机读取长度变化。TCP 空闲超时回收未握手连接和已建立的静默会话，收到半包或写出数据时刷新计时 | 多条复用会话共享空闲计时的边界、流量配额、UDP 关联的地址映射按关联而非按底层连接 |
 | Snell 入站 | `type: snell` 命名监听器，v1–v6，缺省 v4，v6 整形、`unshaped` 和 `unsafe-raw`，HTTP/TLS simple-obfs、连接复用、Ping/Pong、连接失败回包、TCP 域名及 IPv4/IPv6、UDP 多目标与空数据报、客户端标识（含固定版 v6 客户端的 `userkey`）及 `IN-USER`/`IN-NAME`/`IN-TYPE`、JLS（v4），`-t` 只检查版本范围及其错误文案、`mode` 等其余设置有误时检查通过，启动时按固定版文案记录监听失败 | 超时与负载边界 |
 | Shadowsocks 入站 | `type: shadowsocks` 命名监听器，支持与出站相同的 22 种 AEAD、10 种流加密、`none` 和 6 种 AEAD-2022 方法，以及大写、`AEAD_` 与 `dummy` 别名。无法识别的方法和过短的 AEAD-2022 密钥通过 `-t` 后不启动，超长密钥按 SHA-256 截取。传统 AEAD 与 AEAD-2022 AES-GCM/CCM `users` 多用户识别与 `IN-USER` 路由（传统 AEAD 配置 `users` 且同时设置 `password` 时 `-t` 通过、运行期跳过绑定），原生 UDP（未写 `udp` 时默认开启）、UDP over TCP v1/v2、`simple-obfs`（HTTP/TLS），IPv4/IPv6、半关闭、`IN-NAME`/`IN-TYPE` 与连接元数据、TCP JLS；未知方法、AEAD-2022 服务端与用户密钥（缺失、Base64 无效及出错位置、过短、超长）、多用户与方法不兼容或同时设置 `password` 时，按 sing-shadowsocks 的检查顺序输出启动失败的日志文案 | 更多重载与边界组合；多个用户密钥同时无效时，固定版按 Go 映射的随机顺序报告其中一个，Oxidepath 固定报告按名称排序的第一个 |
 | Trojan 入站 | TCP/TLS、WebSocket/WSS、HTTP Upgrade 和 Fast Open、接收 `Sec-WebSocket-Protocol` 中的 early data、gRPC（含与 WebSocket 共用监听端口）、`ss-option`（Trojan-Go Shadowsocks AEAD 加密层及无证书监听）、密码认证和客户端证书、IPv4/IPv6 及 TCP 域名目标、`IN-NAME`、连接元数据、同一连接转发多个 UDP 目标、空数据报和大数据报回包分块，TCP 和 gRPC 的 Reality，`ech-key` 加密 ClientHello | 更多重载边界 |
@@ -195,7 +195,7 @@ Shadowsocks 2022 UDP 包长用例（`compat/ss2022_datagram_cases.py`）覆盖 A
 
 原生 UDP 拨号链用例（`compat/datagram_chain_cases.py`）让 Shadowsocks 或 ShadowsocksR 节点通过显式前置代理连接回环中继。51 组对照覆盖 20 种前置协议或传输组合、两层与三层代理、主机名、IPv6 中继、选择组和拒绝规则。客户端从同一源端口交替向两个目标发送数据，校验回包、空载荷和关联复用。另在前置代理上核对中继目标，在本地控制器上逐跳核对选路和字节计数，关闭首跳后等待所有相关 UDP 连接消失。最后的 768 字节载荷大于前三个报文连同封装的总量，用于确认各层计数已经记入最后一包。ShadowsocksR 的回环互通只测 `origin` 和 `plain`，使用与其 UDP 报文格式相同的 Shadowsocks 流加密入站。
 
-SOCKS5 拨号链用例（`compat/socks5_dialer_cases.py`）让固定版运行首跳服务，最后一跳用回环 SOCKS5 服务记录协商与中继。上游写出中继地址后再登记控制连接，测试分别读取请求和登记结果，避免在登记之前就按空队列判为未连接。38 项检查覆盖同一关联交替发送 IPv4、IPv6 空载荷与 IPv4、回复源端口变化、选择组和三层中继。控制器需要分别显示内层与全局计数，删除内层记录会结束整条 UDP 链。Shadowsocks 的 UoT v1 内层上传计入目标地址、端口和长度，v2 只计载荷。显式首跳为 Shadowsocks 或 SOCKS5 时，禁用该节点或选择组的 UDP 不会阻止拨号链使用它的 UDP 能力。前一跳按规则拒绝 UDP 时，只能建立控制连接。
+SOCKS5 拨号链用例（`compat/socks5_dialer_cases.py`）让固定版运行首跳服务，最后一跳用回环 SOCKS5 服务记录协商与中继。上游写出中继地址后再登记控制连接，测试分别读取请求和登记结果，避免在登记之前就按空队列判为未连接。38 项检查覆盖同一关联交替发送 IPv4、IPv6 空载荷与 IPv4、回复源端口变化、选择组和三层中继。控制器需要分别显示内层与全局计数，删除内层记录会结束整条 UDP 链。自 v1.19.36 起，Shadowsocks 的 UoT v1 与 v2 内层上传均只计载荷。显式首跳为 Shadowsocks 或 SOCKS5 时，禁用该节点或选择组的 UDP 不会阻止拨号链使用它的 UDP 能力。前一跳按规则拒绝 UDP 时，只能建立控制连接。
 
 节点宽松性用例对 18 种出站类型分别检查空名称、空服务器、端口 0、超出范围、负数、字符串、空字符串和缺省端口的配置检查结果。与固定版一致，空名称和空服务器可以加载（Mieru 除外，Sudoku 要求服务器），端口按弱类型读取，范围到拨号时才检查；缺省或空字符串端口报错，Hysteria 与 Hysteria2 的端口可省略。空名称节点出现在控制器列表中，可被代理组引用并转发。空服务器在解析时失败。经记录请求的 HTTP CONNECT 拨号代理连接时，13 种出站对 0、65535、65536、70000 和 -1 端口的请求与固定版一致：超出范围或负数的端口按 0 端口发起 CONNECT，AnyTLS 按 16 位回绕（70000 为 4464，-1 为 65535），Mieru 与 Sudoku 在配置检查时拒绝 0 及超出范围的端口。不经拨号代理时，固定版对超出范围的端口报告无效端口，Oxidepath 向 0 端口拨号，两者都不建立连接。证书指纹无效（含浏览器名称）时，HTTP、SOCKS5 的 TLS、Hysteria、Hysteria2、TUIC 和 Restls 插件在配置检查时报错，Trojan、VLESS、VMess、AnyTLS、TrustTunnel、GOST Relay 及 Shadowsocks 的 v2ray-plugin、shadow-tls 插件照常加载，连接时与固定版一样在 TCP 连通后、发出 ClientHello 前断开；格式有效但不匹配的指纹照常握手，不走 TLS 的节点忽略该字段。
 
@@ -303,7 +303,7 @@ TCP Brutal 用例通过独立的 smux v1 回环对端检查带宽交换子流、
 
 另用 `python3 -B compat/ssh_redir_cases.py --candidate target/debug/oxidepath --reference-archive 官方压缩包路径` 检查 [上游 #3600](https://github.com/MetaCubeX/mihomo/issues/3600)。脚本在隔离网络的回环网卡上配置 IPv4、IPv6 文档地址，临时 OpenSSH 只允许向指定数字地址和端口转发。固定版在 `redir-host` 查询后把原先可用的两个数字目标都换成了域名，服务器拒绝连接。oxidepath 继续按还原的域名选组、匹配规则，实际 SSH 转发保留真实 IP。客户端直接指定域名或访问 fake-IP 时，仍需遵守服务端对域名的限制。
 
-运行 `python3 compat/run.py --mieru-only --candidate target/debug/oxidepath` 可复验 125 项 Mieru 行为，包括 29 项拨号链和 10 项 TCP 空闲超时观测。空闲测试通过 `unshare -ru` 在独立 UTS 命名空间中将服务端主机名固定为 `oxidepath-compat`，使固定版的单段读取期限（112 秒）晚于空闲检查。每轮约 68 秒，使用独立连接核对超时前后、默认配置、单字节读取、双向收发、服务端单向下发与重连。关闭复用时，直连和经 SOCKS5 两组各新建六条 UDP 关联，检查首包回显和对端隔离。每一跳都用固定版转发，并通过该跳控制器确认传输协议和目标端口。
+运行 `python3 compat/run.py --mieru-only --candidate target/debug/oxidepath` 可复验 126 项 Mieru 行为，包括 29 项拨号链和 11 项 TCP 超时观测。空闲测试通过 `unshare -ru` 在独立 UTS 命名空间中分别设置主机名 `oxidepath-compat` 和 `oxidepath-compat-timeout`。在 Mieru 3.41.0 下，单段读取期限分别是 64 秒和 108 秒。第 31 秒发送一个字节，第 68 秒只有短期限的半包连接关闭。每轮约 68 秒，使用独立连接核对超时前后、默认配置、单字节读取、双向收发、服务端单向下发与重连。关闭复用时，直连和经 SOCKS5 两组各新建六条 UDP 关联，检查首包回显和对端隔离。每一跳都用固定版转发，并通过该跳控制器确认传输协议和目标端口。
 
 OpenVPN 可用 `python3 compat/run.py --openvpn-only --candidate target/debug/oxidepath` 复验 248 项。每轮包含一组持续 62 秒的换钥验证。Python 对端用内存 TLS 读写控制通道，独立校验和解密数据包。解出的 IP 包经回环交给 `masque_ip_fixture --ip-peer` 的隔离 TCP、UDP、DNS 服务。使用更新后的夹具，编译命令为 `cargo +1.89.0 build --locked --example masque_ip_fixture`。不需要 OpenVPN 守护进程或系统 TUN 权限。
 
@@ -621,7 +621,7 @@ HTTP/2 主动探测用例（`compat/http2_probe_cases.py`，537 项）以原始�
 
 首包合并用例（`compat/first_flight_cases.py`）比较请求头与首段数据在线路上的分段。固定版的 VLESS（含 Vision 和加密）、sing-mux、Hysteria2、启用早期数据的 WebSocket 和 Shadowsocks 的 TLS 类插件在建立连接后不立即发请求头。拨号期间最多用 200 毫秒预读客户端数据，拨通时与请求头一次写出，没有数据才单独发请求头。UDP 关联、延迟测试和 `dialer-proxy` 不经过隧道，请求头随首次写出发送。用例在每种传输上分别让数据随 CONNECT 到达、在拨号期间到达和始终不到达，比较 TLS 记录的条数与长度，含随机填充的只比较条数。WebSocket 的请求头帧由固定版分两次写出，帧首部单独成为一条 TLS 记录，候选程序相同。Hysteria2 的分段在 QUIC 加密之内，未作线路比较。
 
-HTTP/2 开头用例（`compat/h2_preface_cases.py`）比较 HTTP/2 连接开头的字节，共 20 项。客户端覆盖 VMess、VLESS 和 Trojan 的 HTTP/2 与 gRPC 传输、XHTTP、h2mux、TrustTunnel、MASQUE 和 DoH，前三个帧的类型、SETTINGS 的顺序与取值、连接窗口增量均与固定版相同。服务端覆盖 gRPC、XHTTP、h2mux、TrustTunnel 和控制器，SETTINGS 的顺序与取值也相同。规则下载不发送 ALPN，使用 HTTP/1.1。REALITY 认证失败后不发送数据，直接断开。
+HTTP/2 开头用例（`compat/h2_preface_cases.py`）比较 HTTP/2 连接开头的字节，共 20 项。客户端覆盖 VMess、VLESS 和 Trojan 的 HTTP/2 与 gRPC 传输、XHTTP、h2mux、TrustTunnel、MASQUE 和 DoH，前三个帧的类型、SETTINGS 的顺序与取值、连接窗口增量均与固定版相同。服务端覆盖 gRPC、XHTTP、h2mux、TrustTunnel 和控制器，SETTINGS 的顺序与取值也相同。v1.19.36 的 h2mux 服务端在末尾发送 `SETTINGS_ENABLE_CONNECT_PROTOCOL=1`。规则下载不发送 ALPN，使用 HTTP/1.1。REALITY 认证失败后不发送数据，直接断开。
 
 伪装回退用例（`compat/camouflage_fallback_cases.py`）对 ShadowTLS 三个版本、ResTLS 与 JLS 入站做同样的比较，共 67 项，包括残缺的 ClientHello、完整的普通 ClientHello、明文请求、任一方关闭，以及 ResTLS 与 JLS 的 `rate-limit` 传输耗时。转交站点后客户端只关闭发送方向时，固定版除 ResTLS 的 ClientHello 一例外都断开两个方向，Oxidepath 只传递半关闭，站点其余回包仍会送达；ShadowTLS v2 的站点先关闭时，固定版仍留着客户端连接，Oxidepath 随之关闭。这两处与直接访问站点相同，用例不比较。
 

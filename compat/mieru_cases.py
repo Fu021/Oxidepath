@@ -477,7 +477,7 @@ def exercise_mieru_idle(binary, reference, running_service):
                 self.request.sendall(b"push")
                 super().handle()
 
-    mixed, timed, default, proxy = available_ports(4)
+    mixed, timed, default, proxy, other, slow = available_ports(6)
     server = {
         "mixed-port": mixed, "rules": ["MATCH,DIRECT"],
         "listeners": [
@@ -492,14 +492,22 @@ def exercise_mieru_idle(binary, reference, running_service):
             "proxies": [node("Relay", "TCP", timed, multiplexing="MULTIPLEXING_OFF")],
             "rules": [f"DST-PORT,{ready},DIRECT", "MATCH,Relay"],
         }
-        # Mieru 的单段读取期限随主机名变化。固定为 112 秒，避免干扰第 68 秒的空闲检查。
-        prefix = ("unshare", "-ru", "sh", "-ec", 'hostname oxidepath-compat; exec "$@"', "sh")
-        stack.enter_context(running_service(binary, json.dumps(server), mixed, command_prefix=prefix))
+        # Mieru 3.41.0 在下列两个主机名上的单段读取期限分别为 64 秒和 108 秒。
+        # 第 31 秒收到的半包会刷新空闲计时，但不会延长单段读取期限。
+        def start(config, hostname):
+            prefix = ("unshare", "-ru", "sh", "-ec", 'hostname "$1"; shift; exec "$@"', "sh", hostname)
+            stack.enter_context(running_service(binary, json.dumps(config), config["mixed-port"], command_prefix=prefix))
+
+        start(server, "oxidepath-compat")
+        start({
+            "mixed-port": other,
+            "listeners": [listener("Slow", "TCP", slow, **{"tcp-idle-timeout": 60})],
+        }, "oxidepath-compat-timeout")
         stack.enter_context(running_service(reference, json.dumps(client), proxy))
         wait_for_stream(mixed, ready)
         wait_for_stream(proxy, ready)
-        silent, partial, unlimited = [
-            stack.enter_context(socket.create_connection((LOOPBACK, port), timeout=5)) for port in (timed, timed, default)
+        silent, partial, unlimited, long_partial = [
+            stack.enter_context(socket.create_connection((LOOPBACK, port), timeout=5)) for port in (timed, timed, default, slow)
         ]
         idle, _ = stack.enter_context(mux_stream(proxy, LOOPBACK, echo))
         active, reader = stack.enter_context(mux_stream(proxy, LOOPBACK, echo))
@@ -507,6 +515,7 @@ def exercise_mieru_idle(binary, reference, running_service):
         started = time.monotonic()
         time.sleep(31)
         partial.sendall(b"x")
+        long_partial.sendall(b"x")
         active.sendall(b"mid")
         results = {"mieru-idle-midpoint": reader.read(3) == b"mid"}
         send_downlink.set()
@@ -517,6 +526,7 @@ def exercise_mieru_idle(binary, reference, running_service):
         time.sleep(max(0, started + 68 - time.monotonic()))
         results["mieru-idle-timeout"] = closed(silent)
         results["mieru-idle-partial"] = closed(partial)
+        results["mieru-idle-partial-long"] = closed(long_partial)
         results["mieru-idle-default"] = closed(unlimited)
         results["mieru-idle-established"] = closed(idle)
         active.sendall(b"end")

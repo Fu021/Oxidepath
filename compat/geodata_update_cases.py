@@ -33,6 +33,9 @@ def geo_log(directory):
             continue
         message = json.loads(match[2]) if match[2].startswith('"') else match[2]
         if message.startswith(GEO_MESSAGES) or " invalid, remove and download" in message:
+            # Go protobuf 在不同构建中可能在冒号后插入不换行空格。
+            message = message.replace("proto:\u00a0cannot parse invalid wire-format data",
+                                      "proto: cannot parse invalid wire-format data")
             message = GO_TIME.sub("<time>", message).replace(str(Path(directory).resolve()), "<dir>")
             lines.append(f"{match[1]} {message.replace(str(directory), '<dir>')}")
     return lines
