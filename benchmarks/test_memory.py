@@ -15,6 +15,29 @@ import bench_memory_tun as tun
 import bench_udp
 
 
+class MappingTests(unittest.TestCase):
+    @patch("bench_memory.time.sleep")
+    @patch("bench_memory.dns_query")
+    def test_mapping_uses_distinct_addresses_and_samples_beyond_capacity(self, query, sleep):
+        answers = bench.mapping_answers(bench.MAPPING_QUERIES)
+        self.assertEqual(len(answers), 8192)
+        self.assertEqual(len(set(answers.values())), len(answers))
+        query.side_effect = lambda port, name, kind: {
+            "flags": "8580", "answers": [[name, kind, 1, 1, answers[name, kind][0]]],
+        }
+        samples, ttls = bench.query_mappings(53, answers, lambda: query.call_count)
+        self.assertEqual(ttls, {1: 8192})
+        self.assertEqual(samples["idle"], 0)
+        self.assertEqual(samples["queries-4096"], 4096)
+        self.assertEqual([samples[key] for key in ("queries-8192", "idle-10", "idle-70")], [8192] * 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    @patch("bench_memory.dns_query", return_value={"flags": "8580", "answers": [["n0", 1, 1, 1, "127.0.0.1"]]})
+    def test_mapping_rejects_incorrect_answers(self, query):
+        with self.assertRaisesRegex(RuntimeError, "did not return"):
+            bench.query_mappings(53, bench.mapping_answers(1), lambda: None)
+
+
 class ReloadTests(unittest.TestCase):
     @patch("bench_memory.time.sleep")
     @patch("bench_memory.urllib.request.urlopen")

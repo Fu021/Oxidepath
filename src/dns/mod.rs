@@ -1039,15 +1039,12 @@ pub struct Resolver {
     cache: QueryCache,
     direct_cache: Option<QueryCache>,
     proxy_cache: Option<QueryCache>,
-    mapping: Option<Mutex<LruCache<IpAddr, HostMapping>>>,
+    // Reverse lookups follow the enhancer's 4096-entry LRU, independently of
+    // the response TTL. A client can keep using an address after its DNS query
+    // has expired. A later answer for that address replaces the old rule key.
+    mapping: Option<Mutex<LruCache<IpAddr, String>>>,
     fake_ipv4: Option<Arc<Mutex<FakePool>>>,
     fake_ipv6: Option<Arc<Mutex<FakePool>>>,
-}
-
-#[derive(Clone)]
-struct HostMapping {
-    name: String,
-    expires: Instant,
 }
 
 pub enum MappedHost {
@@ -1186,14 +1183,8 @@ impl Resolver {
         let Some(mapping) = &self.mapping else {
             return Ok(None);
         };
-        let mut mapping = mapping.lock().unwrap();
-        if let Some(record) = mapping.get(&ip)
-            && Instant::now() < record.expires
-        {
-            return Ok(Some(MappedHost::Real(record.name.clone())));
-        }
-        mapping.pop(&ip);
-        Ok(None)
+        let name = mapping.lock().unwrap().get(&ip).cloned();
+        Ok(name.map(MappedHost::Real))
     }
 
     fn remember(&self, name: &str, records: &[Record], static_hosts: bool) {
@@ -1206,13 +1197,7 @@ impl Resolver {
                 continue;
             };
             if static_hosts || is_unicast(ip) {
-                mapping.put(
-                    ip,
-                    HostMapping {
-                        name: name.to_owned(),
-                        expires: Instant::now() + Duration::from_secs(u64::from(record.ttl.max(1))),
-                    },
-                );
+                mapping.put(ip, name.to_owned());
             }
         }
     }

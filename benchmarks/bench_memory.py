@@ -3,7 +3,8 @@
 
 规则场景使用固定随机种子生成的规则集与节点，记录空闲、1,000 条连接、下载、断开以及连续重载后的 RSS 和匿名内存。
 连接场景经每种协议保持 500 条空闲连接，Naive 使用测试 CA，其余协议按各自场景配置，按匿名内存的增量计算每条连接的开销。
-单独指定 UDP 场景时，跟踪 500 个 SOCKS5 UDP 会话从建立、收发到过期的内存。只在 Linux 上运行，读取 `smaps_rollup`。
+单独指定 UDP 场景时，跟踪 500 个 SOCKS5 UDP 会话从建立、收发到过期的内存。mapping 场景依次查询 8192 个不同地址。
+只在 Linux 上运行，读取 `smaps_rollup`。
 """
 
 import argparse
@@ -31,6 +32,7 @@ from anytls_cases import server_credentials  # noqa: E402
 from backpressure_cases import transfer_protocols  # noqa: E402
 from bench import udp_client  # noqa: E402
 from bench_udp import add_udp_routes, udp_hop_counts, udp_route, udp_selection  # noqa: E402
+from dns_cases import dns_query, dns_upstream, upstream_response  # noqa: E402
 from reload_cases import available_ports  # noqa: E402
 from run import install_reference, running_process, socks_request  # noqa: E402
 from udp_cases import udp_socket  # noqa: E402
@@ -41,6 +43,7 @@ CONNECTIONS = 1000
 TUNNELS = 500
 UDP_PASSES = 16
 UDP_PAYLOAD = 1200
+MAPPING_QUERIES = 8192
 DOWNLOAD = 2_000_000
 BLOCK = b"x" * 65536
 DEFAULT_PROTOCOLS = ("direct", "anytls", "trojan", "vless", "hysteria2")
@@ -495,6 +498,40 @@ def measure_udp_sessions(proxy, pid, hops, after_close=None):
     return row
 
 
+def mapping_answers(count):
+    return {(f"n{i}.mapping.test.", 1): (f"10.88.{i // 256}.{i % 256}", 1) for i in range(count)}
+
+
+def query_mappings(port, answers, sample):
+    samples = {"idle": sample()}
+    ttls = {}
+    for index, ((name, kind), (address, _)) in enumerate(answers.items(), 1):
+        result = dns_query(port, name, kind)
+        if int(result["flags"], 16) & 0xf or [(a[1], a[4]) for a in result["answers"]] != [(kind, address)]:
+            raise RuntimeError(f"{name} did not return {address}: {result}")
+        ttl = result["answers"][0][3]
+        ttls[ttl] = ttls.get(ttl, 0) + 1
+        if index % 1024 == 0 or index == len(answers):
+            samples[f"queries-{index}"] = sample()
+    end = time.monotonic()
+    for seconds in (10, 70):
+        time.sleep(max(0, end + seconds - time.monotonic()))
+        samples[f"idle-{seconds}"] = sample()
+    return samples, ttls
+
+
+def measure_mapping(binary, config, upstream, answers):
+    upstream.queries.clear()
+    port = int(config["dns"]["listen"].rsplit(":", 1)[1])
+    with running_process(binary, json.dumps(config), config["mixed-port"]) as (_, process):
+        time.sleep(2)
+        samples, ttls = query_mappings(port, answers, lambda: memory(process.pid))
+        observed = {(name, kind) for _, name, kind in upstream.queries}
+        if missing := answers.keys() - observed:
+            raise RuntimeError(f"{len(missing)} names missing at the upstream")
+        return {"samples": samples, "upstream_queries": sum(upstream.queries.values()), "reply_ttls": ttls}
+
+
 def describe(binary):
     version = subprocess.run([binary, "-v"], capture_output=True, text=True, timeout=10).stdout.splitlines()
     return {"version": version[0] if version else "", "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
@@ -505,7 +542,7 @@ def main():
     parser.add_argument("binaries", nargs="+", metavar="NAME=PATH", help="release builds to compare")
     parser.add_argument("--meow", type=Path, required=True, help="meow-rs release pinned by meow-lock.json")
     parser.add_argument("--geosite", type=Path, help="GeoSite.dat for the GeoSite scenarios")
-    parser.add_argument("--suite", choices=("scenarios", "connections", "udp", "full"),
+    parser.add_argument("--suite", choices=("scenarios", "connections", "udp", "mapping", "full"),
                         help="default: scenarios and connections. full rotates programs with the complete configuration")
     parser.add_argument("--reload-count", type=int, default=10,
                         help="Reload the complete configuration this many times per round (full suite, minimum 10).")
@@ -522,7 +559,7 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.burst_bytes <= 0xffffffff:
         parser.error("--burst-bytes must fit an unsigned 32-bit length")
-    if args.suite in ("scenarios", "udp", "full") and (args.protocol or args.burst_bytes or args.relay_host != LOOPBACK):
+    if args.suite not in (None, "connections") and (args.protocol or args.burst_bytes or args.relay_host != LOOPBACK):
         parser.error("--protocol, --burst-bytes and --relay-host require connection measurements")
     if args.suite == "full" and not args.geosite:
         parser.error("--suite full requires --geosite")
@@ -587,6 +624,27 @@ def main():
                         print(scenario_name, name, [s["rss_mib"] for s in samples.values()], file=sys.stderr, flush=True)
                 rounds.append(row)
                 order = order[1:] + order[:1]
+        if args.suite == "mapping":
+            scenario_name = "mapping"
+            answers = mapping_answers(MAPPING_QUERIES)
+
+            def respond(packet, queries, protocol):
+                return upstream_response(packet, queries, protocol, answers)
+
+            with dns_upstream(respond) as upstream:
+                mixed, dns = available_ports(2)
+                config = {
+                    "mixed-port": mixed, "log-level": "silent", "rules": ["MATCH,DIRECT"],
+                    "dns": {"enable": True, "listen": f"{LOOPBACK}:{dns}", "ipv6": False, "use-system-hosts": False,
+                            "enhanced-mode": "redir-host", "cache-max-size": 256,
+                            "nameserver": [f"{LOOPBACK}:{upstream.server_address[1]}"]},
+                }
+                report["mapping"] = {"queries": len(answers), "config": config, "results": {}}
+                for name, binary in binaries.items():
+                    result = attempt(measure_mapping, binary, config, upstream, answers)
+                    if result is not None:
+                        report["mapping"]["results"][name] = result
+                        print(name, [s["rss_mib"] for s in result["samples"].values()], file=sys.stderr, flush=True)
         if args.suite == "udp":
             scenario_name = "udp"
             report["udp"] = {}

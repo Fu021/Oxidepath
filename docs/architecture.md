@@ -76,7 +76,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | `rules/`、`rules/provider/` | `rules/`、`rules/provider/` |
 | `rules/bundle/`、`component/resource/` 的规则包回退 | `rules/provider/bundle.rs` 用 `sevenz-rust2` 读取 `BundleMRS.7z`，`rules/provider/mod.rs` 在本地缓存不可用时载入并写回缓存 |
 | `component/loopback/` | `outbound/loopback.rs` 为每个直连实例记录本地地址和端口，`tunnel/mod.rs` 的 TCP 拨号与 `inbound/socks5_udp.rs` 的 UDP 会话据此拒绝环路，登记随连接记录或会话释放 |
-| `dns/`、`component/resolver/`、`component/fakeip/` | `dns/legacy.rs` 在上游应答进入缓存前展开旧式记录内部的压缩域名，控制器与 DNS 监听器共用解析结果。命名 DNS 出站通过运行实例的弱引用为每条消息取得当前快照，避免重载后沿用旧解析器。 |
+| `dns/`、`component/resolver/`、`component/fakeip/` | `dns/legacy.rs` 在上游应答进入缓存前展开旧式记录内部的压缩域名，控制器与 DNS 监听器共用解析结果。`dns/mod.rs` 单独维护最多 4,096 项的真实地址反查表，按最近访问顺序淘汰。DNS 应答缓存的 TTL 和 fake-IP 池的清理不改变这张表。命名 DNS 出站通过运行实例的弱引用为每条消息取得当前快照，避免重载后沿用旧解析器。 |
 | `hub/route/` | `controller.rs` 注册控制器路由。`controller/methods.rs` 处理未匹配的方法，`controller/names.rs` 还原路径中的资源名称。查看单个订阅成员和测速只取该节点的引用。`controller/dns_query.rs` 处理上游查询，`controller/dns_query/` 负责域名、资源记录和 EDNS 文本转换。控制器、DNS 调试日志与上游过滤器共用 `dns/qtype.rs` 的类型表。 |
 | `component/profile/cachefile/` | `cachefile.rs` 只读解析 bbolt 和 MessagePack，启动时把 mihomo `cache.db` 导入尚不存在的 Oxidepath 状态文件 |
 | `component/updater/update_core.go` | `controller/upgrade.rs` 查询 Oxidepath 发布、校验并替换可执行文件，下载经 `rules/provider/remote.rs` 走规则并只信任 `outbound/tls.rs` 内嵌的 Mozilla 根证书 |

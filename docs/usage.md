@@ -2350,7 +2350,11 @@ Linux 的 `dns.listen-routing-mark` 给新建的 DNS TCP 和 UDP 监听设置 `S
 
 省略 `fake-ip-filter` 时，`dns.msftncsi.com`、`www.msftncsi.com` 和 `www.msftconnecttest.com` 默认使用真实地址，便于 Windows 网络连通性检测。
 
-fake-IP 模式下，查询上游得到的真实地址会记录到反查表中。之后直接连接这些地址时，规则按域名匹配，代理通常按域名发起请求。SSH 出站保留客户端指定的真实 IP。设置 `dns.fake-ip-disable-mapping: true` 可关闭这项记录，`hosts` 的地址仍会记录。`redir-host` 模式始终记录，普通模式不记录。与 mihomo 相同，未指定、回环、链路本地、组播和广播地址不会被记录，私有地址会被记录。`RULE-SET` 可引用 `domain` 规则集或 `classical` 规则集中的域名条件，刷新后立即读取最新规则。
+fake-IP 模式下，查询上游得到的真实地址会记录到反查表中。之后直接连接这些地址时，规则按域名匹配，代理通常按域名发起请求。SSH 出站保留客户端指定的真实 IP。设置 `dns.fake-ip-disable-mapping: true` 可关闭这项记录，`hosts` 的地址仍会记录。`redir-host` 模式始终记录，普通模式不记录。与 mihomo 相同，未指定、回环、链路本地、组播和广播地址不会被记录，私有地址会被记录。
+
+真实地址反查表最多保留 4,096 个地址。域名规则需要识别客户端已缓存的 IP，因此应答 TTL 到期、清空 DNS 应答缓存或清空 fake-IP 池都不删除这张表中的记录。新应答会替换同一地址原来的域名，表满后先移除最久未访问的地址。启用反查的配置之间重载时沿用原表。切换到 `fake-ip-disable-mapping: true` 后停止记录新的上游应答，原有映射仍可能命中。需要清除原有映射时可关闭 DNS 后再启用。
+
+`RULE-SET` 可引用 `domain` 规则集或 `classical` 规则集中的域名条件，刷新后立即读取最新规则。
 
 `blacklist` 和 `whitelist` 支持域名模式、`rule-set:名称一,名称二` 及 `geosite:分组一,分组二`。`blacklist` 中的匹配项使用真实地址，`whitelist` 中的匹配项使用 fake-IP。规则集名称区分大小写。
 

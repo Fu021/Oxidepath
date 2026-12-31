@@ -1,6 +1,7 @@
 """Observe the forwarded body, destination, rule and controller fields after TUN sniffing."""
 import argparse
 from contextlib import ExitStack
+from functools import partial
 import json
 from pathlib import Path
 import select
@@ -8,9 +9,10 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 
 from connection_cases import wait_snapshot
-from controller_cases import LOOPBACK
+from controller_cases import LOOPBACK, request
 from dns_cases import dns_upstream, upstream_response
 from reload_cases import available_ports, wait_for_controller
 from sniffer_quic_cases import initial_datagrams
@@ -69,8 +71,15 @@ def datagram(controller, dest, port, payloads, origins):
         } | metadata(controller, source, port)
 
 
-def mapped(packet, queries, protocol):
-    return upstream_response(packet, queries, protocol, {(ORIGINAL_HOST + ".", 1): (ORIGIN, 600)})
+def mapped(packet, queries, protocol, *, ttl):
+    return upstream_response(packet, queries, protocol, {(ORIGINAL_HOST + ".", 1): (ORIGIN, ttl)})
+
+
+def route_through_tun():
+    if not wait_for_device(DEVICE):
+        raise TimeoutError("device missing")
+    for route in (f"{ORIGIN}/32", "198.18.0.0/16"):
+        command("ip", "route", "replace", route, "dev", DEVICE, "table", "101")
 
 
 def probe(binary, stack, reference):
@@ -141,16 +150,14 @@ def probe(binary, stack, reference):
                 "rules": [f"DOMAIN,{SNIFF_HOST},DIRECT", f"DOMAIN-SUFFIX,invalid,DIRECT", "MATCH,DIRECT"],
             }
             mapping = label.startswith("mapped-")
+            lifecycle = label in ("mapped-disabled", "mapped-quic-off")
             if mapping:
-                upstream = ctx.enter_context(dns_upstream(mapped))
+                upstream = ctx.enter_context(dns_upstream(partial(mapped, ttl=1 if lifecycle else 600)))
                 config["dns"].update({"enhanced-mode": "redir-host",
                                       "nameserver": [f"{LOOPBACK}:{upstream.server_address[1]}"]})
             with run.running_service(binary, json.dumps(config), mixed):
                 wait_for_controller(controller)
-                if not wait_for_device(DEVICE):
-                    raise TimeoutError("device missing")
-                for route in (f"{ORIGIN}/32", "198.18.0.0/16"):
-                    command("ip", "route", "replace", route, "dev", DEVICE, "table", "101")
+                route_through_tun()
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
                     client.settimeout(5)
                     client.sendto(dns_packet(ORIGINAL_HOST + ".", "A", 0x1234), (LOOPBACK, dns))
@@ -182,9 +189,22 @@ def probe(binary, stack, reference):
                             while select.select([server], [], [], 0.1)[0]:
                                 server.recvfrom(65535)
                 targets = [("redir", fake)] if mapping else [("literal", ORIGIN), ("fake", fake)]
+                # A cached address still needs the right domain rule on a new
+                # flow, after the answer expires and after a hot reload.
+                if lifecycle:
+                    targets.extend((("expired", fake), ("reloaded", fake)))
                 for mode, ip in targets:
                     key = f"{mode}-{label}"
                     try:
+                        if mode == "expired":
+                            time.sleep(1.5)
+                        if mode == "reloaded":
+                            result = request(controller, "/configs?force=true", "PUT",
+                                             value={"payload": json.dumps(config)})
+                            if result["status"] != 204:
+                                raise RuntimeError(f"TUN reload failed: {result}")
+                            wait_for_controller(controller)
+                            route_through_tun()
                         if kind == "QUIC":
                             cases[key] = datagram(controller, ip, port, body, servers)
                         else:

@@ -6,7 +6,7 @@ fake-ip 模式里，`fake-ip-filter` 命中的域名得到真实地址，DNS 服
 `www.msftncsi.com` 和 `www.msftconnecttest.com`。
 
 固定版只为全局单播地址记录映射，用例让回环 DNS 上游返回 TEST-NET 地址，经 `dns.listen` 查询后通过 HTTP 代理
-连向该地址：`DOMAIN` 规则命中时交给记录 CONNECT 请求行的 HTTP 代理节点（请求行带回域名），否则 `REJECT`。
+连向该地址：`DOMAIN` 规则命中时交给记录 CONNECT 请求行的 HTTP 代理节点，否则 `REJECT`。
 """
 
 import argparse
@@ -20,10 +20,10 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from controller_cases import LOOPBACK  # noqa: E402
+from controller_cases import LOOPBACK, request  # noqa: E402
 from dns_cases import dns_query, dns_upstream, upstream_response  # noqa: E402
 from proxy_leniency_cases import ConnectRecorder  # noqa: E402
-from reload_cases import available_ports  # noqa: E402
+from reload_cases import available_ports, wait_for_controller  # noqa: E402
 from shadowsocks_cases import stream_origin, wait_for_stream  # noqa: E402
 
 EXPECTED = Path(__file__).resolve().parent / "fake_ip_mapping_expected.json"
@@ -57,6 +57,136 @@ def relayed(proxy, recorder, address):
 
 def summary(reply):
     return [[answer[1], answer[4]] for answer in reply["answers"]]
+
+
+def routed_via(proxy, recorders, ip):
+    """CONNECT 可能先收到成功响应。等上游实际收到请求再检查命中的分流规则。"""
+    start = {name: len(recorder.lines) for name, recorder in recorders.items()}
+    address = f"[{ip}]" if ":" in ip else ip
+    with socket.create_connection((LOOPBACK, proxy), timeout=5) as client:
+        client.sendall(f"CONNECT {address}:80 HTTP/1.1\r\nHost: {address}:80\r\n\r\n".encode())
+        with client.makefile("rb") as stream:
+            status = stream.readline(1024)
+            if b" 200 " not in status:
+                raise RuntimeError(f"CONNECT to {ip} returned {status!r}")
+            client.sendall(b"probe")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                seen = [name for name, recorder in recorders.items() if len(recorder.lines) > start[name]]
+                if len(seen) == 1:
+                    return seen[0]
+                if seen:
+                    raise RuntimeError(f"Multiple routes for {ip}: {seen}")
+                time.sleep(0.005)
+    raise TimeoutError(f"No route for {ip}")
+
+
+def mapping_lifetime(binary):
+    """DNS 应答的 TTL、真实地址反查和 fake-IP 池各有独立的生命周期。"""
+    from run import running_process
+
+    def capacity_ip(index):
+        return f"10.88.{index // 256}.{index % 256}"
+
+    addresses = ("203.0.113.60", "2001:db8::60", "203.0.113.62", "203.0.113.63")
+    answers = {
+        ("short.test.", 1): (addresses[0], 1), ("short.test.", 28): (addresses[1], 1),
+        ("other.test.", 1): (addresses[0], 60), ("other.test.", 28): (addresses[1], 60),
+        ("zero.test.", 1): (addresses[2], 0), ("later.test.", 1): (addresses[3], 1),
+    }
+    answers.update({(f"n{i}.capacity.test.", 1): (capacity_ip(i), 600) for i in range(4098)})
+
+    def reply(packet, queries, protocol):
+        return upstream_response(packet, queries, protocol, answers)
+
+    results = {}
+    with ConnectRecorder(accept=True) as short, ConnectRecorder(accept=True) as other, \
+            ConnectRecorder(accept=True) as plain, dns_upstream(reply) as upstream:
+        recorders = {"Short": short, "Other": other, "Plain": plain}
+        proxy, dns, api = available_ports(3)
+        base = {
+            "mixed-port": proxy, "external-controller": f"{LOOPBACK}:{api}", "log-level": "silent", "ipv6": True,
+            "proxies": [{"name": name, "type": "http", "server": LOOPBACK, "port": recorder.port}
+                        for name, recorder in recorders.items()],
+            "hosts": {"local.test": "203.0.113.70"},
+            "rules": ["DOMAIN-SUFFIX,capacity.test,Short", "DOMAIN,local.test,Other",
+                      "DOMAIN,short.test,Short", "DOMAIN,other.test,Other", "DOMAIN,zero.test,Short",
+                      "DOMAIN,later.test,Short", "MATCH,Plain"],
+        }
+
+        def config(mode, *, enabled=True, disable=False):
+            return json.dumps(base | {"dns": {
+                "enable": enabled, "listen": f"{LOOPBACK}:{dns}", "ipv6": True, "use-system-hosts": False,
+                "enhanced-mode": mode, "fake-ip-disable-mapping": disable, "fake-ip-filter": ["+.test"],
+                "nameserver": [f"udp://{LOOPBACK}:{upstream.server_address[1]}"],
+            }})
+
+        def inspect(label, targets=addresses):
+            results[label] = [routed_via(proxy, recorders, ip) for ip in targets]
+
+        def query(label, name):
+            for kind in ("A", "AAAA") if name in ("short", "other") else ("A",):
+                answer = dns_query(dns, name + ".test.", kind)
+                results[label + "-" + kind] = [a[4] for a in answer["answers"]]
+
+        def reload(mode, **kwargs):
+            payload = {"payload": config(mode, **kwargs)}
+            reply = request(api, "/configs?force=true", "PUT", value=payload)
+            if reply["status"] != 204:
+                raise RuntimeError(reply)
+            wait_for_controller(api)
+
+        def insert(index):
+            result = dns_query(dns, f"n{index}.capacity.test.", "A")
+            if [a[4] for a in result["answers"]] != [capacity_ip(index)]:
+                raise RuntimeError(f"Invalid address at {index}: {result}")
+
+        with running_process(binary, config("redir-host"), proxy):
+            wait_for_controller(api)
+            inspect("start")
+            query("initial", "short")
+            query("zero", "zero")
+            inspect("before-expiry")
+            time.sleep(2.1)
+            inspect("expired")
+            query("later", "later")
+            reload("redir-host")
+            inspect("reloaded")
+            time.sleep(1.5)
+            inspect("expired-reload")
+            for which in ("dns", "fakeip"):
+                status = request(api, f"/cache/{which}/flush", "POST")["status"]
+                if status != 204:
+                    raise RuntimeError(f"Flush {which} returned {status}")
+                inspect("flush-" + which)
+            query("other", "other")
+            inspect("replacement")
+            reload("fake-ip")
+            inspect("fake-ip")
+            reload("fake-ip", disable=True)
+            inspect("disabled")
+            query("disabled-short", "short")
+            inspect("disabled-query")
+            reload("redir-host", enabled=False)
+            inspect("dns-off")
+            reload("redir-host")
+            inspect("dns-on")
+            query("local", "local")
+            inspect("hosts-start", ["203.0.113.70"])
+            time.sleep(11)
+            inspect("hosts-after-ttl", ["203.0.113.70"])
+            # 先清空反查表。填满后读取第 0 条，依次淘汰第 1、2 条，第二次插入跨一次重载。
+            reload("redir-host", enabled=False)
+            reload("redir-host")
+            for index in range(4096):
+                insert(index)
+            inspect("capacity-touch", [capacity_ip(0)])
+            insert(4096)
+            inspect("capacity-first", map(capacity_ip, (0, 1, 4096)))
+            reload("redir-host")
+            insert(4097)
+            inspect("capacity-next", map(capacity_ip, (2, 3, 0, 4096, 4097)))
+    return {"lifetime-" + key: value for key, value in results.items()}
 
 
 def exercise(binary):
@@ -100,6 +230,7 @@ def exercise(binary):
                 results[f"{label}-mapped-relay"] = relayed(proxy, recorder, "203.0.113.60")
                 results[f"{label}-hosts-answer"] = summary(dns_query(dns_port, "hosted.test.", "A"))
                 results[f"{label}-hosts-relay"] = relayed(proxy, recorder, "203.0.113.61")
+    results.update(mapping_lifetime(binary))
     return results
 
 
