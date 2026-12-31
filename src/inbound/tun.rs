@@ -33,11 +33,7 @@ use crate::{
 #[cfg(any(target_os = "android", test))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod android;
-#[cfg(any(
-    target_os = "android",
-    target_os = "macos",
-    all(test, target_os = "linux")
-))]
+#[cfg(any(target_os = "android", target_os = "macos", target_os = "linux"))]
 mod descriptor;
 mod networks;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -177,7 +173,20 @@ pub(crate) struct RawTun {
     processors_per_channel: Option<i64>,
 }
 
-/// 固定版解析并在 `GET /configs` 回显、但 Linux 上不改变转发行为的 TUN 选项。
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct PortExclusions {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exclude_src_port: Vec<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exclude_src_port_range: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exclude_dst_port: Vec<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exclude_dst_port_range: Vec<String>,
+}
+
+/// 额外的 TUN 选项，按原配置在 `GET /configs` 中回显。
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct Extra {
@@ -187,14 +196,8 @@ pub(crate) struct Extra {
     gso_max_size: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     loopback_address: Vec<IpAddr>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    exclude_src_port: Vec<u16>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    exclude_src_port_range: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    exclude_dst_port: Vec<u16>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    exclude_dst_port_range: Vec<String>,
+    #[serde(flatten)]
+    ports: PortExclusions,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     include_android_user: Vec<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -230,10 +233,7 @@ impl Default for Extra {
             gso: false,
             gso_max_size: 0,
             loopback_address: Vec::new(),
-            exclude_src_port: Vec::new(),
-            exclude_src_port_range: Vec::new(),
-            exclude_dst_port: Vec::new(),
-            exclude_dst_port_range: Vec::new(),
+            ports: PortExclusions::default(),
             include_android_user: Vec::new(),
             include_package: Vec::new(),
             exclude_package: Vec::new(),
@@ -403,6 +403,14 @@ pub(crate) struct RawNamedTun {
     #[serde(deserialize_with = "one_or_many")]
     exclude_uid_range: Vec<String>,
     #[serde(deserialize_with = "one_or_many")]
+    exclude_src_port: Vec<u16>,
+    #[serde(deserialize_with = "one_or_many")]
+    exclude_src_port_range: Vec<String>,
+    #[serde(deserialize_with = "one_or_many")]
+    exclude_dst_port: Vec<u16>,
+    #[serde(deserialize_with = "one_or_many")]
+    exclude_dst_port_range: Vec<String>,
+    #[serde(deserialize_with = "one_or_many")]
     include_android_user: Vec<i64>,
     #[serde(deserialize_with = "one_or_many")]
     include_package: Vec<String>,
@@ -505,13 +513,39 @@ impl Config {
         config
     }
 
+    /// 运行中的顶层 TUN 仅在其他设备参数变化时重建。固定版的设备比较不含
+    /// 端口排除列表，单改它们时内核选路和控制器均沿用设备已经应用的列表。
+    pub(crate) fn for_reload(&mut self, has_resolver: bool, active: Option<&Self>) -> Self {
+        let mut next = self.for_device(has_resolver);
+        if let Some(current) = active
+            && self.enable
+            && self.extra.ports != current.extra.ports
+        {
+            next.extra.ports.clone_from(&current.extra.ports);
+            if next == *current {
+                self.extra.ports.clone_from(&current.extra.ports);
+            } else {
+                next.extra.ports.clone_from(&self.extra.ports);
+            }
+        }
+        next
+    }
+
+    fn uses_host_device(&self) -> bool {
+        cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos"
+        )) && self.extra.file_descriptor > 0
+    }
+
     fn can_set_system_dns(&self) -> bool {
         if self.dns_mode_or_default() == "disabled" || self.dns_servers().is_empty() {
             return false;
         }
         #[cfg(target_os = "linux")]
         {
-            resolved::installed()
+            self.extra.file_descriptor == 0 && resolved::installed()
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -665,7 +699,7 @@ impl Config {
             (
                 "device",
                 match running {
-                    Some(name) if self.device.is_empty() => name.into(),
+                    Some(name) if self.device.is_empty() && !self.uses_host_device() => name.into(),
                     _ => self.device.clone().into(),
                 },
             ),
@@ -985,10 +1019,12 @@ impl RawTun {
                 gso: self.gso,
                 gso_max_size: self.gso_max_size,
                 loopback_address: self.loopback_address,
-                exclude_src_port: self.exclude_src_port,
-                exclude_src_port_range: self.exclude_src_port_range,
-                exclude_dst_port: self.exclude_dst_port,
-                exclude_dst_port_range: self.exclude_dst_port_range,
+                ports: PortExclusions {
+                    exclude_src_port: self.exclude_src_port,
+                    exclude_src_port_range: self.exclude_src_port_range,
+                    exclude_dst_port: self.exclude_dst_port,
+                    exclude_dst_port_range: self.exclude_dst_port_range,
+                },
                 include_android_user: self.include_android_user,
                 include_package: self.include_package,
                 exclude_package: self.exclude_package,
@@ -1068,6 +1104,12 @@ impl RawNamedTun {
             uid_exclusions,
             routes,
             extra: Extra {
+                ports: PortExclusions {
+                    exclude_src_port: self.exclude_src_port,
+                    exclude_src_port_range: self.exclude_src_port_range,
+                    exclude_dst_port: self.exclude_dst_port,
+                    exclude_dst_port_range: self.exclude_dst_port_range,
+                },
                 include_android_user: self.include_android_user,
                 include_package: self.include_package,
                 exclude_package: self.exclude_package,
@@ -1183,6 +1225,13 @@ pub(crate) fn bind(
     let backend = auto_redirect.then(redirect::Backend::detect).transpose()?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let config = &without_unsupported_sets(config, backend);
+    // An embedding host owns the interface addresses, MTU and routing policy.
+    let provided = config.uses_host_device();
+    // 不安装端口选择器时仍需检查范围语法。普通策略路由在 install 内一起解析。
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if !config.auto_route || provided || config.mark_mode() {
+        route::validate_port_ranges(config)?;
+    }
     let dns_targets = config.dns_targets()?;
     // Windows can start using this resolver as soon as the adapter is opened.
     let excluded_servers = dns::exclude_system_servers(config.dns_servers());
@@ -1205,8 +1254,13 @@ pub(crate) fn bind(
         log_default_interface(default_interface_name(&device_name).as_deref());
     }
     let prefixes = |items: Vec<String>| format!("[{}]", items.join(" "));
+    let descriptor = if provided {
+        format!("(fd={})", config.extra.file_descriptor)
+    } else {
+        String::new()
+    };
     let address = format!(
-        "{device_name}({},{}), mtu: {mtu}, auto route: {}, auto redir: {}, ip stack: {}, dns mode: {}",
+        "{device_name}{descriptor}({},{}), mtu: {mtu}, auto route: {}, auto redir: {}, ip stack: {}, dns mode: {}",
         prefixes(config.ipv4.iter().map(ToString::to_string).collect()),
         prefixes(config.ipv6.iter().map(ToString::to_string).collect()),
         config.auto_route,
@@ -1215,9 +1269,6 @@ pub(crate) fn bind(
         config.dns_mode(),
     );
     let monitor = Monitor::start(&device_name, config.auto_detect_interface)?;
-    // Only on Linux nothing is left to do without routes. The app that opened an Android device
-    // also routes traffic into it.
-    let provided = cfg!(target_os = "android") && config.extra.file_descriptor > 0;
     let routes = ((config.auto_route && !provided) || !LINUX)
         .then(|| platform::Routes::install(config, &device))
         .transpose()?;
@@ -1555,6 +1606,30 @@ async fn serve_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_filters_change_only_when_the_top_level_device_is_rebuilt() {
+        let config = |mtu, port| {
+            let raw: RawTun = serde_json::from_value(serde_json::json!({
+                "enable": true, "mtu": mtu, "exclude-dst-port": [port],
+            }))
+            .unwrap();
+            raw.parse(&RawDnsConfig::default(), false).unwrap()
+        };
+        let running = config(1400, 443);
+        let mut only_ports = config(1400, 80);
+        assert!(only_ports.for_reload(false, Some(&running)) == running);
+        assert_eq!(
+            only_ports.controller(None)["exclude-dst-port"],
+            serde_json::json!([443])
+        );
+        let mut next = config(1500, 80);
+        assert!(next.for_reload(false, Some(&running)) == config(1500, 80));
+        assert_eq!(
+            next.controller(None)["exclude-dst-port"],
+            serde_json::json!([80])
+        );
+    }
 
     #[test]
     fn disabled_ranges_are_retained_and_rechecked_on_enable() {

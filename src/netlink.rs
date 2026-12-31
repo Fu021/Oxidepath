@@ -108,6 +108,13 @@ pub(crate) enum Action {
     Unreachable,
 }
 
+/// Linux FRA_SPORT_RANGE / FRA_DPORT_RANGE，端点均包含在内。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PortRange {
+    Source(u16, u16),
+    Destination(u16, u16),
+}
+
 /// A policy rule. Selectors left empty match everything.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Rule {
@@ -120,7 +127,7 @@ pub(crate) struct Rule {
     pub mark: Option<u32>,
     /// The bits of the mark to compare, all of them if there is only a mark.
     pub mask: Option<u32>,
-    pub port: Option<u16>,
+    pub port: Option<PortRange>,
     pub uids: Option<(u32, u32)>,
     pub suppress_prefix: Option<u32>,
 }
@@ -561,14 +568,18 @@ impl Rule {
                 16 => rule.mask = Some(number(value)?),
                 20 => rule.uids = Some((number(value)?, number(value.get(4..)?)?)),
                 21 if value == [0] => {} // FRA_PROTOCOL, unspecified by our requests
-                24 => {
+                23 | 24 if rule.port.is_none() => {
                     let [a, b, c, d] = *value.first_chunk::<4>()?;
-                    if [a, b] != [c, d] {
-                        return None;
-                    }
-                    rule.port = Some(u16::from_ne_bytes([a, b]));
+                    let start = u16::from_ne_bytes([a, b]);
+                    let end = u16::from_ne_bytes([c, d]);
+                    rule.port = Some(if kind == 23 {
+                        PortRange::Source(start, end)
+                    } else {
+                        PortRange::Destination(start, end)
+                    });
                 }
-                29 if value == [0xff, 0xff] => {} // FRA_DPORT_MASK on newer kernels
+                // Newer kernels add an all-ones mask to an exact port selector.
+                28 | 29 if value == [0xff, 0xff] => {}
                 _ => return None,
             }
         }
@@ -633,7 +644,11 @@ impl Rule {
             request.attribute(20, &[start.to_ne_bytes(), end.to_ne_bytes()].concat());
         }
         if let Some(port) = self.port {
-            request.attribute(24, &[port.to_ne_bytes(), port.to_ne_bytes()].concat());
+            let (kind, start, end) = match port {
+                PortRange::Source(start, end) => (23, start, end),
+                PortRange::Destination(start, end) => (24, start, end),
+            };
+            request.attribute(kind, &[start.to_ne_bytes(), end.to_ne_bytes()].concat());
         }
         request
     }
@@ -809,7 +824,7 @@ mod tests {
             priority: 9001,
             action: Action::Lookup(2022),
             invert: true,
-            port: Some(53),
+            port: Some(PortRange::Destination(53, 53)),
             suppress_prefix: Some(0),
             input: Some("lo".into()),
             mask: Some(ANDROID_PROTECTED),
@@ -829,6 +844,33 @@ mod tests {
         assert!(attributes.iter().all(|(kind, _)| *kind != 10));
         assert!(attributes.contains(&(3, b"lo\0")));
         assert!(attributes.contains(&(24, &[53u16.to_ne_bytes(), 53u16.to_ne_bytes()].concat())));
+    }
+
+    #[test]
+    fn port_selectors_keep_their_direction_and_both_endpoints() {
+        for family in [Family::V4, Family::V6] {
+            for (port, kind) in [
+                (PortRange::Source(1024, 2048), 23),
+                (PortRange::Destination(8000, 8010), 24),
+                (PortRange::Source(443, 443), 23),
+            ] {
+                let rule = Rule {
+                    priority: 9100,
+                    port: Some(port),
+                    action: Action::Goto(9110),
+                    ..Rule::default()
+                };
+                let mut request = rule.request(RTM_NEWRULE, 0, family);
+                let decode = |request: &Request| {
+                    let (header, rest) = request.body.split_first_chunk::<12>().unwrap();
+                    Rule::decode(family, header, rest)
+                };
+                assert!(attributes(&request.body[12..]).any(|(k, _)| k == kind));
+                assert_eq!(decode(&request), Some(rule));
+                request.attribute(kind + 5, &0xff00u16.to_ne_bytes());
+                assert!(decode(&request).is_none());
+            }
+        }
     }
 
     #[test]
@@ -858,7 +900,7 @@ mod tests {
         let dns = Rule {
             priority: 9001,
             action: Action::Lookup(MAIN_TABLE),
-            port: Some(53),
+            port: Some(PortRange::Destination(53, 53)),
             ..Rule::default()
         };
         let mut dumped = dns.request(RTM_NEWRULE, 0, Family::V6);
@@ -880,13 +922,13 @@ mod tests {
         };
         let legacy = installed.request(RTM_NEWRULE, 0, family);
         let mut request = Rule {
-            port: Some(53),
+            port: Some(PortRange::Destination(53, 53)),
             ..installed.clone()
         };
         let mut current = installed.request(RTM_NEWRULE, 0, family);
         current.attribute(21, &[0]);
         request.record_echo(family, &current.body);
-        assert_eq!(request.port, Some(53));
+        assert_eq!(request.port, Some(PortRange::Destination(53, 53)));
         request.record_echo(family, &legacy.body);
         assert_eq!(request, installed);
 

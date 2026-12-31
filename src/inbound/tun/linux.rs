@@ -22,6 +22,9 @@ pub(super) fn name(device: &AsyncDevice) -> io::Result<String> {
 
 #[cfg(not(target_os = "android"))]
 pub(super) fn open(config: &Config, name: &str, mtu: u16) -> io::Result<AsyncDevice> {
+    if let Some(device) = super::descriptor::open(config.extra.file_descriptor)? {
+        return Ok(device);
+    }
     let mut builder = tun_rs::DeviceBuilder::new().name(name).mtu(mtu);
     if let Some(first) = config.ipv4.first() {
         builder = builder.ipv4(first.addr(), first.prefix_len(), None);

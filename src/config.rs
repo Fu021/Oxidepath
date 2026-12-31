@@ -38,6 +38,30 @@ use crate::{
     tunnel::statistics::Manager,
 };
 
+/// 配置字符串中的无符号整数与 Go ParseUint(base=0) 一致，包括进制前缀和下划线。
+pub(crate) fn parse_unsigned(unsigned: &str) -> Option<u64> {
+    let (radix, digits) = match unsigned.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (16, &unsigned[2..]),
+        [b'0', b'o' | b'O', ..] => (8, &unsigned[2..]),
+        [b'0', b'b' | b'B', ..] => (2, &unsigned[2..]),
+        [b'0', ..] if unsigned.len() > 1 => (8, &unsigned[1..]),
+        _ => (10, unsigned),
+    };
+    let digits = if radix != 10 {
+        digits.strip_prefix('_').unwrap_or(digits)
+    } else {
+        digits
+    };
+    if digits.split('_').any(str::is_empty) || digits.starts_with(['+', '-']) {
+        return None;
+    }
+    if digits.contains('_') {
+        u64::from_str_radix(&digits.replace('_', ""), radix).ok()
+    } else {
+        u64::from_str_radix(digits, radix).ok()
+    }
+}
+
 /// Implements `Deserialize` for a unit-variant enum that mihomo reads with a case-insensitive
 /// `UnmarshalText`, failing with the same message.
 macro_rules! case_insensitive {

@@ -632,7 +632,7 @@ def settle(process):
 @contextmanager
 def running_process(
     binary, contents, ready_port, files=None, environment=None, *, directory=None, config_string=None,
-    extra_args=(), stdin_config=False, command_prefix=(), ready_timeout=TIMEOUT,
+    extra_args=(), stdin_config=False, command_prefix=(), ready_timeout=TIMEOUT, pass_fds=(),
 ):
     with (tempfile.TemporaryDirectory() if directory is None else nullcontext(directory)) as temporary:
         directory = Path(temporary)
@@ -655,6 +655,7 @@ def running_process(
                 stdout=logs,
                 stderr=logs,
                 env=binary_env(directory) | (environment or {}),
+                pass_fds=pass_fds,
             )
             try:
                 if stdin_config:

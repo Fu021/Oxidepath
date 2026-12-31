@@ -76,23 +76,15 @@ fn uid_ranges(ids: &[u32], ranges: &[String]) -> Result<Vec<(u32, u32)>, String>
     for range in ranges {
         let parsed = range
             .split_once(':')
-            .and_then(|(start, end)| Some((parse_uid(start)?, parse_uid(end)?)))
+            .and_then(|(start, end)| Some((parse_endpoint(start)?, parse_endpoint(end)?)))
             .filter(|(start, end)| start <= end && *end <= MAX_UID);
         result.push(parsed.ok_or_else(|| format!("invalid TUN UID range {range:?}"))?);
     }
     Ok(result)
 }
 
-fn parse_uid(value: &str) -> Option<u32> {
-    let bytes = value.as_bytes();
-    let (base, digits) = match bytes {
-        [b'0', b'x' | b'X', ..] => (16, &value[2..]),
-        [b'0', b'o' | b'O', ..] => (8, &value[2..]),
-        [b'0', b'b' | b'B', ..] => (2, &value[2..]),
-        [b'0', _, ..] => (8, value),
-        _ => (10, value),
-    };
-    u32::from_str_radix(digits, base).ok()
+pub(super) fn parse_endpoint(value: &str) -> Option<u32> {
+    u32::try_from(crate::config::parse_unsigned(value)?).ok()
 }
 
 fn merge_uids(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {

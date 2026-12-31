@@ -12,7 +12,7 @@ use tun_rs::AsyncDevice;
 use crate::{
     config::LogLevel,
     logging,
-    netlink::{self, ANDROID_PROTECTED, Action, Family, MAIN_TABLE, Rule},
+    netlink::{self, ANDROID_PROTECTED, Action, Family, MAIN_TABLE, PortRange, Rule},
 };
 
 use super::{
@@ -20,6 +20,64 @@ use super::{
     networks::{PRIORITY_SPAN, routed},
     notifications::Changes,
 };
+
+fn parse_port_range(text: &str) -> io::Result<(u16, u16)> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid TUN port range {text:?}"),
+        )
+    };
+    let (first, last) = text.split_once(':').ok_or_else(invalid)?;
+    // 固定版用 32 位无符号整数解析范围文本，随后才转换为端口宽度。
+    let first = super::networks::parse_endpoint(first).ok_or_else(invalid)?;
+    let last = super::networks::parse_endpoint(last).ok_or_else(invalid)?;
+    Ok((first as u16, last as u16))
+}
+
+pub(super) fn validate_port_ranges(config: &Config) -> io::Result<()> {
+    let ports = &config.extra.ports;
+    for range in ports
+        .exclude_src_port_range
+        .iter()
+        .chain(&ports.exclude_dst_port_range)
+    {
+        parse_port_range(range)?;
+    }
+    Ok(())
+}
+
+fn port_filters(config: &Config) -> io::Result<Vec<PortRange>> {
+    let ports = &config.extra.ports;
+    let mut filters = Vec::new();
+    for (singles, ranges, source) in [
+        (&ports.exclude_src_port, &ports.exclude_src_port_range, true),
+        (
+            &ports.exclude_dst_port,
+            &ports.exclude_dst_port_range,
+            false,
+        ),
+    ] {
+        let single = singles.iter().map(|&port| Ok((port, port)));
+        let ranges = ranges.iter().map(|text| parse_port_range(text));
+        for pair in single.chain(ranges) {
+            let (start, end) = pair?;
+            // 与内核的 fib_rule_port_range_valid 一致。不能让空选择器变成无条件跳转。
+            if start == 0 || end == u16::MAX || start > end {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid TUN policy port range {start}:{end}"),
+                ));
+            }
+            filters.push(if source {
+                PortRange::Source(start, end)
+            } else {
+                PortRange::Destination(start, end)
+            });
+        }
+    }
+    Ok(filters)
+}
 
 pub(super) struct Routes {
     addresses: Vec<IpNet>,
@@ -74,6 +132,12 @@ impl Change {
 
 impl Routes {
     pub(super) fn install(config: &Config, device: &AsyncDevice) -> io::Result<Self> {
+        // 校验完成后再写入路由表，避免错误配置清掉已有规则。
+        let ports = if config.mark_mode() {
+            Vec::new()
+        } else {
+            port_filters(config)?
+        };
         let device = &super::platform::name(device)?;
         let index = netlink::device_index(device)?;
         let table = config.table_index();
@@ -115,14 +179,14 @@ impl Routes {
                 cleared?;
             }
         }
-        routes.add_rules(config, device)?;
+        routes.add_rules(config, device, &ports)?;
         routes.follow_vpn()?;
         Ok(installed)
     }
 }
 
 impl Takeover {
-    fn add_rules(&mut self, config: &Config, device: &str) -> io::Result<()> {
+    fn add_rules(&mut self, config: &Config, device: &str, ports: &[PortRange]) -> io::Result<()> {
         let priority = config.rule_index();
         let ipv4 = config
             .ipv4
@@ -177,7 +241,7 @@ impl Takeover {
             priority,
             action: Action::Lookup(MAIN_TABLE),
             invert: true,
-            port: Some(53),
+            port: Some(PortRange::Destination(53, 53)),
             suppress_prefix: Some(0),
             ..Rule::default()
         };
@@ -188,7 +252,7 @@ impl Takeover {
             ..Rule::default()
         };
         if let Some(ipv4) = ipv4 {
-            let mut base = self.add_filters(Family::V4, priority, finish, config)?;
+            let mut base = self.add_filters(Family::V4, priority, finish, config, ports)?;
             // The main table of Android holds nothing that should stay out of the TUN.
             if !cfg!(target_os = "android") {
                 self.add_rule(
@@ -226,7 +290,7 @@ impl Takeover {
             }
         }
         if ipv6.is_some() {
-            let base = self.add_filters(Family::V6, priority, finish, config)?;
+            let base = self.add_filters(Family::V6, priority, finish, config, ports)?;
             let local = |priority, action, from| Rule {
                 priority,
                 action,
@@ -264,12 +328,25 @@ impl Takeover {
         mut priority: u32,
         finish: Action,
         config: &Config,
+        ports: &[PortRange],
     ) -> io::Result<u32> {
         let nop = |priority| Rule {
             priority,
             ..Rule::default()
         };
         self.add_rule(family, nop(priority + PRIORITY_SPAN))?;
+        // 源端口、目标端口和 UID 是同优先级的独立排除项，先于接口筛选。
+        for &port in ports {
+            self.add_rule(
+                family,
+                Rule {
+                    priority,
+                    action: finish,
+                    port: Some(port),
+                    ..Rule::default()
+                },
+            )?;
+        }
         for &uids in &config.uid_exclusions {
             self.add_rule(
                 family,
@@ -281,7 +358,7 @@ impl Takeover {
                 },
             )?;
         }
-        if !config.uid_exclusions.is_empty() {
+        if !ports.is_empty() || !config.uid_exclusions.is_empty() {
             priority += 1;
         }
         let input = |priority, action, interface: &String| Rule {
@@ -350,13 +427,19 @@ impl Takeover {
             && (rule.port.is_some() || rule.uids.is_some())
         {
             let required = rule.uids;
+            let port = rule.port;
             rule.add_with_echo(*family)?;
-            if required != rule.uids {
+            let missing_port = matches!(rule.action, Action::Goto(_)) && rule.port != port;
+            if required != rule.uids || missing_port {
                 // Record the actual entry so the setup guard can remove it on failure.
                 self.applied.push(change);
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "kernel ignored the TUN UID selector",
+                    if missing_port {
+                        "kernel ignored the TUN port selector"
+                    } else {
+                        "kernel ignored the TUN UID selector"
+                    },
                 ));
             }
         } else {
@@ -643,6 +726,25 @@ impl Drop for Routes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_port_endpoints_before_applying_the_kernel_policy() {
+        assert_eq!(parse_port_range("020:030").unwrap(), (16, 24));
+        assert_eq!(parse_port_range("0x1f90:8_082").unwrap(), (8080, 8082));
+        assert_eq!(parse_port_range("70000:80000").unwrap(), (4464, 14464));
+        for bad in [
+            "",
+            ":43",
+            "12:",
+            "1:2:3",
+            "-1:2",
+            "+1:2",
+            "1:2_",
+            "1:4294967296",
+        ] {
+            assert!(parse_port_range(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn checks_each_rule_at_the_same_priority_and_leaves_foreign_rules_alone() {

@@ -457,13 +457,29 @@ rules:
   - MATCH,DIRECT
 ```
 
-未写 `device` 时，Linux、Android 和 Windows 默认使用 `Meta`，macOS 选择空闲的 `utunN`。`GET /configs` 回显实际设备名。Linux 和 Android 自行创建设备时可能接管同名的空闲 TUN。Windows 遇到其他程序占用同名网卡会停止本次创建，请设置独立的设备名。启动成功后记录 `[TUN] Tun adapter listening at: <设备>(<IPv4>,<IPv6>), mtu: …` 一行，开启 `auto-route` 或 `auto-detect-interface` 时还会记录探测到的默认出口；命名 TUN 监听器记为 `Tun[<名称>] proxy listening at: …`。
+未写 `device` 时，Linux、Android 和 Windows 默认使用 `Meta`，macOS 选择空闲的 `utunN`。自行创建设备且未填写名称时，`GET /configs` 回显实际设备名。Linux 和 Android 自行创建设备时可能接管同名的空闲 TUN。Windows 遇到其他程序占用同名网卡会停止本次创建，请设置独立的设备名。启动成功后记录 `[TUN] Tun adapter listening at: <设备>(<IPv4>,<IPv6>), mtu: …` 一行，开启 `auto-route` 或 `auto-detect-interface` 时还会记录探测到的默认出口；命名 TUN 监听器记为 `Tun[<名称>] proxy listening at: …`。
 
 `dns-mode` 的值无法识别时，`-t` 检查仍会通过。启动 TUN 时会记录警告并忽略该值，命名 TUN 监听器也会继续创建设备。
 
 自动路由默认使用路由表 `2022` 和从 `9000` 开始的规则优先级，可用 `iproute2-table-index` 和 `iproute2-rule-index` 改用其他编号。`route-address` 指定送入 TUN 的网段，`route-exclude-address` 从中扣除网段。某个地址族未指定包含网段时，使用该地址族的默认路由。`strict-route: true` 会在没有 TUN IPv6 地址时阻止 IPv6 经普通路由外发。
 
 `include-interface` 和 `exclude-interface` 按入站接口筛选自动路由，本机发起的流量对应 `lo`。两项同时配置时采用 `include-interface`。`include-uid`、`exclude-uid` 接受 UID 列表，`include-uid-range`、`exclude-uid-range` 接受形如 `"1000:1999"` 的闭区间。UID 排除先于接口匹配，排除的流量交回系统选路。Linux 需要在代理所在用户命名空间中识别这些 UID。
+
+Linux 的顶层 TUN 和命名 TUN 都可以按端口排除自动路由。下面的配置让源端口为 25001、29000 至 29999，或目标端口为 443、8080 至 8082 的流量跳过 TUN 策略路由。范围包含两端，建议使用不带前导零的十进制端口号。内核要求端口在 1 至 65534 之间。
+
+```yaml
+tun:
+  enable: true
+  auto-route: true
+  exclude-src-port: [25001]
+  exclude-src-port-range: ["29000:29999"]
+  exclude-dst-port: [443]
+  exclude-dst-port-range: ["8080:8082"]
+```
+
+源端口、目标端口和 UID 排除在同一优先级生效，任意一项匹配就跳过后续的接口筛选。端口排除只影响策略路由。`auto-redirect` 的防火墙规则仍可能接管连接，启用规则集标记路由时也不会安装端口排除规则。旧内核需要支持端口范围选择器。
+
+**仅增删顶层端口列表时，重载后仍沿用原列表。** 这与固定版 mihomo 一致。请先停用 TUN，再加载包含新端口列表的完整配置并启用，或在重建设备时应用。可通过 `GET /configs`、`ip -4 rule` 和 `ip -6 rule` 核对生效结果。
 
 控制器可以在 TUN 关闭时保存 UID 范围。启用前请确认范围有效，空字符串或倒序区间会阻止启动。分步修改后可用 `GET /configs` 核对当前内容。
 
@@ -477,7 +493,7 @@ rules:
 
 启用自动路由时，Linux 的 `dns-mode` 默认为 `hijack`，把转发来的 DNS 查询改投 TUN。设为 `native` 或 `disabled` 时不安装这些改投规则。除 `disabled` 外，当内置解析器启用且存在 `resolvectl` 时，还会把 systemd-resolved 的默认解析指向 TUN，退出时还原。`disabled` 不会关闭已进入 TUN 的报文所匹配的 `dns-hijack`。
 
-顶层 `tun` 与 mihomo 一致，不读取 `inet4-address`：TUN 的 IPv4 地址取 `dns.fake-ip-range` 首个地址的 `/30`，IPv6 地址使用 `inet6-address`（默认 `fdfe:dcba:9876::1/126`）。关闭顶层 `ipv6` 或系统没有配置全局单播 IPv6 地址时，不分配 TUN IPv6 地址，也不启用 IPv6 fake-IP。检测时计入唯一本地地址（ULA）和已停用网卡保留的地址，排除 IPv4 映射地址、回环和链路本地地址。读取接口列表失败时仍允许 IPv6。环境变量 `SKIP_SYSTEM_IPV6_CHECK=1` 可跳过系统探测。需要自定义 IPv4 地址时使用命名 TUN 监听器。`gso`、`exclude-src-port`、`exclude-dst-port`、`loopback-address`、`include-package`、`udp-timeout`、`congestion-controller`、`file-descriptor`、`recvmsgx` 等选项按 mihomo 的类型校验并在 `GET /configs` 中回显，在 Linux 上不改变转发。
+顶层 `tun` 与 mihomo 一致，不读取 `inet4-address`：TUN 的 IPv4 地址取 `dns.fake-ip-range` 首个地址的 `/30`，IPv6 地址使用 `inet6-address`（默认 `fdfe:dcba:9876::1/126`）。关闭顶层 `ipv6` 或系统没有配置全局单播 IPv6 地址时，不分配 TUN IPv6 地址，也不启用 IPv6 fake-IP。检测时计入唯一本地地址（ULA）和已停用网卡保留的地址，排除 IPv4 映射地址、回环和链路本地地址。读取接口列表失败时仍允许 IPv6。环境变量 `SKIP_SYSTEM_IPV6_CHECK=1` 可跳过系统探测。需要自定义 IPv4 地址时使用命名 TUN 监听器。`gso`、`loopback-address`、`include-package`、`udp-timeout`、`congestion-controller`、`recvmsgx` 等选项按 mihomo 的类型校验并在 `GET /configs` 中回显，在 Linux 上不改变转发。
 
 出口探测从主路由表选取接口，并在路由变化后更新新建连接的出口。重载、关闭 TUN 和正常退出会清理本进程安装的路由和策略规则。进程被强制终止时规则会遗留，下次以 `auto-route` 启动会先清除规则优先级区间（默认 `9000` 至 `9010`）内 IPv4 和 IPv6 的全部规则，`auto-redirect` 遗留的 nftables 表也会一并删除，再重新安装。与 mihomo 相同，这一区间内由其他程序添加的规则也会被删除，请避免占用。
 
@@ -487,7 +503,7 @@ rules:
 
 `dns-hijack` 将经 TUN 到达匹配目的地址和端口的 TCP、UDP DNS 查询交给同一个解析器。可填写明确的 `IP:端口` 或 `[IPv6]:端口`，也可用 `any:53` 匹配任意地址的 53 端口。省略该列表时默认匹配任意地址的 53 端口。列表为空时仍会处理送往各 TUN 接口地址的下一个 IP 的 53 端口查询，例如默认 IPv4 下的 `198.18.0.2:53`。仅通过 TUN 提供 DNS 时，启用 `dns.enable` 即可省略 `dns.listen`。解析器关闭时，不会将系统 DNS 指向 TUN，但被截获的请求仍会收到 `SERVFAIL`。在 Windows 上启用 `strict-route` 且 `dns-mode` 为 `hijack` 时，仍会阻止其他程序从 TUN 以外发送 53 端口查询。此时请启用内置解析器并确保 TUN 网段留有 DNS 地址。
 
-`gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、接口和 UID 筛选、出口切换和配置重载。网卡意外消失后，程序每秒尝试重建一次，关闭 TUN 或停止程序会取消重试。恢复期间系统流量可能绕过代理。
+`gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、接口、端口和 UID 筛选、出口切换和配置重载。网卡意外消失后，程序每秒尝试重建一次，关闭 TUN 或停止程序会取消重试。恢复期间系统流量可能绕过代理。
 
 `PATCH /configs` 的 `tun` 字段可在运行中启用、关闭或改写顶层 TUN。未给出的字段沿用当前值，`enable` 省略时视为 `false`，因此 `{"tun": {}}` 会关闭 TUN。更换 `device`、`stack` 或 `mtu` 时先移除旧接口再创建新接口；`stack` 无效时返回 400，运行中的 TUN 保持不变。只修改 `mode` 等其他字段不会重建 TUN。配置文件未写 `tun` 时也可以这样启用，`GET /configs` 随即回显新的设置。
 
@@ -507,7 +523,9 @@ rules:
 
 Android 上的 `PROCESS-NAME` 优先使用共享 UID 名或应用包名，`PROCESS-PATH` 取进程启动名，可能带有 `:worker` 等后缀。多个应用共用一个 UID 时，仅靠 UID 无法区分它们。系统禁止读取进程命令行时，程序仍可用已查到的 UID 和包名匹配，路径留空。
 
-Android 和 macOS 的宿主程序可通过 `tun.file-descriptor` 传入当前进程已有的 TUN 描述符。填 `0` 表示自行创建设备。宿主负责路由，并在运行和重载期间保持原描述符有效。oxidepath 校验并使用描述符副本，关闭设备时只关闭副本。两个描述符共享文件状态，启用 TUN 后原描述符也会进入非阻塞模式。宿主不要同时读取这个设备或把它改回阻塞模式。
+Linux、Android 和 macOS 的宿主程序可通过 `tun.file-descriptor` 传入当前进程已有的 TUN 描述符。填 `0` 表示自行创建设备。宿主负责路由，并在运行和重载期间保持原描述符有效。oxidepath 校验并使用描述符副本，关闭设备时只关闭副本。两个描述符共享文件状态，启用 TUN 后原描述符也会进入非阻塞模式。宿主不要同时读取这个设备或把它改回阻塞模式。
+
+Linux 要求描述符指向以 `IFF_TUN | IFF_NO_PI` 打开的三层设备，不能启用 `IFF_VNET_HDR`。进程启动时必须继承描述符，不能直接使用另一进程的编号。即使开启 `auto-route`，宿主也要配置网卡地址、MTU 和路由。程序保留宿主的设置，启动日志记录实际网卡名和描述符，`GET /configs` 保留配置的 `device`。如果只需要宿主的转发策略，请关闭 `auto-redirect`。
 
 Android 宿主使用 VpnService 接管流量时，建议关闭 `auto-route`、`auto-detect-interface` 和 `auto-redirect`，由宿主排除代理自身的出站连接，避免流量绕回 TUN。
 

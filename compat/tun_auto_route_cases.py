@@ -775,6 +775,42 @@ def restore_cases(binary, settings, mixed, controller):
             after = routing(2022, 9000)
             assert not any(value for family in after.values() for value in family.values()), after
             assert nft_tables() == initial, "The redirect table was left behind"
+    # A port range and an exact port have the same priority but select different traffic.
+    with network() as services:
+        tun = settings["tun"] | {
+            "exclude-src-port-range": ["12000:12002"],
+            "exclude-dst-port": sorted(set(services)),
+        }
+        contents = json.dumps(settings | {"tun": tun})
+
+        def port_rules():
+            return Counter(
+                (family, json.dumps(rule, sort_keys=True))
+                for family in (4, 6) for rule in ip_json(family, "rule", "show")
+                if rule["priority"] == 9000
+            )
+
+        with run.running_service(binary, contents, mixed):
+            wait_for_controller(controller)
+            wait_for_routes(2022, 9000)
+            expected = port_rules()
+            assert sum(expected.values()) == 2 * (len(set(services)) + 1), expected
+            assert len(reached(*services)) == 4, "Excluded destinations were taken over"
+            command("ip", "-4", "rule", "del", "pref", "9000", "sport", "12000-12002")
+            command("ip", "-6", "rule", "del", "pref", "9000", "dport", str(services[1]))
+            deadline = time.monotonic() + 10
+            while port_rules() != expected:
+                assert time.monotonic() < deadline, f"Missing port rules: {expected - port_rules()}"
+                time.sleep(0.05)
+            assert len(reached(*services)) == 4, "Restored port selectors failed"
+            count += 2
+        assert not port_rules(), "Restored port rules were left behind"
+    # The host retains its fd for subsequent reloads. The reference closes it on disable.
+    reloaded = descriptor_cases(binary, settings | {"rules": ["MATCH,DIRECT"]}, mixed, controller, reopen=True)
+    for family, expected in ((4, EGRESS4), (6, EGRESS6)):
+        for protocol in ("tcp", "udp"):
+            assert reloaded[f"descriptor-default-ipv{family}-{protocol}"] == expected + " echo", reloaded
+            count += 1
     # Without nftables the rules are only looked at every ten seconds.
     contents = json.dumps(settings | {"tun": settings["tun"] | {"auto-redirect": True}})
     with without_nftables(), network() as services:
@@ -819,6 +855,151 @@ def forwarded_echo(namespace, target, port, protocol):
     return subprocess.check_output([
         *namespace, sys.executable, "-B", str(Path(__file__).resolve()), "--echo", target, str(port), protocol,
     ], timeout=8, text=True).strip()
+
+
+def descriptor_cases(binary, settings, mixed, controller, *, reopen=False):
+    """Host-owned TUN with a different name, addresses, MTU and a policy for forwarded traffic."""
+    import fcntl
+    import struct
+
+    import run
+
+    result = {}
+    host = "host-tun0"
+    with network(lan_return=True) as (port, port6), forwarded_client() as namespace:
+        variants = ("default",) if reopen else ("default", "manual", "named")
+        for variant in variants:
+            key = "descriptor-" + variant + "-"
+            with open("/dev/net/tun", "r+b", buffering=0) as device:
+                descriptor = device.fileno()
+                # TUNSETIFF, IFF_TUN | IFF_NO_PI on the Linux x86-64 and AArch64 test hosts.
+                fcntl.ioctl(descriptor, 0x400454CA, struct.pack("16sH22x", host.encode(), 0x1001))
+                command("ip", "addr", "add", "198.18.5.1/30", "dev", host)
+                command("ip", "-6", "addr", "add", "fd42::1/126", "dev", host, "nodad")
+                command("ip", "link", "set", "dev", host, "mtu", "1320", "up")
+                for family in ("-4", "-6"):
+                    command("ip", family, "route", "add", "default", "dev", host, "table", "1122")
+                    command("ip", family, "rule", "add", "pref", "8200", "iif", "lan0", "lookup", "1122")
+                tun = settings["tun"] | {
+                    "auto-route": variant != "manual", "auto-detect-interface": True,
+                    "file-descriptor": descriptor, "mtu": 1337, "device": "" if variant == "manual" else DEVICE,
+                }
+                config = settings | {"tun": tun}
+                if variant == "named":
+                    config = settings | {"tun": {"enable": False}, "listeners": [tun | {
+                        "name": "HostTun", "type": "tun", "inet4-address": ["198.18.0.1/30"],
+                        "inet6-address": ["fdfe:dcba:9876::1/126"],
+                    }]}
+                with run.running_process(binary, json.dumps(config), mixed, pass_fds=(descriptor,)) as (directory, _):
+                    wait_for_controller(controller)
+                    if reopen:
+                        assert forwarded_echo(namespace, IPV4, port, "tcp") == EGRESS4 + " echo"
+                        for updated in (settings | {"tun": {"enable": False}}, config):
+                            response = update(controller, payload=json.dumps(updated))
+                            assert response["status"] == 204, response
+                    for family, target, service in ((4, IPV4, port), (6, IPV6, port6)):
+                        for protocol in ("tcp", "udp"):
+                            result[key + f"ipv{family}-{protocol}"] = forwarded_echo(namespace, target, service, protocol)
+                    if variant != "named":
+                        active = request(controller, "/configs")["body"]["tun"]
+                        result[key + "controller"] = [active["device"], active["file-descriptor"] == descriptor]
+                    result[key + "nonblocking"] = not os.get_blocking(descriptor)
+                    result[key + "log"] = f"{host}(fd={descriptor})(" in (directory / "proxy.log").read_text()
+                    result[key + "routes"] = routing(2022, 9000)
+                    interfaces = json.loads(subprocess.check_output(["ip", "-j", "address", "show"]))
+                    result[key + "devices"] = {
+                        row["ifname"]: [row["mtu"], sorted(
+                            address["local"] for address in row["addr_info"] if address["scope"] == "global"
+                        )] for row in interfaces if row["ifname"] in (host, DEVICE, "Meta")
+                    }
+                result[key + "host-routes"] = [
+                    ip_json(family, "route", "show", "table", "1122")[0]["dev"] for family in (4, 6)
+                ]
+                for family in ("-4", "-6"):
+                    command("ip", family, "rule", "del", "pref", "8200")
+            wait_for_peer_removal(host)
+    return result
+
+
+def port_filter_cases(binary, settings, mixed, controller):
+    """先看内核的选路结果，再从回显服务看到的来源地址验证转发及热重载。"""
+    import run
+
+    result = {}
+    tun = settings["tun"] | {
+        "auto-route": True, "iproute2-rule-index": 9100, "include-interface": ["lo", "lan0"],
+        "exclude-src-port": [25001, 25002], "exclude-src-port-range": ["29000:29999"],
+        "exclude-dst-port": [443], "exclude-dst-port-range": ["0x1f90:0x1f92", "020:030"],
+    }
+    probes = [
+        (25001, 80), (25002, 80), (25003, 80), (28999, 80), (29000, 80), (29999, 80), (30000, 80),
+        (30000, 443), (30000, 8079), (30000, 8080), (30000, 8082), (30000, 8083), (30000, 16), (30000, 24),
+    ]
+
+    def route(family, target, protocol, source, destination, *options):
+        return ip_json(
+            family, "route", "get", target, *options, "ipproto", protocol,
+            "sport", str(source), "dport", str(destination),
+        )[0]["dev"]
+
+    with network(lan_return=True) as (port, port6), forwarded_client() as namespace:
+        endpoints = ((4, IPV4, port, "10.92.0.2"), (6, IPV6, port6, "fd92::2"))
+        named = tun | {
+            "name": "PortTun", "type": "tun", "inet4-address": ["198.18.0.1/30"],
+            "inet6-address": ["fdfe:dcba:9876::1/126"],
+        }
+        for label, config in (
+            ("default", settings | {"tun": tun}),
+            ("named", settings | {"tun": {"enable": False}, "listeners": [named]}),
+        ):
+            with run.running_service(binary, json.dumps(config), mixed):
+                wait_for_controller(controller)
+                wait_for_routes(2022, 9100)
+                for family, target, _, source in endpoints:
+                    key = f"port-filter-{label}-ipv{family}"
+                    result[key + "-priorities"] = routing(2022, 9100)[str(family)]["rule-priorities"]
+                    for protocol in ("tcp", "udp"):
+                        result[key + "-" + protocol] = [
+                            f"{sp}:{dp}" for sp, dp in probes
+                            if route(family, target, protocol, sp, dp) == "wan0"
+                        ]
+                        result[key + "-" + protocol + "-forwarded"] = [
+                            route(family, target, protocol, sp, dp, "from", source, "iif", "lan0")
+                            for sp, dp in ((25001, 80), (30000, 80), (30000, 8082))
+                        ]
+                if label == "default":
+                    blocked = sorted({port, port6})
+                    for stage, ports, mtu in (
+                        ("only-ports", blocked, 0), ("exclude", blocked, 1500),
+                        ("only-clear", [], 1500), ("clear", [], 1550),
+                    ):
+                        updated = tun | {"exclude-dst-port": ports, "mtu": mtu}
+                        response = update(controller, payload=json.dumps(settings | {"tun": updated}))
+                        assert response["status"] == 204, response
+                        wait_for_routes(2022, 9100)
+                        active = request(controller, "/configs")["body"]["tun"]
+                        saved = active.get("exclude-dst-port", [])
+                        result[f"port-filter-reload-{stage}-config"] = "echo" if saved == blocked else saved
+                        for family, target, service, _ in endpoints:
+                            prefix = f"port-filter-reload-{stage}-ipv{family}"
+                            result[prefix + "-priorities"] = routing(2022, 9100)[str(family)]["rule-priorities"]
+                            for protocol in ("tcp", "udp"):
+                                result[prefix + "-" + protocol] = forwarded_echo(namespace, target, service, protocol)
+                    together = tun | {"exclude-uid-range": ["0_0:0x_0"]}
+                    response = update(controller, payload=json.dumps(settings | {"tun": together}))
+                    assert response["status"] == 204, response
+                    state = wait_for_routes(2022, 9100)
+                    for family, target, _, _ in endpoints:
+                        prefix = f"port-filter-uid-ipv{family}"
+                        result[prefix + "-priorities"] = state[str(family)]["rule-priorities"]
+                        result[prefix + "-local"] = route(family, target, "tcp", 30000, 80, "uid", "0")
+                response = update(controller, payload=json.dumps(settings | {"tun": {"enable": False}}))
+                assert response["status"] == 204, response
+            result["port-filter-" + label + "-cleanup"] = all(
+                not state["rule-priorities"] and not state["routes"]
+                for state in routing(2022, 9100).values()
+            )
+    return result
 
 
 def combined_route_cases(binary, settings, mixed, controller):
@@ -1045,6 +1226,8 @@ def run_cases(binary, *, restore=False):
         result.update(gateway_cases(binary, settings, mixed, controller))
         result.update(route_filter_cases(binary, settings, mixed, controller))
         result["unrelated-routes-preserved"] = routing(100, 100) == unrelated_routes
+    result.update(port_filter_cases(binary, settings, mixed, controller))
+    result.update(descriptor_cases(binary, settings, mixed, controller))
     result.update(auto_redirect_cases(binary, settings, mixed, controller))
     result.update(auto_redirect_mark_cases(binary, settings, mixed, controller))
     result.update(combined_route_cases(binary, settings, mixed, controller))

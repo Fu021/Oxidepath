@@ -1115,7 +1115,10 @@ impl Runtime {
         let snapshot = self.snapshot();
         let for_device =
             |tun: &crate::inbound::tun::Config| tun.for_device(snapshot.resolver.is_some());
-        let tun = for_device(&snapshot.config.tun.read().unwrap());
+        let tun = snapshot.config.tun.write().unwrap().for_reload(
+            snapshot.resolver.is_some(),
+            services.tun.as_ref().map(|service| &service.config),
+        );
         let config = tun.active();
         if services.tun.as_ref().map(|service| &service.config) != config {
             if let Some(service) = services.tun.take() {
