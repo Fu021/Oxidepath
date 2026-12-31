@@ -2,7 +2,7 @@ use std::{borrow::Cow, fs, io, net::IpAddr, path::Path, str::FromStr, sync::Arc}
 
 use rand::Rng;
 use russh::{
-    SshId,
+    MethodKind, SshId,
     client::{self, Handle},
     keys::{
         Algorithm, EcdsaCurve, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
@@ -255,30 +255,36 @@ impl Ssh {
         })
     }
 
-    /// x/crypto tries public-key authentication before the password.
+    /// 先协商服务端允许的方式。公钥优先，每种凭据最多用一次，
+    /// 每一步都重新读取允许的方式，以支持要求两步认证的服务端。
     async fn authenticate(&self, handle: &mut Handle<Verifier>) -> Result<bool, russh::Error> {
-        if let Some(key) = &self.key {
-            let hash = if key.algorithm().is_rsa() {
-                handle.best_supported_rsa_hash().await?.flatten()
-            } else {
-                None
-            };
-            let key = PrivateKeyWithHashAlg::new(Arc::clone(key), hash);
-            if handle
-                .authenticate_publickey(self.username.as_str(), key)
-                .await?
-                .success()
+        let user = self.username.as_str();
+        let mut key = self.key.as_ref();
+        let mut password = (!self.password.is_empty()).then_some(self.password.as_str());
+        let mut result = handle.authenticate_none(user).await?;
+        while let client::AuthResult::Failure {
+            remaining_methods, ..
+        } = result
+        {
+            result = if remaining_methods.contains(&MethodKind::PublicKey)
+                && let Some(key) = key.take()
             {
-                return Ok(true);
-            }
+                let hash = if key.algorithm().is_rsa() {
+                    handle.best_supported_rsa_hash().await?.flatten()
+                } else {
+                    None
+                };
+                let key = PrivateKeyWithHashAlg::new(Arc::clone(key), hash);
+                handle.authenticate_publickey(user, key).await?
+            } else if remaining_methods.contains(&MethodKind::Password)
+                && let Some(password) = password.take()
+            {
+                handle.authenticate_password(user, password).await?
+            } else {
+                return Ok(false);
+            };
         }
-        if !self.password.is_empty() {
-            return Ok(handle
-                .authenticate_password(self.username.as_str(), self.password.as_str())
-                .await?
-                .success());
-        }
-        Ok(false)
+        Ok(true)
     }
 }
 

@@ -149,8 +149,8 @@ def ssh_node(name, port, **options):
 
 
 @contextmanager
-def ssh_echo_fixture(fixture, *, ed25519=False):
-    args = ["--ed25519"] if ed25519 else []
+def ssh_echo_fixture(fixture, *, ed25519=False, methods=False):
+    args = ["--methods"] if methods else ["--ed25519"] if ed25519 else []
     with tempfile.TemporaryDirectory() as directory, subprocess.Popen(
         [fixture.resolve(), *args], cwd=directory, stdout=subprocess.PIPE, text=True
     ) as process:
@@ -158,6 +158,9 @@ def ssh_echo_fixture(fixture, *, ed25519=False):
             if not select.select([process.stdout], [], [], TIMEOUT * 3)[0]:
                 raise TimeoutError("SSH fixture did not publish its loopback port")
             info = json.loads(process.stdout.readline())
+            if methods:
+                info["trace"] = Path(directory) / "methods"
+                info["trace"].touch()
             yield info, (Path(directory) / "user.key").read_bytes()
         finally:
             process.terminate()
@@ -165,6 +168,37 @@ def ssh_echo_fixture(fixture, *, ed25519=False):
                 process.wait(timeout=TIMEOUT)
             except subprocess.TimeoutExpired:
                 process.kill()
+
+
+def exercise_ssh_echo(binary, running_service, info, files, nodes, ready):
+    proxy, *targets = available_ports(1 + len(nodes))
+    config = {
+        "mixed-port": proxy,
+        "proxies": [ssh_node(name, info["port"], **fields) for name, fields in nodes.items()],
+        "rules": [
+            f"DST-PORT,{ready},DIRECT",
+            *(f"DST-PORT,{port},{name}" for name, port in zip(nodes, targets)),
+            "MATCH,REJECT",
+        ],
+    }
+    results = {}
+    with running_service(binary, json.dumps(config), proxy, files=files):
+        wait_for_stream(proxy, ready)
+        for name, port in zip(nodes, targets):
+            try:
+                result = stream_probe(proxy, LOOPBACK, port, STREAM_PAYLOAD, timeout=TIMEOUT * 2)
+            except ConnectionError:
+                result = False
+            if "trace" in info:
+                trace = info["trace"]
+                # 同一条连接内按请求顺序记录，拨号重试时仅合并完全相同的序列。
+                attempts = trace.read_text().strip().split("\n\n")
+                methods = list(dict.fromkeys(" ".join(s.splitlines()) for s in attempts if s))
+                results[f"ssh-methods-{name}"] = {"echo": result, "methods": methods}
+                trace.write_text("")
+            else:
+                results[f"ssh-composite-tcp-{name}"] = result
+    return results
 
 
 def exercise_ssh_composite(binary, fixture, running_service, check_config):
@@ -203,24 +237,31 @@ def exercise_ssh_composite(binary, fixture, running_service, check_config):
             "wrong-host": {"host-key": [info["mismatch"]]},
             "wrong-algorithm": {"host-key-algorithms": ["ssh-ed25519"]},
         }
-        proxy, *targets = available_ports(1 + len(nodes))
-        config = {
-            "mixed-port": proxy,
-            "proxies": [ssh_node(name, info["port"], **(options | extra)) for name, extra in nodes.items()],
-            "rules": [
-                f"DST-PORT,{ready},DIRECT",
-                *(f"DST-PORT,{port},{name}" for name, port in zip(nodes, targets)),
-                "MATCH,REJECT",
-            ],
+        nodes = {name: options | extra for name, extra in nodes.items()}
+        results.update(exercise_ssh_echo(binary, running_service, info, files, nodes, ready))
+    with ssh_echo_fixture(fixture, methods=True) as (info, private), stream_origin() as ready:
+        key = {"private-key": "user.key"}
+        password = {"password": "oxidepath-fixture"}
+        both = key | password
+        nodes = {
+            name: {"username": account, "host-key": [info["host"]]} | fields
+            for name, account, fields in (
+                ("guest", "guest", {}),
+                ("guest-configured", "guest", both),
+                ("password", "password", password),
+                ("password-only", "password", both),
+                ("password-missing", "password", key),
+                ("key-only", "key", both),
+                ("key-missing", "key", password),
+                ("either", "either", both),
+                ("fallback", "fallback", both),
+                ("key-first", "key-first", both),
+                ("password-first", "password-first", both),
+                ("partial", "key-first", key),
+                ("interactive", "interactive", both),
+            )
         }
-        with running_service(binary, json.dumps(config), proxy, files=files):
-            wait_for_stream(proxy, ready)
-            for name, port in zip(nodes, targets):
-                try:
-                    result = stream_probe(proxy, LOOPBACK, port, STREAM_PAYLOAD, timeout=TIMEOUT * 2)
-                except ConnectionError:
-                    result = False
-                results[f"ssh-composite-tcp-{name}"] = result
+        results.update(exercise_ssh_echo(binary, running_service, info, {"user.key": private}, nodes, ready))
     return results
 
 

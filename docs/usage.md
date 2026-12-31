@@ -1464,7 +1464,9 @@ SSH 出站在一条共享连接上为每个 TCP 目标打开 `direct-tcpip` 通�
 
 客户端直接连接真实 IP 时，DNS 反查得到的域名仍可用于规则匹配，但 SSH 会保留原 IP 和端口，以兼容服务器按数字地址设置的 `PermitOpen`。主动请求域名或连接 fake-IP 时仍转发域名。显式 `hosts` 地址优先。
 
-`private-key` 可直接填写含 `PRIVATE KEY` 的 PEM 文本，也可填写配置目录或 `SAFE_PATHS` 内的文件路径，支持 OpenSSH、PEM、PKCS#8 格式和带口令的私钥。认证先尝试私钥，再尝试 `password`。私钥、口令或 `host-key` 无效时配置加载失败。
+`private-key` 可直接填写含 `PRIVATE KEY` 的 PEM 文本，也可填写配置目录或 `SAFE_PATHS` 内的文件路径，支持 OpenSSH、PEM、PKCS#8 格式和带口令的私钥。私钥、私钥口令或 `host-key` 无效时配置加载失败。
+
+当前源码会先向服务器查询认证方式。服务器允许免认证时，无需填写用户私钥或密码。其他情况下只提交服务器当前接受的凭据，公钥和密码都可用时优先使用公钥。如果服务器要求分两步验证，请同时配置 `private-key` 和 `password`，顺序由服务器决定。`private-key-passphrase` 用于在本机打开私钥。只提供键盘交互认证的服务器无法使用。
 
 省略 `host-key` 时接受任何服务器密钥。填写后只接受列出的公钥。每个列表项按 `authorized_keys` 格式读取首个有效密钥，跳过空行、`#` 注释行和前置选项。要允许多个密钥，请分别列为独立项。默认依次优先 ECDSA、RSA 和 Ed25519 主机密钥。可用 `host-key-algorithms` 指定算法，例如 `ssh-ed25519`。
 
