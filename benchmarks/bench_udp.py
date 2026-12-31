@@ -59,7 +59,13 @@ def udp_route(reference, via, destination="socks5"):
                 "listeners": [{"name": "Last", "listen": LOOPBACK, "port": relay, "udp": True, **inbound}],
             })
             last.update(outbound)
-        stack.enter_context(running_service(reference, json.dumps(config), config["mixed-port"]))
+        # XUDP 的入站来源是 TCP 对端。它的临时端口可能恰好也是这个
+        # 回环服务另一个会话的 UDP 出站端口，固定版因此误判成自环。
+        # 仅调整专用回显中继，被测进程仍使用默认回环检测。
+        environment = {"DISABLE_LOOPBACK_DETECTOR": "true"} if destination in ("vless", "vmess") else None
+        stack.enter_context(running_service(
+            reference, json.dumps(config), config["mixed-port"], environment=environment,
+        ))
         wait_for_controller(final_api)
         if via != "direct":
             inbound, outbound = transfer_protocols("", "")["socks" if via == "socks5" else via]

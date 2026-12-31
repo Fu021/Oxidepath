@@ -12,11 +12,29 @@ from unittest.mock import Mock, patch
 
 from bench import udp_cpu_sets, use_cpus
 from bench_memory import UDP_PAYLOAD, udp_pass, udp_socket
-from bench_udp import drop_delta, udp_socket_drops, udp_socket_limits
+from bench_udp import drop_delta, udp_route, udp_socket_drops, udp_socket_limits
 from summarize_udp import PROXIES, summarize
 
 
 class UdpSessionTests(unittest.TestCase):
+    @patch("bench_udp.wait_for_controller")
+    @patch("bench_udp.available_ports", return_value=range(10001, 10007))
+    @patch("bench_udp.running_service")
+    def test_only_xudp_loopback_server_accepts_overlapping_tcp_udp_ports(self, server, ports, ready):
+        for kind in ("socks5", "ss", "vless", "vmess"):
+            with self.subTest(kind=kind):
+                server.reset_mock()
+                with udp_route("reference", "direct", kind) as (config, hops):
+                    self.assertEqual(set(hops), {"last"})
+                    self.assertNotIn("DISABLE_LOOPBACK_DETECTOR", config)
+                    self.assertEqual(config["proxies"][0]["type"], kind)
+                server.assert_called_once()
+                self.assertEqual(server.call_args.args[0], "reference")
+                self.assertEqual(
+                    server.call_args.kwargs.get("environment"),
+                    {"DISABLE_LOOPBACK_DETECTOR": "true"} if kind in ("vless", "vmess") else None,
+                )
+
     def test_source_order_is_stable_between_passes(self):
         with udp_socket() as origin, udp_socket() as one, udp_socket() as two:
             clients = [(one, b""), (two, b"")]

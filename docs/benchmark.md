@@ -343,6 +343,8 @@ python3 benchmarks/bench_http_forward.py --count 500 --rounds 3 --single-post \
 
 用 `--udp-xudp vless` 或 `--udp-xudp vmess` 测单跳 XUDP。两者均由固定版接收，仅在回环使用明文 VLESS，VMess 采用 AEAD 认证与 AES-128-GCM。脚本逐条核对源端口和固定版控制器中指向回显端口的 UDP 会话数。内存与包率脚本均可使用此参数。
 
+同机建立大量 XUDP 会话时，新的 TCP 源端口可能与固定版中继已有的 UDP 出站端口同号，触发误判。脚本只对这个专用的回环中继设置 `DISABLE_LOOPBACK_DETECTOR=true`，所有被测进程保留默认检测。回显目标始终是测试程序独立绑定的 UDP 端口。
+
 将上述选项换为 `--udp-ss-via direct`、`--udp-ss-via ss` 或 `--udp-ss-via socks5`，可用相同负载测量末跳为 Shadowsocks 的 UDP 链路。末跳采用 AES-128-GCM，前置代理和末跳分别由两个独立的固定版进程提供。
 
 [alpha.11 的五条 UDP 路径](../benchmarks/results/2026-12-27-linux-aarch64-alpha11/#500-个-udp-会话)中，500 个会话通过双层 SOCKS5 时，RSS 采样峰值从 alpha.10 的 70.4 MiB 降至 34.2 MiB。前置节点为 Shadowsocks、末跳为 SOCKS5 时，从 78.8 降至 40.5 MiB。双层 Shadowsocks 在 alpha.10 上未收到回显，alpha.11 完成 8,000 次回显，两跳各核对到 500 个会话。此时峰值为 51.4 MiB，mihomo 为 88.8 MiB，meow-rs 为 48.5 MiB。
