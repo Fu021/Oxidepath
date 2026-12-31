@@ -1,0 +1,63 @@
+--- a/benchmarks/bench_tunnel.py
++++ b/benchmarks/bench_tunnel.py
+@@ -8,0 +9,2 @@
++from concurrent.futures import ThreadPoolExecutor
++import threading
+@@ -29 +31,5 @@
+-QUEUE = 20_000
++FLOWS = int(os.environ.get("OXIDEPATH_TEST_FLOWS", "4"))
++QUEUE = int(os.environ.get("OXIDEPATH_TEST_QUEUE", "248"))
++RATE = int(os.environ.get("OXIDEPATH_TEST_RATE_MBIT", "30"))
++RATE_ARGS = ["rate", f"{RATE}mbit"] if RATE else []
++assert 1 <= FLOWS <= 16 and QUEUE > 0 and RATE >= 0
+@@ -54 +60 @@
+-def transfer(port, host, mode, seconds, body="zero"):
++def transfer(port, host, mode, seconds, body="zero", barrier=None):
+@@ -56,0 +63,2 @@
++        if barrier:
++            client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 << 10)
+@@ -67,0 +76,2 @@
++        if barrier:
++            barrier.wait(timeout=45)
+@@ -89,0 +100,2 @@
++        if barrier:
++            return {"received": total, "seconds": time.monotonic() - start}
+@@ -90,0 +103,7 @@
++
++
++def simultaneous(port, host, seconds, body):
++    barrier = threading.Barrier(FLOWS)
++    with ThreadPoolExecutor(FLOWS) as pool:
++        tasks = [pool.submit(transfer, port, host, "u", seconds, body, barrier) for _ in range(FLOWS)]
++        return [task.result() for task in tasks]
+@@ -160 +179 @@
+-                        "delay", f"{rtt / 2}ms", "loss", f"{loss}%", "seed", str(seeds[dev])], check=True)
++                        "delay", f"{rtt / 2}ms", "loss", f"{loss}%", "seed", str(seeds[dev]), *RATE_ARGS], check=True)
+@@ -162,0 +182,3 @@
++        if RATE and (queue["options"].get("rate", {}).get("rate") != RATE * 125000
++                     or queue["options"].get("limit") != QUEUE):
++            raise RuntimeError(f"incorrect netem rate/limit on {dev}: {queue}")
+@@ -192 +214,7 @@
+-        result[label + "_mbps"] = run(mode, options.seconds)
++        if mode == "u":
++            flows = run(mode, options.seconds)
++            result["receipts"] = flows
++            completed = max(flow["seconds"] for flow in flows)
++            result["upload_mbps"] = round(sum(flow["received"] for flow in flows) * 8 / 1e6 / completed, 2)
++        else:
++            result["download_mbps"] = run(mode, 1)
+@@ -282 +310 @@
+-                                                 "limit", QUEUE, "delay", f"{rtt / 2}ms", "loss", f"{loss}%"), check=True)
++                                                 "limit", QUEUE, "delay", f"{rtt / 2}ms", "loss", f"{loss}%", *RATE_ARGS), check=True)
+@@ -480 +508,4 @@
+-        print(transfer(int(port), host, mode, float(seconds), args.body))
++        if mode == "u":
++            print(json.dumps(simultaneous(int(port), host, float(seconds), args.body)))
++        else:
++            print(transfer(int(port), host, mode, float(seconds), args.body))
+@@ -523 +554,2 @@
+-        "netem_seed": args.netem_seed,
++        "netem_seed": args.netem_seed, "rate_mbit": RATE, "queue_packets": QUEUE, "flows": FLOWS,
++        "send_buffer_request": 65536,
+@@ -543,0 +576 @@
++                        env=os.environ | {"OXIDEPATH_TEST_TCP": name},
