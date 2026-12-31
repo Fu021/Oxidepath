@@ -21,6 +21,7 @@
 | Oxidepath | [346d437](https://github.com/Fu021/Oxidepath/actions/runs/53011186617) | `b5d4d3c323fdcbdea31f44a0daf84a82bf9c8ad4c21bf033cefd7e2db24e9601` |
 | Oxidepath | [5cfd4d8](https://github.com/Fu021/Oxidepath/actions/runs/53022082495) | `adc4b221b9088b408a3dd9a91043143aeda1595a0b5637c66065d5214748fdd4` |
 | Oxidepath | [f5d14db](https://github.com/Fu021/Oxidepath/actions/runs/53026522527) | `7e6dc0fab4d09635c67bd24725c1468fdaea1d8999d184dd216b7f635a0954d4` |
+| Oxidepath | [6a86522](https://github.com/Fu021/Oxidepath/actions/runs/53037964041) | `91c190bb26c879cc61f1585c9a20ac18fd56ba7e4a2b691bf6c1a7329dc0bdcf` |
 
 ## Naive 与 Sudoku v2
 
@@ -471,3 +472,26 @@ python3 -B benchmarks/bench_tunnel.py "mihomo=$mihomo" "base=$diagnostic" "first
 | qonce 每次写入后首次读取 | 6.0 | 5.6 | 5.0 | 5.4 |
 
 选择 qwait，一批连续可读的数据最多触发一次提示，不依赖报文长度。只对 Linux 和 Android 直连尾网 DoH 的 TCP 连接启用。服务端已合并写入时改善有限，分开写入且等待对端确认时改善明显。这是本地受控实验，不能外推公网 RTT。
+
+## 双向隧道的优化包复核
+
+用 `d5601d5` 和 `f5d14db` 的 glibc 优化包核对重复确认策略。分别保留[逐包丢失](tunnel-gap-loss.jsonl)与[保留分段卸载](tunnel-gap-gso.jsonl)的全部轮次。两种方式的丢失单位不同。结果只在同一种方式下比较。每轮轮换顺序，下载和上传分别计时，上传一直等到收到对端的完整字节数回执，耗时含排空。
+
+```sh
+python3 -B benchmarks/bench_tunnel.py "mihomo=$mihomo" "d5601d5=$before" "f5d14db=$after" \
+  --networks tailscale --body random --diagnostics --links 170:0.5 --netem-seed 20261231 \
+  --seconds 20 --rounds 3 --settle-seconds 28 --segment-before-netem
+```
+
+保留卸载时去掉 `--segment-before-netem`。表中均为三轮中位数，RSS 末次读数在传输结束 28 秒后取得。
+
+| 丢失单位 | 程序 | 下载 / 上传 Mbit/s | 空闲 / 峰值 / 回落 RSS MiB | 上传含排空秒数 |
+| --- | --- | ---: | ---: | ---: |
+| 逐包 | mihomo | 1.42 / 1.07 | 49.3 / 66.1 / 66.2 | 65.3 |
+| 逐包 | d5601d5 | 2.29 / 1.37 | 27.0 / 27.8 / 27.8 | 50.8 |
+| 逐包 | f5d14db | 2.08 / 1.41 | 26.9 / 27.5 / 27.5 | 50.5 |
+| 保留卸载 | mihomo | 14.24 / 4.24 | 49.4 / 118.2 / 118.2 | 44.0 |
+| 保留卸载 | d5601d5 | 11.05 / 1.95 | 26.9 / 29.9 / 28.7 | 48.1 |
+| 保留卸载 | f5d14db | 15.59 / 1.97 | 26.8 / 29.1 / 28.4 | 46.5 |
+
+逐包和保留卸载的下载配对比值几何均值分别为原版 Oxidepath 的 95.2% 和 96.5%，三轮中各有两轮、一轮较快。单向诊断包观察到的收益没有稳定复现。保留卸载时 `f5d14db` 三轮上传分别为 1.97、2.53、1.52 Mbit/s，均低于同轮 mihomo 的 4.24、7.10、3.44 Mbit/s。
