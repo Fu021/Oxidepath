@@ -47,6 +47,9 @@ def exercise_socks5_dialer(binary, reference, running_service, socks_address):
     cases.extend([("ss", "group"), ("ss", "deny"), ("ss-uot1", "middle")])
     cases.extend((name, "ipv6") for name in ("ss", "ss-uot1", "ss-uot2", "socks", "vmess"))
     cases.extend((name, mode) for name in ("socks", "ss") for mode in ("burst", "middle-burst"))
+    cases.extend((name, mode) for name in ("socks", "ss") for mode in (
+        "uplink", "middle-uplink", "host-uplink", "middle-host-uplink",
+    ))
     return {
         f"socks5-dialer-{name}-{mode}": relay_case(
             binary, reference, running_service, socks_address, *nodes[name], mode,
@@ -76,6 +79,41 @@ def burst_replies(relay, peer, client, proxy, socks_address):
     return {"received": len(received), "exact": sorted(received) == sorted(expected)}, total
 
 
+def burst_requests(relay, peer, client, proxy, socks_address, mode):
+    """在同一来源上反复换目标和端口，检查每一跳的地址、报文顺序和计数。"""
+    expected = []
+    total = 0
+    for index in range(37):
+        ip = "::1" if index % 2 else LOOPBACK
+        host = ip
+        if "host" in mode and index % 3:
+            host = "six.test" if index % 2 else "four.test"
+        port = 12000 + index
+        payload = bytes([index]) * (index * 5)
+        client.sendto(b"\0\0\0" + socks_address(host, port) + payload, (LOOPBACK, proxy))
+        expected.append(b"\0\0\0" + socks_address(ip, port) + payload)
+        total += len(payload)
+    request, response = [], []
+    for _ in expected:
+        try:
+            packet, source = relay.recvfrom(65535)
+            request.append((packet, source == peer))
+            relay.sendto(packet, source)
+        except TimeoutError:
+            break
+    for _ in request:
+        try:
+            packet, source = client.recvfrom(65535)
+            response.append((packet, source == (LOOPBACK, proxy)))
+        except TimeoutError:
+            break
+    sent = [(packet, True) for packet in expected]
+    return {
+        "requests": len(request), "replies": len(response),
+        "ordered": request == sent, "exact": sorted(request) == sorted(response) == sorted(sent),
+    }, total
+
+
 def relay_case(binary, reference, running_service, socks_address, inbound, outbound, mode):
     first, controller, proxy, local, ready_port, mid = available_ports(6, udp=True)
     relay_host = "::1" if mode == "ipv6" else "127.0.0.2"
@@ -91,7 +129,7 @@ def relay_case(binary, reference, running_service, socks_address, inbound, outbo
             ],
             "rules": (["NETWORK,UDP,REJECT"] if mode == "deny" else []) + ["MATCH,DIRECT"],
         }
-        middle = mode in ("middle", "middle-burst")
+        middle = mode == "middle" or mode.startswith("middle-")
         via_group = mode in ("group", "group-disabled", "disabled-group")
         proxies = [
             {
@@ -118,6 +156,8 @@ def relay_case(binary, reference, running_service, socks_address, inbound, outbo
                 "name": "Choose", "type": "select", "proxies": ["First"], "disable-udp": mode == "disabled-group",
             }] if via_group else [],
         }
+        if mode.endswith("host-uplink"):
+            config["hosts"].update({"four.test": LOOPBACK, "six.test": "::1"})
         with (
             hop, running_service(reference, json.dumps(first_config), ready_port),
             running_service(binary, json.dumps(config), proxy),
@@ -150,6 +190,12 @@ def relay_case(binary, reference, running_service, socks_address, inbound, outbo
                 extra["burst"] = burst
                 if burst["exact"]:
                     reply_bytes = received + size
+            if mode.endswith("uplink") and sent:
+                burst, size = burst_requests(relay, peer, client, proxy, socks_address, mode)
+                extra["uplink"] = burst
+                if burst["exact"]:
+                    received += size
+                    reply_bytes = received
             relay_port = relay.getsockname()[1]
 
             def forwarded_through_first(state):
