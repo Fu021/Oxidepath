@@ -7,7 +7,7 @@ mod reuse;
 use std::{
     collections::BTreeMap,
     convert::Infallible,
-    future::Future,
+    future::{Future, poll_fn},
     io,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     ops::RangeInclusive,
@@ -869,6 +869,38 @@ enum PacketUpload {
     PooledHttp1(Box<http1_upload::Upload>),
 }
 
+/// 直接把数据追加到本次 POST 的正文。首包之前和两次请求之间不持有读取缓冲。
+/// 所有 HTTP 版本都从读到首字节开始计时，读满或提前读完也须满足最短间隔。
+async fn read_packet(
+    input: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+    interval: &RangeInclusive<usize>,
+) -> io::Result<Option<Bytes>> {
+    let mut data = Vec::new();
+    if poll_fn(|cx| buffer::poll_fill(cx, input, &mut data, limit.min(buffer::SMALL))).await? == 0 {
+        return Ok(None);
+    }
+    let delay = rand::rng().random_range(interval.clone()) as u64;
+    let deadline = Instant::now() + Duration::from_millis(delay);
+    let fill = async {
+        while data.len() < limit {
+            let available = (limit - data.len()).min(BUFFER_SIZE);
+            if data.len() == data.capacity() {
+                data.reserve(available.min(data.len()));
+            }
+            if poll_fn(|cx| buffer::poll_fill(cx, input, &mut data, available)).await? == 0 {
+                break;
+            }
+        }
+        Ok::<_, io::Error>(())
+    };
+    if let Ok(result) = timeout_at(deadline, fill).await {
+        result?;
+        sleep_until(deadline).await;
+    }
+    Ok(Some(Bytes::from(data)))
+}
+
 async fn packet_upload(
     mut upload: PacketUpload,
     requests: Arc<Requests>,
@@ -878,31 +910,8 @@ async fn packet_upload(
     interval: RangeInclusive<usize>,
 ) -> io::Result<()> {
     let mut sequence = 0;
-    let mut buffer = vec![0; limit.min(BUFFER_SIZE)];
-    loop {
-        let first = input.read(&mut buffer).await?;
-        if first == 0 {
-            return Ok(());
-        }
-        let mut payload = Vec::from(&buffer[..first]);
-        let delay = rand::rng().random_range(interval.clone()) as u64;
-        let deadline = Instant::now() + Duration::from_millis(delay);
-        while payload.len() < limit {
-            let available = (limit - payload.len()).min(buffer.len());
-            match timeout_at(deadline, input.read(&mut buffer[..available])).await {
-                Ok(Ok(0)) | Err(_) => break,
-                Ok(Ok(count)) => payload.extend_from_slice(&buffer[..count]),
-                Ok(Err(error)) => return Err(error),
-            }
-        }
-        sleep_until(deadline).await;
-        let request = requests.make(
-            &session,
-            RequestKind::Packet {
-                sequence,
-                data: Bytes::from(payload),
-            },
-        )?;
+    while let Some(data) = read_packet(&mut input, limit, &interval).await? {
+        let request = requests.make(&session, RequestKind::Packet { sequence, data })?;
         match &mut upload {
             PacketUpload::Connection(upload) => {
                 discard(send(upload, request, true).await?.await?).await?;
@@ -911,6 +920,7 @@ async fn packet_upload(
         }
         sequence += 1;
     }
+    Ok(())
 }
 
 async fn discard(mut body: Incoming) -> io::Result<()> {
@@ -1082,4 +1092,74 @@ fn positive_range(
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn packet_post_stops_at_the_limit_without_losing_the_tail() {
+        for limit in [
+            1,
+            3,
+            buffer::SMALL - 1,
+            buffer::SMALL + 1,
+            BUFFER_SIZE,
+            1_000_000,
+        ] {
+            let bytes = (0..limit * 2 + 1)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<_>>();
+            let mut input = bytes.as_slice();
+            for chunk in bytes.chunks(limit) {
+                let data = read_packet(&mut input, limit, &(0..=0))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(data.as_ref(), chunk);
+            }
+            assert!(
+                read_packet(&mut input, limit, &(0..=0))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn packet_post_times_out_only_after_data_arrives() {
+        use tokio::{io::AsyncWriteExt, time::timeout};
+
+        let (mut writer, mut reader) = duplex(16);
+        let interval = 2..=2;
+        assert!(
+            timeout(
+                Duration::from_millis(10),
+                read_packet(&mut reader, 16, &interval)
+            )
+            .await
+            .is_err()
+        );
+        writer.write_all(b"part").await.unwrap();
+        let data = timeout(
+            Duration::from_secs(2),
+            read_packet(&mut reader, 16, &interval),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(data.as_ref(), b"part");
+        writer.write_all(b"last").await.unwrap();
+        drop(writer);
+        let start = Instant::now();
+        let tail = read_packet(&mut reader, 16, &interval)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tail.as_ref(), b"last");
+        assert!(start.elapsed() >= Duration::from_millis(2));
+    }
 }

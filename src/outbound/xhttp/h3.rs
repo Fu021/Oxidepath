@@ -18,7 +18,6 @@ use rand::Rng;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
     task::{JoinHandle, JoinSet},
-    time::{Instant, sleep_until, timeout_at},
 };
 use tokio_rustls::rustls::{ClientConfig, version::TLS13};
 
@@ -448,31 +447,8 @@ async fn packet_upload(
     interval: RangeInclusive<usize>,
 ) -> io::Result<()> {
     let mut sequence = 0;
-    let mut buffer = vec![0; limit.min(BUFFER_SIZE)];
-    loop {
-        let first = input.read(&mut buffer).await?;
-        if first == 0 {
-            return Ok(());
-        }
-        let mut payload = Vec::from(&buffer[..first]);
-        let deadline = Instant::now()
-            + Duration::from_millis(rand::rng().random_range(interval.clone()) as u64);
-        while payload.len() < limit {
-            let available = (limit - payload.len()).min(buffer.len());
-            match timeout_at(deadline, input.read(&mut buffer[..available])).await {
-                Ok(Ok(0)) | Err(_) => break,
-                Ok(Ok(count)) => payload.extend_from_slice(&buffer[..count]),
-                Ok(Err(error)) => return Err(error),
-            }
-        }
-        sleep_until(deadline).await;
-        let request = requests.make(
-            &session,
-            RequestKind::Packet {
-                sequence,
-                data: Bytes::from(payload),
-            },
-        )?;
+    while let Some(data) = super::read_packet(&mut input, limit, &interval).await? {
+        let request = requests.make(&session, RequestKind::Packet { sequence, data })?;
         let (parts, mut body) = request.into_parts();
         let mut stream = sender
             .send_request(Request::from_parts(parts, ()))
@@ -488,6 +464,7 @@ async fn packet_upload(
         discard_stream(receive, true).await?;
         sequence += 1;
     }
+    Ok(())
 }
 
 fn check_status(status: StatusCode, require_ok: bool) -> io::Result<()> {
