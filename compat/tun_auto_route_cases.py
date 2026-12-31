@@ -811,6 +811,7 @@ def restore_cases(binary, settings, mixed, controller):
         for protocol in ("tcp", "udp"):
             assert reloaded[f"descriptor-default-ipv{family}-{protocol}"] == expected + " echo", reloaded
             count += 1
+    count += manual_cleanup_cases(binary, settings, mixed, controller)
     # Without nftables the rules are only looked at every ten seconds.
     contents = json.dumps(settings | {"tun": settings["tun"] | {"auto-redirect": True}})
     with without_nftables(), network() as services:
@@ -882,6 +883,114 @@ def ping(target):
             assert (reply, code, identifier, number) == (129 if ipv6 else 0, 0, client.getsockname()[1], seq)
             assert answer[8:] == payload
         return True
+
+
+@contextmanager
+def extra_ipv6_rule(priority):
+    foreign = ("to", "2001:db8:ffff::/48", "priority", str(priority), "lookup", "536")
+    command("ip", "-6", "rule", "add", *foreign)
+    try:
+        yield
+    finally:
+        command("ip", "-6", "rule", "del", *foreign)
+
+
+def manual_output_rules():
+    return [
+        [item["priority"], item["oif"], int(item["table"])]
+        for item in ip_json(6, "rule", "show") if item.get("oif") == DEVICE
+    ]
+
+
+def wait_for_manual_device(controller, *, ipv6=True):
+    from tun_cases import wait_for_device
+
+    wait_for_controller(controller)
+    wait_for_device()
+    deadline = time.monotonic() + 5
+    while ipv6 and not manual_output_rules() and time.monotonic() < deadline:
+        time.sleep(0.03)
+
+
+def manual_cleanup_cases(binary, settings, mixed, controller):
+    """Check process exit separately from the shared explicit-disable observations."""
+    import run
+
+    def check(config):
+        original = ip_json(6, "rule", "show")
+        priority = min(row["priority"] for row in original if row["priority"]) - 1
+        with run.running_process(binary, json.dumps(config), mixed):
+            wait_for_manual_device(controller)
+            assert manual_output_rules() == [[priority, DEVICE, 2022]], manual_output_rules()
+        assert ip_json(6, "rule", "show") == original, "manual TUN changed unrelated rules or leaked its OIF"
+        assert not ip_json(6, "route", "show", "table", "2022")
+
+    with network():
+        tun = settings["tun"] | {"auto-route": False, "auto-detect-interface": False}
+        check(settings | {"tun": {"enable": False}, "listeners": [tun | {
+            "type": "tun", "name": "ManualTun", "inet4-address": ["198.18.0.1/30"],
+            "inet6-address": ["fd12:3456::1/64"],
+        }]})
+        # Make the OIF rule share priority zero with the kernel's local rule.
+        with extra_ipv6_rule(1):
+            check(settings | {"tun": tun})
+    return 2
+
+
+def manual_ipv6_cases(binary, settings, mixed, controller):
+    """手动模式下只有显式指定 TUN 出口的 IPv6 流量使用专用表。"""
+    import run
+
+    def egress(target, *options):
+        route = subprocess.run(
+            ["ip", "-6", "-j", "route", "get", target, *options], text=True, capture_output=True,
+        )
+        return json.loads(route.stdout)[0]["dev"] if not route.returncode else None
+
+    def foreign_rules():
+        return [r for r in ip_json(6, "rule", "show") if r["priority"] == 536]
+
+    def cleared(table):
+        return not manual_output_rules() and not ip_json(6, "route", "show", "table", str(table))
+
+    results = {}
+    with network(), extra_ipv6_rule(536):
+        original = foreign_rules()
+        assert len(original) == 1
+        for label, extra in (
+            ("default", {}),
+            ("filtered", {
+                "auto-detect-interface": True, "strict-route": True, "iproute2-table-index": 3363,
+                "iproute2-rule-index": 12555, "inet6-address": ["fd12:3456::1/126"],
+                "route-address": ["2001:db8::/32", "192.0.2.0/24"],
+                "route-exclude-address": ["2001:db8::/33"],
+            }),
+            ("host", {"inet6-address": ["fd12:3456::1/128"]}),
+            ("ipv4-only", {}),
+            ("named", {"inet4-address": ["198.18.0.1/30"], "inet6-address": ["fd12:3456::1/64"]}),
+        ):
+            key = f"manual-{label}-"
+            tun = settings["tun"] | {"auto-route": False, "auto-detect-interface": False} | extra
+            table = tun.get("iproute2-table-index", 2022)
+            config = settings | {"ipv6": label != "ipv4-only", "tun": tun}
+            disabled = settings | {"tun": {"enable": False}, "listeners": []}
+            if label == "named":
+                config = disabled | {"listeners": [tun | {"type": "tun", "name": "ManualTun"}]}
+            with run.running_process(binary, json.dumps(config), mixed):
+                wait_for_manual_device(controller, ipv6=label != "ipv4-only")
+                results[key + "rules"] = manual_output_rules()
+                results[key + "routes"] = routing(table, 535)
+                results[key + "unbound"] = egress(IPV6)
+                results[key + "bound"] = egress(IPV6, "oif", DEVICE)
+                results[key + "bound-upper"] = egress("2001:db8:8000::2", "oif", DEVICE)
+                response = update(controller, payload=json.dumps(disabled))
+                assert response["status"] == 204, response
+                deadline = time.monotonic() + 5
+                while not cleared(table) and time.monotonic() < deadline:
+                    time.sleep(0.03)
+                results[key + "cleanup"] = cleared(table)
+                results[key + "preserved"] = foreign_rules() == original
+    return results
 
 
 def icmp_cases(binary, settings, mixed, controller):
@@ -1411,6 +1520,7 @@ def run_cases(binary, *, restore=False):
     result.update(occupied_cases(binary, settings, mixed, controller))
     result.update(rejected_cases(binary, settings, mixed, controller))
     result.update(icmp_cases(binary, settings, mixed, controller))
+    result.update(manual_ipv6_cases(binary, settings, mixed, controller))
     return result
 
 

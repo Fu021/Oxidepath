@@ -563,7 +563,7 @@ def main():
             if args.candidate:
                 run.compare(observed, exercise_tun(args.candidate, auto_route=True), "auto-route candidate")
                 restored = exercise_tun(args.candidate, restore=True)
-                print(f"Candidate restored its routing in {restored} scenarios.")
+                print(f"Candidate passed {restored} routing recovery and cleanup scenarios.")
             observations["auto-route"] = observed
             observed = exercise_tun(reference, named=True)
             run.compare(observed, exercise_tun(reference, named=True), "named reference repeat")

@@ -1200,7 +1200,10 @@ pub(crate) fn bind(
             "invalid TUN MTU",
         ));
     }
-    if LINUX && config.auto_route && (253..=255).contains(&config.iproute2_table_index) {
+    // A host-supplied descriptor never owns routes, even with IPv6 enabled.
+    let install_routes =
+        !LINUX || (!config.uses_host_device() && (config.auto_route || !config.ipv6.is_empty()));
+    if LINUX && install_routes && (253..=255).contains(&config.iproute2_table_index) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "TUN iproute2-table-index is reserved by Linux",
@@ -1283,7 +1286,7 @@ pub(crate) fn bind(
         config.dns_mode(),
     );
     let monitor = Monitor::start(&device_name, config.auto_detect_interface)?;
-    let routes = ((config.auto_route && !provided) || !LINUX)
+    let routes = install_routes
         .then(|| platform::Routes::install(config, &device))
         .transpose()?;
     #[cfg(any(target_os = "linux", target_os = "android"))]

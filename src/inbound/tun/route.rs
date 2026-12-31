@@ -80,6 +80,7 @@ fn port_filters(config: &Config) -> io::Result<Vec<PortRange>> {
 }
 
 pub(super) struct Routes {
+    automatic: bool,
     addresses: Vec<IpNet>,
     takeover: Arc<Takeover>,
 }
@@ -133,7 +134,7 @@ impl Change {
 impl Routes {
     pub(super) fn install(config: &Config, device: &AsyncDevice) -> io::Result<Self> {
         // 校验完成后再写入路由表，避免错误配置清掉已有规则。
-        let ports = if config.mark_mode() {
+        let ports = if !config.auto_route || config.mark_mode() {
             Vec::new()
         } else {
             port_filters(config)?
@@ -141,17 +142,31 @@ impl Routes {
         let device = &super::platform::name(device)?;
         let index = netlink::device_index(device)?;
         let table = config.table_index();
-        let priority = config.rule_index();
-        let ipv4 = config.ipv4.first();
+        let priorities = if config.auto_route {
+            let first = config.rule_index();
+            first..=first + PRIORITY_SPAN
+        } else {
+            // sing-tun places the IPv6 OIF rule before the first positive priority.
+            let first = netlink::rule_priorities(Family::V6)?
+                .into_iter()
+                .filter(|&p| p != 0)
+                .min()
+                .unwrap_or(32766)
+                .saturating_sub(1);
+            first..=first
+        };
+        let priority = *priorities.start();
+        let ipv4 = config.ipv4.first().filter(|_| config.auto_route);
         let ipv6 = config.ipv6.first();
         // Keep the drop guard in place even if only part of the setup succeeds.
         let mut installed = Self {
+            automatic: config.auto_route,
             addresses: config.ipv6.iter().copied().map(IpNet::V6).collect(),
             takeover: Arc::new(Takeover {
                 applied: Vec::new(),
                 device: index,
                 table,
-                priorities: priority..=priority + PRIORITY_SPAN,
+                priorities,
                 protected: Vec::new(),
             }),
         };
@@ -161,6 +176,21 @@ impl Routes {
         }
         if let Some(network) = ipv6 {
             routes.add_networks(IpNet::V6(*network), config)?;
+        }
+
+        if !config.auto_route {
+            // Manual mode must never take over the automatic priority range.
+            // Only sockets explicitly bound to this interface can use this table.
+            routes.add_rule(
+                Family::V6,
+                Rule {
+                    priority,
+                    action: Action::Lookup(table),
+                    output: Some(device.clone()),
+                    ..Rule::default()
+                },
+            )?;
+            return Ok(installed);
         }
 
         // Like mihomo, take over the whole priority range. Rules left there by a killed process
@@ -424,18 +454,22 @@ impl Takeover {
 
     fn apply(&mut self, mut change: Change) -> io::Result<()> {
         if let Change::Rule(family, rule) = &mut change
-            && (rule.port.is_some() || rule.uids.is_some())
+            && (rule.port.is_some() || rule.uids.is_some() || rule.output.is_some())
         {
             let required = rule.uids;
             let port = rule.port;
+            let bound = rule.output.is_some();
             rule.add_with_echo(*family)?;
             let missing_port = matches!(rule.action, Action::Goto(_)) && rule.port != port;
-            if required != rule.uids || missing_port {
+            let missing_output = bound && rule.output.is_none();
+            if required != rule.uids || missing_port || missing_output {
                 // Record the actual entry so the setup guard can remove it on failure.
                 self.applied.push(change);
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    if missing_port {
+                    if missing_output {
+                        "kernel ignored the TUN output interface selector"
+                    } else if missing_port {
                         "kernel ignored the TUN port selector"
                     } else {
                         "kernel ignored the TUN UID selector"
@@ -455,6 +489,9 @@ impl Routes {
     /// traffic past the TUN. A restarted systemd-networkd drops foreign rules by default, and
     /// taking the device down drops its routes.
     pub(super) async fn watch(&self) -> io::Result<()> {
+        if !self.automatic {
+            return Ok(());
+        }
         let changes = Changes::routing()?;
         let mut reported = false;
         loop {
@@ -561,7 +598,7 @@ impl Takeover {
 
     fn protect(&self, vpn: bool) -> io::Result<()> {
         for (family, rule) in &self.protected {
-            let present = netlink::rules(*family, |priority| priority == rule.priority)?;
+            let present = netlink::rules(*family, None, |priority| priority == rule.priority)?;
             match (vpn, present.as_slice()) {
                 (true, []) => rule.add(*family)?,
                 // RTM_DELRULE removes the first match. Never skip past a foreign selector.
@@ -596,11 +633,11 @@ impl Takeover {
             .iter()
             .find(|(f, _)| *f == family)
             .map(|(_, rule)| rule);
-        Ok(RuleState::compare(
-            expected,
-            protected,
-            netlink::rules(family, selected)?,
-        ))
+        // Manual mode installs just one OIF rule. At priority zero it can
+        // share the kernel's local rule priority without owning other rules.
+        let output = expected.keys().find_map(|rule| rule.output.as_deref());
+        let current = netlink::rules(family, output, selected)?;
+        Ok(RuleState::compare(expected, protected, current))
     }
 
     /// None means that another program has taken over the range. Even a single extra rule

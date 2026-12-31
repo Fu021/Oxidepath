@@ -503,6 +503,8 @@ tun:
 
 运行中若有其他程序删掉部分或全部策略规则、清空 nftables 规则集，或者 TUN 网卡被关闭后重新启用，程序会在变动停止后约一秒内补回接管所需的路由、规则和重定向表，并记录 `[TUN] routing was removed by another program, restoring it` 之类的警告。使用 iptables 时每 10 秒检查一次。例如 `systemd-networkd` 重启时默认会删除外来的策略规则，`nftables` 服务重启时通常会清空整个规则集。补回之前的这段时间内，新连接可能直接外发。同一优先级下可以有多条规则。程序逐条核对选择条件和动作，发现其他程序的规则或无法识别的条件时，暂停补回策略规则和路由。冲突消失后再检查。这个保护只适用于运行期间，启动时仍会清理整个保留区间。
 
+Linux 手动模式下，若 TUN 配有 IPv6 地址，内核仍会为显式绑定该接口的 IPv6 流量查专用路由表。默认表号为 `2022`，可用 `iproute2-table-index` 修改。表内默认覆盖 `::/0`，可用 `route-address` 与 `route-exclude-address` 限定网段。未显式绑定接口的流量仍按原有规则选路。此规则不占用 `iproute2-rule-index` 指定的自动路由区间。使用宿主提供的文件描述符时，由宿主负责选路。
+
 手动部署时可关闭 `auto-route` 和 `auto-detect-interface`，再用 `ip link show dev oxidepath0` 确认接口已创建，并把所需的目的网段路由到该接口。使用默认 IPv4 fake-IP 地址池时，可添加 `ip route add 198.18.0.0/16 dev oxidepath0`。使用 IPv6 fake-IP 时，把 `dns.fake-ip-range6` 对应网段也路由到该接口。若捕获范围包含真实目标地址，请用策略路由排除 Oxidepath 的出站连接。
 
 `dns-hijack` 将经 TUN 到达匹配目的地址和端口的 TCP、UDP DNS 查询交给同一个解析器。可填写明确的 `IP:端口` 或 `[IPv6]:端口`，也可用 `any:53` 匹配任意地址的 53 端口。省略该列表时默认匹配任意地址的 53 端口。列表为空时仍会处理送往各 TUN 接口地址的下一个 IP 的 53 端口查询，例如默认 IPv4 下的 `198.18.0.2:53`。仅通过 TUN 提供 DNS 时，启用 `dns.enable` 即可省略 `dns.listen`。解析器关闭时，不会将系统 DNS 指向 TUN，但被截获的请求仍会收到 `SERVFAIL`。在 Windows 上启用 `strict-route` 且 `dns-mode` 为 `hijack` 时，仍会阻止其他程序从 TUN 以外发送 53 端口查询。此时请启用内置解析器并确保 TUN 网段留有 DNS 地址。

@@ -124,6 +124,7 @@ pub(crate) struct Rule {
     pub from: Option<IpNet>,
     pub to: Option<IpNet>,
     pub input: Option<String>,
+    pub output: Option<String>,
     pub mark: Option<u32>,
     /// The bits of the mark to compare, all of them if there is only a mark.
     pub mask: Option<u32>,
@@ -436,6 +437,7 @@ pub(crate) fn rule_priorities(family: Family) -> io::Result<Vec<u32>> {
 /// Keep unrecognised rules as None. A caller checking ownership must see them too.
 pub(crate) fn rules(
     family: Family,
+    output: Option<&str>,
     selected: impl Fn(u32) -> bool,
 ) -> io::Result<Vec<(u32, Option<Rule>)>> {
     let mut header = [0; 12];
@@ -448,7 +450,18 @@ pub(crate) fn rules(
         let priority = attributes(rest)
             .find(|(kind, _)| *kind == 6)
             .map_or(Some(0), |(_, value)| number(value))?;
-        selected(priority).then(|| (priority, Rule::decode(family, header, rest)))
+        if !selected(priority) {
+            return None;
+        }
+        if let Some(device) = output {
+            // A delete specifying FRA_OIFNAME cannot match a rule for another
+            // interface or a rule with no OIF, including the priority-zero local rule.
+            let (_, value) = attributes(rest).find(|(kind, _)| *kind == 17)?;
+            if CStr::from_bytes_until_nul(value).ok()?.to_bytes() != device.as_bytes() {
+                return None;
+            }
+        }
+        Some((priority, Rule::decode(family, header, rest)))
     })
 }
 
@@ -534,8 +547,11 @@ impl Rule {
     fn decode(family: Family, header: &[u8; 12], rest: &[u8]) -> Option<Self> {
         const UNRESOLVED: u32 = 4; // A goto target can itself be missing.
         const INPUT_DETACHED: u32 = 8;
+        const OUTPUT_DETACHED: u32 = 16;
         let flags = number(&header[8..])?;
-        if header[3] != 0 || flags & !(FIB_RULE_INVERT | UNRESOLVED | INPUT_DETACHED) != 0 {
+        if header[3] != 0
+            || flags & !(FIB_RULE_INVERT | UNRESOLVED | INPUT_DETACHED | OUTPUT_DETACHED) != 0
+        {
             return None;
         }
         let mut rule = Self {
@@ -548,14 +564,17 @@ impl Rule {
             match kind {
                 1 => rule.to = Some(IpNet::new(family.address(value)?, header[1]).ok()?),
                 2 => rule.from = Some(IpNet::new(family.address(value)?, header[2]).ok()?),
-                3 => {
-                    rule.input = Some(
-                        CStr::from_bytes_until_nul(value)
-                            .ok()?
-                            .to_str()
-                            .ok()?
-                            .to_owned(),
-                    )
+                3 | 17 => {
+                    let name = CStr::from_bytes_until_nul(value)
+                        .ok()?
+                        .to_str()
+                        .ok()?
+                        .to_owned();
+                    if kind == 3 {
+                        rule.input = Some(name);
+                    } else {
+                        rule.output = Some(name);
+                    }
                 }
                 4 => target = Some(number(value)?),
                 6 => rule.priority = number(value)?,
@@ -621,9 +640,11 @@ impl Rule {
         if let Some(network) = self.from {
             request.address(2, network.network());
         }
-        if let Some(device) = &self.input {
-            let device = [device.as_bytes(), &[0]].concat();
-            request.attribute(3, &device);
+        // FRA_IIFNAME and FRA_OIFNAME include the terminating NUL.
+        for (kind, device) in [(3, &self.input), (17, &self.output)] {
+            if let Some(device) = device {
+                request.attribute(kind, &[device.as_bytes(), &[0]].concat());
+            }
         }
         if let Action::Goto(target) = self.action {
             request.number(4, target);
@@ -686,6 +707,7 @@ impl Rule {
             legacy.port = None;
         }
         legacy.uids = None;
+        legacy.output = None;
         if actual == legacy {
             *self = actual;
         }
@@ -827,6 +849,7 @@ mod tests {
             port: Some(PortRange::Destination(53, 53)),
             suppress_prefix: Some(0),
             input: Some("lo".into()),
+            output: Some("tun0".into()),
             mask: Some(ANDROID_PROTECTED),
             ..Rule::default()
         };
@@ -843,6 +866,7 @@ mod tests {
         assert!(attributes.contains(&(16, &ANDROID_PROTECTED.to_ne_bytes())));
         assert!(attributes.iter().all(|(kind, _)| *kind != 10));
         assert!(attributes.contains(&(3, b"lo\0")));
+        assert!(attributes.contains(&(17, b"tun0\0")));
         assert!(attributes.contains(&(24, &[53u16.to_ne_bytes(), 53u16.to_ne_bytes()].concat())));
     }
 
@@ -944,5 +968,14 @@ mod tests {
         }
         uid.record_echo(family, &legacy.body);
         assert_eq!(uid, installed);
+
+        let mut output = Rule {
+            output: Some("tun0".into()),
+            ..installed.clone()
+        };
+        output.record_echo(family, &unknown.body);
+        assert_eq!(output.output.as_deref(), Some("tun0"));
+        output.record_echo(family, &legacy.body);
+        assert_eq!(output, installed);
     }
 }

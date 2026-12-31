@@ -74,7 +74,7 @@ python3 compat/quic_shutdown_cases.py --candidate target/release/oxidepath \
 
 顶层 `iptables` 使用独立的 Linux 差分：`python3 compat/iptables_cases.py --candidate target/debug/oxidepath`。每个场景在新的 `unshare -rn` 命名空间中运行，需要 `ip`、`iptables`、`iptables-save` 和 `sysctl`。脚本比较去掉计数器的 `iptables-save` 输出、IPv4 策略规则、路由表 `0x2d0` 和 `net.ipv4.ip_forward`，并在 raw 表 OUTPUT 链用计数规则确认代理出站使用的标记。脚本还比较日志中与 iptables 有关的行（`-log` 键），链名同样换成 `core_`。固定版先运行两轮，固定结果保存在 `iptables_expected.json`。
 
-`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`iptables`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 158 项场景、322 项自动路由及重定向场景（含静态网段与动态规则集组合、规则集刷新、单地址前缀和网段末地址的网关选择、没有 nftables 时的 iptables 规则、`dns-mode`、仅有 IPv4 映射地址及停用网卡保留 IPv6 地址时的系统探测）、35 项命名 `type: tun` 监听器场景、33 项 `PATCH /configs` 动态启停场景和 320 项 DNS 劫持报文场景，共 868 项。首次 IPv4 和 IPv6 PTR 查询各等待最多 7 秒，以免延迟的上游记录归入下一项。固定版在 GitHub 的 ARM 主机上偶尔有一次反查未送达上游并返回 SERVFAIL，因此报文场景的固定版最多观测 5 轮，须有两轮与固化结果一致。候选首轮有差异时再运行一轮，只用第二轮结果复核首轮有差异的项。自动路由场景之后另对候选程序运行接管恢复检查，在普通、`auto-redirect` 加 `strict-route`、规则集标记三种配置下，依次清空策略规则、把 TUN 网卡 down 再 up、执行 `nft flush ruleset`，确认几秒内复原，并在恢复后用真实连接验证流量再次经过 TUN。另单独删除同一优先级下的 IPv4 源端口区间和 IPv6 目标端口规则，复核恢复后的选择器、TCP 与 UDP 实际路径及退出清理。固定版没有这项行为，因此不参与这批自动恢复断言。可用 `--stack` 选定一个配置，自动路由、重定向、命名监听器、动态启停和 DNS 劫持报文场景随 `gvisor` 运行，默认设备名和 TUN 启动日志的 6 项场景也随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
+`python3 compat/tun_cases.py --candidate target/debug/oxidepath` 在隔离的用户和网络命名空间中比较 Linux TUN，需要 `unshare -rn`、`nsenter`、`ip`、`nft`、`iptables`、`dummy`、`veth`、`tun` 和 nftables NAT、连接跟踪模块，以及可读写的 `/dev/net/tun`。默认比较四个 `stack` 配置的 158 项场景、357 项路由及重定向场景（含静态网段与动态规则集组合、规则集刷新、单地址前缀和网段末地址的网关选择、没有 nftables 时的 iptables 规则、`dns-mode`、仅有 IPv4 映射地址及停用网卡保留 IPv6 地址时的系统探测）、35 项命名 `type: tun` 监听器场景、33 项 `PATCH /configs` 动态启停场景和 320 项 DNS 劫持报文场景，共 903 项。首次 IPv4 和 IPv6 PTR 查询各等待最多 7 秒，以免延迟的上游记录归入下一项。固定版在 GitHub 的 ARM 主机上偶尔有一次反查未送达上游并返回 SERVFAIL，因此报文场景的固定版最多观测 5 轮，须有两轮与固化结果一致。候选首轮有差异时再运行一轮，只用第二轮结果复核首轮有差异的项。自动路由场景之后另对候选程序运行接管恢复检查，在普通、`auto-redirect` 加 `strict-route`、规则集标记三种配置下，依次清空策略规则、把 TUN 网卡 down 再 up、执行 `nft flush ruleset`，确认几秒内复原，并在恢复后用真实连接验证流量再次经过 TUN。另单独删除同一优先级下的 IPv4 源端口区间和 IPv6 目标端口规则，复核恢复后的选择器、TCP 与 UDP 实际路径及退出清理。固定版没有这项行为，因此不参与这批自动恢复断言。可用 `--stack` 选定一个配置，自动路由、重定向、命名监听器、动态启停和 DNS 劫持报文场景随 `gvisor` 运行，默认设备名和 TUN 启动日志的 6 项场景也随 `gvisor` 运行。固定结果保存在 `tun_expected.json`，可用 `--reference-archive` 指定已下载的官方压缩包。
 
 在隔离网络里只删除 IPv4 同优先级的三条规则中匹配 `from 0.0.0.0/32 iif lo` 的一条，即使配置 `MATCH,REJECT`，固定版也会允许本机新连接直连。恢复检查覆盖单条和整组丢失、IPv4 和 IPv6 主路由表的规则顺序、标记模式的后备规则，以及同优先级被其他程序占用和释放。退出时额外检查带 `ipproto tcp` 的外来规则，避免按较宽条件误删。运行中的恢复存在短暂窗口，不能保证从规则丢失到恢复期间始终阻断直连。
 
@@ -92,7 +92,7 @@ ICMP 与 UDP 超时的 50 项对照覆盖四种协议栈、命名监听器、本
 
 外部 TUN 描述符的 29 项对照使用宿主预设的地址、MTU 和独立路由表，分别验证自动路由开关和命名监听器的 IPv4/IPv6 TCP/UDP 转发、非阻塞状态、设备名、控制器回显和退出清理。固定版停用设备时会关闭收到的描述符。oxidepath 校验并复制描述符，保留宿主原件，另测停用后再次启用的四种转发路径。
 
-Linux 手动路由有一处已知差异。顶层 `ipv6: true` 且同时关闭 `tun.auto-route` 和 `tun.auto-detect-interface` 时，固定版仍为显式绑定 TUN 的 IPv6 出站安装网段路由和按出口网卡匹配的策略规则。oxidepath 保持手动模式，不安装这条策略规则，需要此行为时请自行配置。
+Linux 手动路由的 35 项对照覆盖默认配置、网段筛选、单地址前缀、纯 IPv4 和命名监听器。关闭 `auto-route` 后，带 IPv6 地址的 TUN 仍会安装 IPv6 路由和仅匹配该出口网卡的策略规则。规则排在已有最小正优先级之前，不使用自动路由的优先级区间。用例核对普通查询、指定出口时的路由选择、停用清理和相邻规则的保留。由宿主传入文件描述符时，路由仍交给宿主管理。另外两项单独检查退出清理。命名监听器直接退出或新规则与内核本地表同为优先级 0 时，固定版可能留下出口规则。oxidepath 核对出口和其余条件，仅移除自己的规则。
 
 | 范围 | 开发版已验证的行为 | 待补齐 |
 | --- | --- | --- |
