@@ -4,6 +4,10 @@
 
 ## 当前重点
 
+**alpha.14 与 mihomo v1.19.36。** 在四核 ARM64 主机上，每个方向传 256 MiB，三轮轮换。48 项吞吐比值的几何平均为 110.14%，每 GiB CPU 时间为 85.20%，峰值 RSS 为 54.03%。TUIC 服务端上传吞吐为对照的 88.5%，XHTTP 客户端上传 CPU 时间高 56.8%。完整配置下 1,000 条连接下载的峰值 RSS 为 37.3 MiB，断开 28 秒后为 32.1 MiB。TUN 的 system 配置 300 连接下载峰值比 mihomo 高 5.1 MiB。50 毫秒往返时延下，ZeroTier 和 Tailscale 上传吞吐分别为对照的 48.7% 和 68.5%。[测量条件、三方对照和原始数据](../benchmarks/results/2026-12-31-linux-aarch64-mihomo-1.19.36/)
+
+以下是以往各轮结果，使用当时的程序、负载和基准版本。
+
 **alpha.13 的隧道类出站。** 往返时延 50 毫秒时，Tailscale 和 ZeroTier 的下载从 alpha.12 的不足 1 Mbit/s 升至 281 和 399 Mbit/s，上传从约 1.2 Mbit/s 升至 315 和 229 Mbit/s，上传仍低于 mihomo。12 种常用协议的吞吐和内存与 alpha.12 持平。[测量方法与结果](#隧道内-tcp) · [原始数据](../benchmarks/results/2026-12-29-linux-aarch64-alpha13/)
 
 **alpha.12 四核 ARM64 回环实测。** 同批对照中，48 项吞吐比值的几何平均比 alpha.11 低 0.8%，每 GiB 的 CPU 时间高 0.1%，采样峰值 RSS 高 3.1%。完整配置五次测量的中位数中，1,000 条连接下载期间的峰值为 36.7 MiB，断开 28 秒后为 31.5 MiB。[四方原始数据与复算方法](../benchmarks/results/2026-12-28-linux-aarch64-alpha12/)

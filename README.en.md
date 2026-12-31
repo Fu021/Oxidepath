@@ -33,6 +33,8 @@ Oxidepath is an open-source proxy core written in Rust. It reads mihomo configur
 
 ## Memory and Performance
 
+The [latest comparison](benchmarks/results/2026-12-31-linux-aarch64-mihomo-1.19.36/) uses alpha.14 and mihomo v1.19.36 and covers 12 protocols, memory usage with 1,000 connections, TUN, and tunnel throughput. The tables below retain the earlier 1 GiB loopback measurements. The payload sizes differ.
+
 Memory (MiB):
 
 | Scenario | mihomo | meow-rs | Oxidepath |

@@ -33,6 +33,8 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 
 ## 内存与性能
 
+[最新性能实测](benchmarks/results/2026-12-31-linux-aarch64-mihomo-1.19.36/)使用 alpha.14 和 mihomo v1.19.36，涵盖 12 种协议、千连接内存、TUN 和隧道吞吐。下表保留早期 1 GiB 回环对照，单次负载不同。
+
 内存（MiB）：
 
 | 场景 | mihomo | meow-rs | Oxidepath |
