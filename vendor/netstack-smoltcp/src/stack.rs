@@ -14,7 +14,7 @@ use crate::{
     filter::{IpFilter, IpFilters},
     packet::{AnyIpPktFrame, IpPacket},
     runner::Runner,
-    tcp::TcpListener,
+    tcp::{ReceiveBuffers, TcpListener},
     udp::UdpSocket,
 };
 
@@ -28,7 +28,7 @@ pub struct StackBuilder {
     // Per-socket TCP receive/send window (bytes). Bounds single-flow throughput
     // via window ÷ RTT. Defaults to the historical ~320 KiB; configurable so
     // high-BDP hosts can raise it without recompiling.
-    tcp_recv_buffer_size: u32,
+    receive: ReceiveBuffers,
     tcp_send_buffer_size: u32,
     mtu: usize,
     ip_filters: IpFilters<'static>,
@@ -49,7 +49,7 @@ impl Default for StackBuilder {
             // (the TCP bandwidth-delay product). Keeping this as the default
             // leaves behavior unchanged unless the caller raises it via
             // `tcp_{recv,send}_buffer_size` for a high-BDP path.
-            tcp_recv_buffer_size: 0x3FFF * 20,
+            receive: ReceiveBuffers::fixed(0x3FFF * 20),
             tcp_send_buffer_size: 0x3FFF * 20,
             mtu: 1504, // 1500 for Ethernet + 4 for VLAN
             ip_filters: IpFilters::with_non_broadcast(),
@@ -95,7 +95,17 @@ impl StackBuilder {
     /// paths. Note this is distinct from [`Self::tcp_buffer_size`], which sizes
     /// the internal mpsc channel (item count), not the TCP window.
     pub fn tcp_recv_buffer_size(mut self, size: u32) -> Self {
-        self.tcp_recv_buffer_size = size;
+        self.receive.window = size;
+        self
+    }
+
+    /// Limit the reader bridge independently of the socket receive window.
+    /// At most `slots` live sockets can have the larger window. Existing sockets
+    /// keep their original capacities, including while closing.
+    pub fn tcp_recv_burst(mut self, window: u32, slots: usize, bridge_limit: u32) -> Self {
+        self.receive.large_window = window;
+        self.receive.large_slots = slots;
+        self.receive.bridge_limit = bridge_limit.max(1);
         self
     }
 
@@ -173,7 +183,7 @@ impl StackBuilder {
                 tcp_rx,
                 stack_tx,
                 self.mtu,
-                self.tcp_recv_buffer_size,
+                self.receive,
                 self.tcp_send_buffer_size,
             )?;
             (Some(tcp_runner), Some(tcp_listener))
@@ -327,13 +337,13 @@ mod tcp_window_tests {
     #[test]
     fn tcp_window_defaults_to_historical_and_threads_overrides() {
         let d = StackBuilder::default();
-        assert_eq!(d.tcp_recv_buffer_size, 0x3FFF * 20);
+        assert_eq!(d.receive.window, 0x3FFF * 20);
         assert_eq!(d.tcp_send_buffer_size, 0x3FFF * 20);
 
         let b = StackBuilder::default()
             .tcp_recv_buffer_size(1 << 20)
             .tcp_send_buffer_size(2 << 20);
-        assert_eq!(b.tcp_recv_buffer_size, 1 << 20);
+        assert_eq!(b.receive.window, 1 << 20);
         assert_eq!(b.tcp_send_buffer_size, 2 << 20);
         // The mpsc-depth knob is independent and must not be conflated.
         assert_eq!(b.tcp_buffer_size, 512);

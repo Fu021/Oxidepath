@@ -2,6 +2,19 @@ use super::*;
 use futures::task::noop_waker_ref;
 use std::mem::MaybeUninit;
 
+#[test]
+fn receive_windows_keep_the_bridge_bounded_and_fall_back_under_load() {
+    let mut buffers = ReceiveBuffers::fixed(40);
+    assert_eq!(buffers.capacities(0), (40, 40));
+    buffers.large_window = 160;
+    buffers.large_slots = 2;
+    buffers.bridge_limit = 16;
+    assert_eq!(buffers.capacities(0), (160, 16));
+    assert_eq!(buffers.capacities(1), (160, 16));
+    assert_eq!(buffers.capacities(2), (40, 16));
+    assert_eq!(buffers.capacities(100), (40, 16));
+}
+
 fn stream() -> TcpStream {
     TcpStream {
         src_addr: ([127, 0, 0, 1], 1234).into(),
@@ -198,7 +211,8 @@ async fn dropping_a_stream_while_its_syn_is_queued_still_completes_the_handshake
     let (output, mut frames) = channel(1);
     // With no egress capacity the virtual device leaves the SYN in its input queue.
     output.try_send(Vec::new()).unwrap();
-    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
+    let (runner, mut listener) =
+        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(16), 64).unwrap();
     let task = tokio::spawn(runner);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         tx.send(dest.segment(0, None, false, b"")).await.unwrap();
@@ -238,7 +252,8 @@ async fn last_ack_final_ack_and_syn_in_one_batch_reuses_the_tuple() {
     let dest = Target(1, 53);
     let (tx, packets) = channel(8);
     let (output, mut frames) = channel(8);
-    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
+    let (runner, mut listener) =
+        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(16), 64).unwrap();
     let task = tokio::spawn(runner);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         tx.send(dest.segment(0, None, false, b"")).await.unwrap();
@@ -248,7 +263,9 @@ async fn last_ack_final_ack_and_syn_in_one_batch_reuses_the_tuple() {
             .await
             .unwrap();
         // Peer closes first -> CLOSE-WAIT.
-        tx.send(dest.segment(1, Some(ack), true, b"")).await.unwrap();
+        tx.send(dest.segment(1, Some(ack), true, b""))
+            .await
+            .unwrap();
         dest.reply(&mut frames, 2, false).await;
 
         // Local shutdown -> LAST-ACK, waiting for the peer's pure final ACK.
@@ -296,7 +313,8 @@ async fn exercise_time_wait(unread: bool) {
     let dest = Target(1, 53);
     let (tx, packets) = channel(8);
     let (output, mut frames) = channel(8);
-    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
+    let (runner, mut listener) =
+        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(16), 64).unwrap();
     let task = tokio::spawn(runner);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         tx.send(dest.segment(0, None, false, b"")).await.unwrap();
@@ -390,7 +408,8 @@ async fn exercise_handshake_reset(same_batch: bool) {
 
     let (tx, packets) = channel(8);
     let (output, mut frames) = channel(8);
-    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
+    let (runner, mut listener) =
+        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(16), 64).unwrap();
     let task = tokio::spawn(runner);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         let dest = Target(1, 4321);
@@ -498,7 +517,8 @@ async fn retransmitted_syn_is_unique_per_live_tuple() {
 
     let (tx, packets) = channel(16);
     let (output, mut frames) = channel(16);
-    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
+    let (runner, mut listener) =
+        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(16), 64).unwrap();
     let task = tokio::spawn(runner);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         let dest = Target(1, 4321);
@@ -530,7 +550,8 @@ async fn exercise_final_ack(drop_unread: bool) {
     let dest = Target(1, 4321);
     let (tx, packets) = channel(8);
     let (output, mut frames) = channel(8);
-    let (runner, mut listener) = TcpListener::new(packets, output, 1500, 16, 64).unwrap();
+    let (runner, mut listener) =
+        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(16), 64).unwrap();
     let task = tokio::spawn(runner);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         tx.send(dest.segment(0, None, false, b"")).await.unwrap();

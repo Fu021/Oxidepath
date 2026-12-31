@@ -12,14 +12,14 @@ use netstack_smoltcp::{Runner, Stack, StackBuilder, TcpListener, TcpStream, UdpS
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::{
     io::BufReader,
-    sync::{Mutex, Semaphore, mpsc},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{
     Listener, Peer, Protocol, RelayStream, run,
-    socks5_udp::{DatagramReply, Packet, run_session},
+    socks5_udp::{DatagramReply, Packet, PacketQueue, run_session},
     transparent,
 };
 use crate::{
@@ -72,6 +72,10 @@ const LINUX: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
 const MAX_CLIENTS: usize = 1024;
 const QUEUE_SIZE: usize = 128;
+/// Keep the normal allowance per source. All sources together may queue
+/// at most 8 MiB of extra payload and at most 8192 extra datagrams.
+const BURST_BYTES: usize = 8 * 1024 * 1024;
+const BURST_QUEUE: usize = 1024;
 /// The TCP windows and receive bridge are large enough for separate mappings.
 /// The send bridge has its own smaller cap and is allocated only on demand.
 const TCP_BUFFER_SIZE: u32 = 40 * 1024;
@@ -1257,13 +1261,17 @@ pub(crate) fn bind(
         &platform::device_name(&config.device),
         mtu,
     )?);
-    let (stack, runner, udp, tcp) = StackBuilder::default()
+    let builder = StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
         .mtu(usize::from(mtu))
         .tcp_recv_buffer_size(TCP_BUFFER_SIZE)
-        .tcp_send_buffer_size(TCP_BUFFER_SIZE)
-        .build()?;
+        .tcp_send_buffer_size(TCP_BUFFER_SIZE);
+    // Wintun uploads benefit from a larger advertised receive window. Bound
+    // the total extra window space, and keep the reader bridge small.
+    #[cfg(windows)]
+    let builder = builder.tcp_recv_burst(160 * 1024, 32, 16 * 1024);
+    let (stack, runner, udp, tcp) = builder.build()?;
     let device_name = platform::name(&device)?;
     // mihomo starts its interface monitor for auto-route or auto-detect-interface and logs the
     // default interface it finds.
@@ -1552,6 +1560,32 @@ impl DatagramReply for Reply {
     }
 }
 
+type Queued = (Packet, Option<OwnedSemaphorePermit>);
+
+/// A stalled flow must not block unrelated traffic, including DNS.
+fn enqueue(
+    sender: &mpsc::Sender<Queued>,
+    packet: Packet,
+    budget: &Arc<Semaphore>,
+) -> Result<(), Packet> {
+    let slot = match sender.try_reserve() {
+        Ok(slot) => slot,
+        Err(mpsc::error::TrySendError::Full(())) => return Ok(()),
+        Err(mpsc::error::TrySendError::Closed(())) => return Err(packet),
+    };
+    let permit = if sender.max_capacity() - sender.capacity() > QUEUE_SIZE {
+        let charge = packet.payload.capacity().max(1024) as u32;
+        let Ok(extra) = Arc::clone(budget).try_acquire_many_owned(charge) else {
+            return Ok(());
+        };
+        Some(extra)
+    } else {
+        None
+    };
+    slot.send((packet, permit));
+    Ok(())
+}
+
 async fn serve_udp(
     socket: UdpSocket,
     device: Arc<AsyncDevice>,
@@ -1561,9 +1595,10 @@ async fn serve_udp(
 ) -> io::Result<()> {
     let (mut receiver, _writer) = socket.split();
     let sessions = Arc::new(Mutex::new(
-        HashMap::<SocketAddr, mpsc::Sender<Packet>>::new(),
+        HashMap::<SocketAddr, mpsc::Sender<Queued>>::new(),
     ));
     let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
+    let budget = Arc::new(Semaphore::new(BURST_BYTES));
     let dns_slots = Arc::new(Semaphore::new(dns::MAX_CONCURRENT));
     let mut tasks = JoinSet::new();
     let result = loop {
@@ -1600,9 +1635,9 @@ async fn serve_udp(
         };
         let mut session_map = sessions.lock().await;
         let packet = if let Some(sender) = session_map.get(&source) {
-            match sender.try_send(packet) {
-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
-                Err(mpsc::error::TrySendError::Closed(packet)) => packet,
+            match enqueue(sender, packet, &budget) {
+                Ok(()) => continue,
+                Err(packet) => packet,
             }
         } else {
             packet
@@ -1610,8 +1645,8 @@ async fn serve_udp(
         let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
             continue;
         };
-        let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
-        let _ = sender.try_send(packet);
+        let (sender, receiver) = mpsc::channel(BURST_QUEUE);
+        let _ = sender.try_send((packet, None));
         session_map.insert(source, sender.clone());
         let sessions = Arc::clone(&sessions);
         let device = Arc::clone(&device);
@@ -1625,7 +1660,7 @@ async fn serve_udp(
                 peer: source,
             };
             run_session(
-                receiver,
+                PacketQueue::Tun(receiver),
                 reply,
                 &snapshot,
                 &peer(source, resolved),
@@ -1649,6 +1684,64 @@ async fn serve_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn udp_packet(size: usize) -> Packet {
+        Packet {
+            target: transparent::target(([127, 0, 0, 1], 10000).into()),
+            payload: vec![0x42; size],
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_bursts_share_space_without_using_another_sources_normal_slots() {
+        let budget = Arc::new(Semaphore::new(8192));
+        let (first, rx) = mpsc::channel(BURST_QUEUE);
+        let mut first_rx = PacketQueue::Tun(rx);
+        for _ in 0..QUEUE_SIZE {
+            assert!(enqueue(&first, udp_packet(1), &budget).is_ok());
+        }
+        assert_eq!(budget.available_permits(), 8192);
+        assert!(enqueue(&first, udp_packet(8192), &budget).is_ok());
+        assert_eq!(budget.available_permits(), 0);
+
+        let (second, second_rx) = mpsc::channel(BURST_QUEUE);
+        for _ in 0..=QUEUE_SIZE {
+            assert!(enqueue(&second, udp_packet(1), &budget).is_ok());
+        }
+        assert_eq!(second_rx.len(), QUEUE_SIZE);
+        for _ in 0..QUEUE_SIZE {
+            assert_eq!(first_rx.recv().await.unwrap().payload, [0x42]);
+        }
+        assert_eq!(budget.available_permits(), 0);
+        assert_eq!(first_rx.recv().await.unwrap().payload.len(), 8192);
+        assert_eq!(budget.available_permits(), 8192);
+
+        assert!(enqueue(&second, udp_packet(0), &budget).is_ok());
+        assert_eq!(second_rx.len(), QUEUE_SIZE + 1);
+        assert_eq!(budget.available_permits(), 8192 - 1024);
+        drop(second_rx);
+        assert_eq!(budget.available_permits(), 8192);
+        let retry = enqueue(&second, udp_packet(9), &budget).unwrap_err();
+        assert_eq!(retry.payload.len(), 9);
+    }
+
+    #[test]
+    fn full_udp_queue_preserves_the_oldest_datagrams_and_releases_permits_on_drop() {
+        let budget = Arc::new(Semaphore::new(BURST_BYTES));
+        let (sender, mut receiver) = mpsc::channel(BURST_QUEUE);
+        assert!(enqueue(&sender, udp_packet(7), &budget).is_ok());
+        for _ in 0..BURST_QUEUE {
+            assert!(enqueue(&sender, udp_packet(1), &budget).is_ok());
+        }
+        assert_eq!(receiver.len(), BURST_QUEUE);
+        assert_eq!(
+            budget.available_permits(),
+            BURST_BYTES - (BURST_QUEUE - QUEUE_SIZE) * 1024
+        );
+        assert_eq!(receiver.try_recv().unwrap().0.payload.len(), 7);
+        drop(receiver);
+        assert_eq!(budget.available_permits(), BURST_BYTES);
+    }
 
     #[test]
     fn port_filters_change_only_when_the_top_level_device_is_rebuilt() {

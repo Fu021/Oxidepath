@@ -148,6 +148,35 @@ type IncomingSyn = (SocketAddr, SocketAddr, TcpSeqNumber);
 type SharedNotify = Arc<Notify>;
 type SharedControl = Arc<SpinMutex<TcpSocketControl>>;
 
+/// Window and reader bridge capacities for a newly accepted connection.
+#[derive(Clone, Copy)]
+pub(super) struct ReceiveBuffers {
+    pub(super) window: u32,
+    pub(super) bridge_limit: u32,
+    pub(super) large_window: u32,
+    pub(super) large_slots: usize,
+}
+
+impl ReceiveBuffers {
+    pub(super) fn fixed(window: u32) -> Self {
+        Self {
+            window,
+            bridge_limit: u32::MAX,
+            large_window: 0,
+            large_slots: 0,
+        }
+    }
+
+    fn capacities(self, open: usize) -> (u32, u32) {
+        let window = if open < self.large_slots {
+            self.large_window.max(self.window)
+        } else {
+            self.window
+        };
+        (window, window.min(self.bridge_limit))
+    }
+}
+
 struct TcpListenerRunner;
 
 impl TcpListenerRunner {
@@ -159,7 +188,7 @@ impl TcpListenerRunner {
         iface_ingress_tx_avail: Arc<AtomicBool>,
         tcp_rx: Receiver<AnyIpPktFrame>,
         stream_tx: UnboundedSender<TcpStream>,
-        tcp_recv_buffer_size: u32,
+        receive: ReceiveBuffers,
         tcp_send_buffer_size: u32,
     ) -> Runner {
         Runner::new(async move {
@@ -167,7 +196,7 @@ impl TcpListenerRunner {
             let (socket_tx, socket_rx) = unbounded_channel();
             let res = tokio::select! {
                 v = Self::handle_packet(notify.clone(), iface_ingress_tx, iface_ingress_tx_avail.clone(), tcp_rx, socket_tx) => v,
-                v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, socket_rx, stream_tx, tcp_recv_buffer_size, tcp_send_buffer_size) => v,
+                v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, socket_rx, stream_tx, receive, tcp_send_buffer_size) => v,
             };
             res?;
             trace!("VirtDevice::poll thread exited");
@@ -247,7 +276,7 @@ impl TcpListenerRunner {
         iface_ingress_tx_avail: Arc<AtomicBool>,
         mut socket_rx: UnboundedReceiver<IncomingSyn>,
         stream_tx: UnboundedSender<TcpStream>,
-        tcp_recv_buffer_size: u32,
+        receive: ReceiveBuffers,
         tcp_send_buffer_size: u32,
     ) -> std::io::Result<()> {
         let mut sockets: HashMap<(SocketAddr, SocketAddr), Connection> = HashMap::new();
@@ -271,8 +300,11 @@ impl TcpListenerRunner {
                     sockets.remove(&key);
                 }
 
+                // Only the first few live sockets can use a larger window.
+                // Account for sockets still draining data or waiting for FIN.
+                let (window, bridge) = receive.capacities(sockets.len());
                 let mut socket = TcpSocket::new(
-                    TcpSocketBuffer::new(vec![0u8; tcp_recv_buffer_size as usize]),
+                    TcpSocketBuffer::new(vec![0u8; window as usize]),
                     TcpSocketBuffer::new(vec![0u8; tcp_send_buffer_size as usize]),
                 );
                 socket.set_keep_alive(Some(Duration::from_secs(28)));
@@ -289,7 +321,7 @@ impl TcpListenerRunner {
                 trace!("created TCP connection for {} <-> {}", src_addr, dst_addr);
 
                 let control = Arc::new(SpinMutex::new(TcpSocketControl::new(
-                    tcp_recv_buffer_size,
+                    bridge,
                     tcp_send_buffer_size,
                 )));
 
@@ -512,7 +544,7 @@ impl TcpListener {
         tcp_rx: Receiver<AnyIpPktFrame>,
         stack_tx: Sender<AnyIpPktFrame>,
         mtu: usize,
-        tcp_recv_buffer_size: u32,
+        receive: ReceiveBuffers,
         tcp_send_buffer_size: u32,
     ) -> std::io::Result<(Runner, Self)> {
         let (mut device, iface_ingress_tx, iface_ingress_tx_avail) =
@@ -528,7 +560,7 @@ impl TcpListener {
             iface_ingress_tx_avail,
             tcp_rx,
             stream_tx,
-            tcp_recv_buffer_size,
+            receive,
             tcp_send_buffer_size,
         );
 

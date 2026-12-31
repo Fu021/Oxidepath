@@ -222,7 +222,7 @@ pub(super) fn open(config: &Config, name: &str, mtu: u16) -> io::Result<AsyncDev
             .description("Oxidepath")
             .device_guid(identifier)
             .wintun_file(library.path.clone())
-            .ring_capacity(0x80_0000)
+            .ring_capacity(0x40_0000)
             .build_async();
         match result {
             Err(error)

@@ -13,7 +13,7 @@ use std::{
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use tokio::{
     net::UdpSocket,
-    sync::{Mutex, Semaphore, mpsc, watch},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::JoinSet,
     time::{Instant, sleep_until, timeout_at},
 };
@@ -52,6 +52,28 @@ const REPLY_BATCH: usize = 16;
 pub(super) struct Packet {
     pub target: Target,
     pub payload: Vec<u8>,
+}
+
+/// TUN may borrow buffer space from a shared budget during bursts. Return
+/// that space as soon as the session takes the packet off the queue.
+pub(super) enum PacketQueue {
+    Plain(mpsc::Receiver<Packet>),
+    Tun(mpsc::Receiver<(Packet, Option<OwnedSemaphorePermit>)>),
+}
+
+impl From<mpsc::Receiver<Packet>> for PacketQueue {
+    fn from(receiver: mpsc::Receiver<Packet>) -> Self {
+        Self::Plain(receiver)
+    }
+}
+
+impl PacketQueue {
+    pub(super) async fn recv(&mut self) -> Option<Packet> {
+        match self {
+            Self::Plain(receiver) => receiver.recv().await,
+            Self::Tun(receiver) => receiver.recv().await.map(|(packet, _)| packet),
+        }
+    }
 }
 
 pub(super) trait DatagramReply {
@@ -610,7 +632,13 @@ impl Relay {
                 };
                 let shortcut = Some(ShortcutOwner(shortcut));
                 Box::pin(serve_session(
-                    receiver, reply, &snapshot, &inbound, &manager, context, shortcut,
+                    receiver.into(),
+                    reply,
+                    &snapshot,
+                    &inbound,
+                    &manager,
+                    context,
+                    shortcut,
                 ))
                 .await;
             }
@@ -752,7 +780,7 @@ async fn cancelled(guard: &mut Option<Guard>) {
 async fn sniff_initial(
     mut probe: UdpProbe<'_>,
     first: &Packet,
-    receiver: &mut mpsc::Receiver<Packet>,
+    receiver: &mut PacketQueue,
     pending: &mut VecDeque<Packet>,
     config: &Config,
 ) -> Option<Detected> {
@@ -789,7 +817,7 @@ async fn associate<Value>(
 }
 
 pub(super) fn run_session<'a>(
-    receiver: mpsc::Receiver<Packet>,
+    receiver: impl Into<PacketQueue>,
     reply: impl DatagramReply + Send + 'a,
     snapshot: &'a Snapshot,
     inbound: &'a Peer,
@@ -798,12 +826,18 @@ pub(super) fn run_session<'a>(
 ) -> BoxFuture<'a, ()> {
     let reply = Box::new(reply);
     Box::pin(serve_session(
-        receiver, reply, snapshot, inbound, manager, context, None,
+        receiver.into(),
+        reply,
+        snapshot,
+        inbound,
+        manager,
+        context,
+        None,
     ))
 }
 
 async fn serve_session(
-    mut receiver: mpsc::Receiver<Packet>,
+    mut receiver: PacketQueue,
     mut reply: Box<dyn ReplySink + '_>,
     snapshot: &Snapshot,
     inbound: &Peer,
@@ -1059,6 +1093,18 @@ async fn serve_session(
                     let Some(opened) = associate(Instant::now() + ASSOCIATE_TIMEOUT, &label, open).await else {
                         break;
                     };
+                    #[cfg(windows)]
+                    if matches!(receiver, PacketQueue::Tun(_))
+                        && let Socks5Relay::Socket(path) = &opened.datagrams
+                    {
+                        // Windows has a small default UDP receive queue. A TUN
+                        // burst can return many replies before the next poll.
+                        let socket = socket2::SockRef::from(path.socket());
+                        let bytes = 4 << 20;
+                        if socket.recv_buffer_size().is_ok_and(|size| size < bytes) {
+                            let _ = socket.set_recv_buffer_size(bytes);
+                        }
+                    }
                     association = Some(opened);
                     proxy_buffer = vec![0; MAX_PACKET];
                     // 固定版在拨号完成后开始计算空闲期限。
