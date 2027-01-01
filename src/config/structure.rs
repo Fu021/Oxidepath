@@ -305,8 +305,13 @@ impl Decoder {
             }
             Kind::Map(element) => {
                 if let Value::Object(entries) = value {
-                    for (key, item) in entries.iter_mut().filter(|(_, item)| !item.is_null()) {
-                        self.convert(item, *element, &format!("{path}[{key}]"), errors);
+                    for (key, item) in entries {
+                        if item.is_null() {
+                            // decodeMapFromMap 也会检查 map[string]any。保留固定版的报错拼写。
+                            errors.push(format!("filed {path}[{key}] invalid"));
+                        } else if !matches!(element, Kind::Other) {
+                            self.convert(item, *element, &format!("{path}[{key}]"), errors);
+                        }
                     }
                 }
                 return;
@@ -463,6 +468,24 @@ fn go_format_e(number: f64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn provider_payload_checks_the_outer_mapping_before_filtering() {
+        let mut value = json!({"type":"inline", "filter":"^kept$", "payload":[
+            {"name":"kept", "extra":[null, {"v":null}]},
+            {"name":"skipped", "udp":null}
+        ]});
+        assert_eq!(
+            proxy_provider(&mut value).unwrap_err(),
+            "filed payload[1][udp] invalid"
+        );
+        let mut value = json!({"type":"inline", "payload":[
+            {"name":"kept", "extra":[null, {"v":null}], "more":{"k":null}}
+        ]});
+        let before = value.clone();
+        proxy_provider(&mut value).unwrap();
+        assert_eq!(value, before);
+    }
 
     #[test]
     fn keys_and_values_follow_reference_decoder() {

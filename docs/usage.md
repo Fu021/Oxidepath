@@ -2152,6 +2152,8 @@ rules:
 
 `nodes.yaml` 放在配置目录中，包含 `proxies` 列表，节点格式与主配置的 `proxies` 相同。将 `type` 改为 `http` 并提供 `url`，可从 HTTP(S) 地址下载订阅。通过 `proxy` 指定节点或代理组，`DIRECT` 表示直连；不指定时按当前模式和规则选路。`path` 指定本地缓存，`interval` 指定刷新秒数。`type: inline` 则在 `payload` 中直接填写节点。
 
+订阅的 `payload` 中，每个节点直接列出的字段都要有值。不需要的字段应省略，例如删去 `udp: null`。这个检查先于 `filter` 执行，也适用于文件和 HTTP 订阅的备用节点。
+
 文件和 HTTP(S) 订阅也可使用逐行节点链接，支持明文和整份标准 Base64 编码。开发版支持 SOCKS、HTTP(S)、Shadowsocks、ShadowsocksR、AnyTLS、Trojan、Hysteria v1、Hysteria2、VLESS、VMess、TUIC v4/v5 和 Mieru（`mierus://`）链接。节点按链接片段命名，同名链接会加 `-01`、`-02` 等后缀，后缀已被占用时继续编号。`mierus://` 链接按成对的 `port` 与 `protocol` 查询参数展开为多个节点（支持端口范围），默认名称按 `#片段`、`profile`、服务器地址的优先级拼成 `<基名>:<端口>/<协议>`，支持 `multiplexing`、`handshake-mode` 与 `traffic-pattern`。其他协议仍可使用 YAML 配置已支持的出站。
 
 链接按 Go `net/url` 的规则解析，解析失败的行被跳过。`ss://` 链接的用户信息建议使用无填充的 URL 安全 Base64（SIP002）。与固定版相同，长度不是 4 的倍数且含 `+` 或 `/` 的无填充标准 Base64 会截掉密码末尾的字节，带填充且含 `-` 或 `_` 的编码也会截断密码，节点因此无法连接或整份订阅加载失败。整段编码的旧式 `ss://` 链接接受标准和 URL 安全两种字母表，可带填充。

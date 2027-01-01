@@ -144,7 +144,8 @@ class Generator:
                 if depth_count == 0:
                     break
             element = self.kind(expression[end + 1:], package, imports, depth + 1)
-            return "Other" if element == "Other" else f"Map(&{element})"
+            # map[string]any 也要求外层为映射，每个值都要通过映射解码器的空值检查。
+            return f"Map(&{element})"
         if expression.startswith(("[", "func", "chan", "interface", "any", "struct")):
             return "Other"
         if expression == "bool":

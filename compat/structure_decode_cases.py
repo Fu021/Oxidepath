@@ -140,6 +140,46 @@ def check_cases():
     cases["listener-name-null"] = listener("socks", name=None)
     for label, opts in (("empty", {}), ("both", {"mode": "http", "host": "a.test"}), ("upper", {"MODE": "http", "HOST": "a"})):
         cases[f"listener-snell-obfs-{label}"] = listener("snell", psk="k", **{"obfs-opts": opts})
+    cases.update(mapping_cases())
+    return cases
+
+
+def mapping_cases():
+    """比较有类型的映射、节点的任意选项和订阅内回退节点的解码边界。"""
+    cases = {}
+    base = SOCKS | {"port": 1080}
+    for label, value in (
+        ("null", None), ("empty", ""), ("true", True), ("zero", 0),
+        ("list", [None]), ("object", {"nested": None}),
+    ):
+        for vehicle, extra in (
+            ("inline", {}), ("file", {"path": "nodes.yaml"}),
+            ("http", {"url": "http://127.0.0.1:1/nodes"}),
+        ):
+            fields = {"type": vehicle, **extra, "payload": [base | {"extra": value}]}
+            cases[f"payload-{vehicle}-value-{label}"] = {"proxy-providers": {"p": fields}}
+    for label, value in (
+        ("node", None), ("scalar", "node"), ("list", []), ("empty", {}),
+        ("udp", {"udp": None}), ("port", {"port": None}), ("name", {"name": None}),
+        ("type", {"type": None}), ("nested", {"extra": {"nested": None}}),
+    ):
+        item = base | {"name": "extra"} | value if isinstance(value, dict) and value else value
+        for filtered in (False, True):
+            fields = {"type": "inline", "payload": [base, item]}
+            if filtered:
+                fields["filter"] = "^s$"
+            cases[f"payload-{'filtered' if filtered else 'two'}-{label}"] = {"proxy-providers": {"p": fields}}
+    for label, value in (
+        ("null", None), ("string", "text"), ("bool", False), ("list", []), ("empty", {}),
+        ("child-null", {"extra": None}), ("nested-null", {"extra": {"a": None}}),
+        ("nested-list", {"extra": [None]}), ("value", {"extra": 1}),
+    ):
+        cases[f"map-plugin-{label}"] = node("ss", cipher="none", password="sample", **{"plugin-opts": value})
+        cases[f"map-obfs-{label}"] = node("snell", psk="sample", **{"obfs-opts": value})
+        cases[f"map-header-{label}"] = node("http", headers=value)
+        cases[f"map-provider-{label}"] = {
+            "proxy-providers": {"p": {"type": "inline", "payload": [base], "header": value}},
+        }
     return cases
 
 
