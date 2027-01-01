@@ -37,6 +37,9 @@ SCRIPT_DEADLINE = 1500
 # 依次认领耗时不低于该值的用例组，长的先跑，避免收尾时只剩一个进程在忙。
 THRESHOLDS = (60, 30, 15, 5, 0)
 DEFAULT_DURATION = 10
+# HTTP/3 夹具自身已并发运行多个连接，观察窗口只有 80 和 120 ms。
+# 不与同分片的其他进程争用 CPU，仍校验全部流及其关闭状态。
+SERIAL_SCRIPTS = {SCRIPT + "http3_probe_cases"}
 
 
 def scripts():
@@ -270,6 +273,22 @@ def baseline(golden, phase):
     return candidate_baseline(golden) if phase.startswith("candidate") else golden
 
 
+def first_pass(session, phases, wanted, durations, jobs, directory):
+    """同一分片内先完成并行组，再运行对调度延迟敏感的独立脚本。"""
+    serial = wanted & SERIAL_SCRIPTS
+    other = wanted - serial
+    if not serial or not other or jobs == 1:
+        return pool(session, phases, wanted, durations, jobs if other else 1, directory)
+    records = pool(session, phases, other, durations, jobs, directory)
+    separate = directory / "serial"
+    observed = pool(session, ["candidate"], serial, durations, 1, separate)
+    records["candidate"].update(observed["candidate"])
+    # 首轮日志仍在同一目录，异常时保留完整的首次差异及重跑记录。
+    for log in separate.glob("*.log"):
+        log.rename(directory / log.name)
+    return records
+
+
 def differences(entry, golden):
     if "error" in entry:
         return [entry["error"]]
@@ -307,7 +326,7 @@ def record(args):
         prepare_peers(wanted, complete=shard == 1 and not args.only)
         print(f"Recording {len(wanted)} of {len(keys)} groups with {args.jobs} workers", flush=True)
         logs = temporary / "first"
-        records = pool(session, phases, wanted, durations, args.jobs, logs)
+        records = first_pass(session, phases, wanted, durations, args.jobs, logs)
         # 并发时的负载可能打乱对时间敏感的用例，与基线不符的组等其他进程结束后单独重跑一次。
         repeated = {}
         for phase in phases:

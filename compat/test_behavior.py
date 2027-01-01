@@ -14,6 +14,34 @@ from observations import DEVIATIONS, candidate_baseline, same_value
 
 
 class RepeatTests(unittest.TestCase):
+    def test_timing_sensitive_script_runs_once_after_other_workers(self):
+        script = "script:http3_probe_cases"
+        phases = ["candidate", "reference-1", "reference-2"]
+        calls = []
+
+        def pool(session, selected, wanted, durations, jobs, directory):
+            calls.append((selected, wanted, jobs))
+            directory.mkdir()
+            if script in wanted:
+                (directory / f"candidate@{script}.log").write_text("first assertion")
+            return {phase: {key: {"results": {}} for key in wanted} for phase in selected}
+
+        with TemporaryDirectory() as temp, patch.object(behavior, "pool", pool):
+            logs = Path(temp) / "first"
+            results = behavior.first_pass(None, phases, {"regular", script}, {}, 4, logs)
+            self.assertEqual((logs / f"candidate@{script}.log").read_text(), "first assertion")
+        self.assertEqual(calls, [(phases, {"regular"}, 4), (["candidate"], {script}, 1)])
+        self.assertEqual(set(results["candidate"]), {"regular", script})
+        for phase in phases[1:]:
+            self.assertEqual(set(results[phase]), {"regular"})
+
+    def test_single_worker_and_single_group_need_no_extra_pool(self):
+        script = "script:http3_probe_cases"
+        for keys, jobs, expected in (({script}, 4, 1), ({script, "regular"}, 1, 1), ({"regular"}, 4, 4)):
+            with self.subTest(keys=keys), patch.object(behavior, "pool") as pool:
+                behavior.first_pass(None, ["candidate"], keys, {}, jobs, Path("first"))
+                pool.assert_called_once_with(None, ["candidate"], keys, {}, expected, Path("first"))
+
     def test_boolean_is_not_a_number_even_in_nested_results(self):
         golden = {"state": [{"enabled": True}, {"enabled": False}]}
         first = {"results": {"state": [{"enabled": 1}, {"enabled": False}]}}
