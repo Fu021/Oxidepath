@@ -1,0 +1,160 @@
+--- a/vendor/netstack-smoltcp/src/tcp.rs
++++ b/vendor/netstack-smoltcp/src/tcp.rs
+@@ -6 +6 @@
+-        atomic::{AtomicBool, Ordering},
++        atomic::{AtomicBool, AtomicUsize, Ordering},
+@@ -12 +12 @@
+-use futures::Stream;
++use futures::{stream::FuturesUnordered, Stream, StreamExt};
+@@ -210,0 +211,18 @@
++struct Ingress {
++    notify: SharedNotify,
++    frames: UnboundedSender<AnyIpPktFrame>,
++    pending: Arc<AtomicBool>,
++    accepts: UnboundedSender<IncomingSyn>,
++}
++
++impl Ingress {
++    fn send(&self, frame: AnyIpPktFrame) -> std::io::Result<()> {
++        self.frames
++            .send(frame)
++            .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
++        self.pending.store(true, Ordering::Release);
++        self.notify.notify_one();
++        Ok(())
++    }
++}
++
+@@ -214,24 +231,0 @@
+-    #[allow(clippy::too_many_arguments)]
+-    fn create(
+-        device: VirtualDevice,
+-        iface: Interface,
+-        iface_ingress_tx: UnboundedSender<Vec<u8>>,
+-        iface_ingress_tx_avail: Arc<AtomicBool>,
+-        tcp_rx: Receiver<AnyIpPktFrame>,
+-        stream_tx: UnboundedSender<TcpStream>,
+-        receive: ReceiveBuffers,
+-        tcp_send_buffer_size: u32,
+-    ) -> Runner {
+-        Runner::new(async move {
+-            let notify = Arc::new(Notify::new());
+-            let (socket_tx, socket_rx) = unbounded_channel();
+-            let res = tokio::select! {
+-                v = Self::handle_packet(notify.clone(), iface_ingress_tx, iface_ingress_tx_avail.clone(), tcp_rx, socket_tx) => v,
+-                v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, socket_rx, stream_tx, receive, tcp_send_buffer_size) => v,
+-            };
+-            res?;
+-            trace!("VirtDevice::poll thread exited");
+-            Ok(())
+-        })
+-    }
+-
+@@ -239,3 +233 @@
+-        notify: SharedNotify,
+-        iface_ingress_tx: UnboundedSender<Vec<u8>>,
+-        iface_ingress_tx_avail: Arc<AtomicBool>,
++        inputs: Vec<Ingress>,
+@@ -243 +234,0 @@
+-        socket_tx: UnboundedSender<IncomingSyn>,
+@@ -244,0 +236,2 @@
++        use std::hash::{BuildHasher, RandomState};
++        let hash = RandomState::new();
+@@ -256,5 +249 @@
+-                iface_ingress_tx
+-                    .send(frame)
+-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
+-                iface_ingress_tx_avail.store(true, Ordering::Release);
+-                notify.notify_one();
++                inputs[0].send(frame)?;
+@@ -276,0 +266,7 @@
++            let index = if inputs.len() == 1 {
++                0
++            } else {
++                hash.hash_one((src_ip, packet.src_port(), dst_ip, packet.dst_port())) as usize
++                    % inputs.len()
++            };
++            let input = &inputs[index];
+@@ -284 +280 @@
+-                while iface_ingress_tx_avail.load(Ordering::Acquire) {
++                while input.pending.load(Ordering::Acquire) {
+@@ -287 +283,2 @@
+-                socket_tx
++                input
++                    .accepts
+@@ -293,5 +290 @@
+-            iface_ingress_tx
+-                .send(frame)
+-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
+-            iface_ingress_tx_avail.store(true, Ordering::Release);
+-            notify.notify_one();
++            input.send(frame)?;
+@@ -308,0 +302 @@
++        count: Arc<AtomicUsize>,
+@@ -331,0 +326 @@
++                    count.fetch_sub(1, Ordering::Relaxed);
+@@ -336 +331 @@
+-                let (window, bridge) = receive.capacities(sockets.len());
++                let (window, bridge) = receive.capacities(count.load(Ordering::Relaxed));
+@@ -366,0 +362 @@
++                count.fetch_add(1, Ordering::Relaxed);
+@@ -545,0 +542 @@
++                count.fetch_sub(1, Ordering::Relaxed);
+@@ -561,0 +559,2 @@
++            } else if sockets.is_empty() {
++                notify.notified().await;
+@@ -595,4 +593,0 @@
+-        let (mut device, iface_ingress_tx, iface_ingress_tx_avail) =
+-            VirtualDevice::new(stack_tx, mtu);
+-        let iface = Self::create_interface(&mut device)?;
+-
+@@ -600,11 +595,38 @@
+-
+-        let runner = TcpListenerRunner::create(
+-            device,
+-            iface,
+-            iface_ingress_tx,
+-            iface_ingress_tx_avail,
+-            tcp_rx,
+-            stream_tx,
+-            receive,
+-            tcp_send_buffer_size,
+-        );
++        let count = Arc::new(AtomicUsize::new(0));
++        let groups = match std::env::var("OXIDEPATH_TEST_RING").as_deref() {
++            Ok("groups4") => 4,
++            Ok("groups16") => 16,
++            Ok("groups32") => 32,
++            _ => 1,
++        };
++        let mut inputs = Vec::with_capacity(groups);
++        let mut runners = FuturesUnordered::new();
++        for _ in 0..groups {
++            let (mut device, frames, pending) = VirtualDevice::new(stack_tx.clone(), mtu);
++            let iface = Self::create_interface(&mut device)?;
++            let notify = Arc::new(Notify::new());
++            let (accepts, socket_rx) = unbounded_channel();
++            runners.push(TcpListenerRunner::handle_socket(
++                notify.clone(),
++                device,
++                iface,
++                pending.clone(),
++                socket_rx,
++                count.clone(),
++                stream_tx.clone(),
++                receive,
++                tcp_send_buffer_size,
++            ));
++            inputs.push(Ingress {
++                notify,
++                frames,
++                pending,
++                accepts,
++            });
++        }
++        let runner = Runner::new(async move {
++            tokio::select! {
++                v = TcpListenerRunner::handle_packet(inputs,tcp_rx) => v,
++                v = runners.select_next_some() => v,
++            }
++        });

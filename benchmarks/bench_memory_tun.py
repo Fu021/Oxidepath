@@ -6,6 +6,7 @@
 """
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -97,8 +98,9 @@ def reuse_connections(clients, pid, samples, transfer=checked_download):
         }
 
 
-def measure(binary, stack, port, extra, *, reuse=False, uploading=False):
-    samples = {}
+@contextmanager
+def proxy(binary, stack, port, extra):
+    """在当前独立网络命名空间内启动代理，路由安装成功后返回进程号。"""
     with tempfile.TemporaryDirectory() as directory:
         config = Path(directory) / "config.yaml"
         config.write_text(json.dumps({
@@ -114,30 +116,51 @@ def measure(binary, stack, port, extra, *, reuse=False, uploading=False):
             route = ["ip", "route", "add", "203.0.113.0/24", "dev", DEVICE]
             deadline = time.monotonic() + 10
             while subprocess.run(route, capture_output=True).returncode:
-                assert time.monotonic() < deadline, (Path(directory) / "proxy.log").read_text()
+                if process.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError(f"failed to install route for {DEVICE} (exit={process.returncode})")
                 time.sleep(0.2)
-            time.sleep(3)
-            samples["idle"] = memory(process.pid)
-            clients = [
-                socket.create_connection((f"203.0.113.{index % 250 + 1}", 80), timeout=30) for index in range(CONNECTIONS)
-            ]
-            time.sleep(3)
-            samples["connected"] = memory(process.pid)
-            direction, transfer = ("upload", upload) if uploading else ("download", download)
-            for size in (20_000, 1_000_000):
-                samples[f"{direction}-peak-{size}"] = transfer_all(clients, size, process.pid, transfer, batch=50)
-                time.sleep(1)
-                samples[f"{direction}ed-{size}"] = memory(process.pid)
-            if reuse:
-                reuse_connections(clients, process.pid, samples, upload if uploading else checked_download)
-            for client in clients:
-                client.close()
-            time.sleep(28)
-            samples["disconnected"] = memory(process.pid)
+            yield process.pid
         finally:
             process.terminate()
-            process.wait(20)
+            try:
+                process.wait(20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise
+
+
+def measure(binary, stack, port, extra, *, reuse=False, uploading=False):
+    samples = {}
+    with proxy(binary, stack, port, extra) as pid:
+        time.sleep(3)
+        samples["idle"] = memory(pid)
+        clients = [
+            socket.create_connection((f"203.0.113.{index % 250 + 1}", 80), timeout=30) for index in range(CONNECTIONS)
+        ]
+        time.sleep(3)
+        samples["connected"] = memory(pid)
+        direction, transfer = ("upload", upload) if uploading else ("download", download)
+        for size in (20_000, 1_000_000):
+            samples[f"{direction}-peak-{size}"] = transfer_all(clients, size, pid, transfer, batch=50)
+            time.sleep(1)
+            samples[f"{direction}ed-{size}"] = memory(pid)
+        if reuse:
+            reuse_connections(clients, pid, samples, upload if uploading else checked_download)
+        for client in clients:
+            client.close()
+        time.sleep(28)
+        samples["disconnected"] = memory(pid)
     return samples
+
+
+def start_origin():
+    _, limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(limit, 20_000), limit))
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    listener = socket.create_server((LOOPBACK, 0), backlog=2048)
+    Thread(target=accept, args=(listener,), daemon=True).start()
+    return listener
 
 
 def main():
@@ -163,11 +186,7 @@ def main():
             if args.upload:
                 command.append("--upload")
             raise SystemExit(subprocess.call([*command, f"mihomo={reference}", f"meow={args.meow.resolve(strict=True)}", *args.binaries]))
-    _, limit = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (min(limit, 20_000), limit))
-    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
-    listener = socket.create_server((LOOPBACK, 0), backlog=2048)
-    Thread(target=accept, args=(listener,), daemon=True).start()
+    listener = start_origin()
     report = {}
     for stack in ("system", "gvisor"):
         for name, path in (binary.split("=", 1) for binary in args.binaries):

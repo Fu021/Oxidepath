@@ -102,6 +102,17 @@ python3 benchmarks/bench_memory_tun.py --meow <meow 路径> \
 
 给 `bench_memory_tun.py` 加 `--upload` 可单独测客户端经 TUN 上传。每次写入后都由回环 SOCKS5 服务核对长度与内容，收到确认才算完成。与 `--reuse` 同用时，静置后的三轮也上传，覆盖从空闲状态恢复读取的路径。初次传输的采样键为 `upload-peak-*`、`uploaded-*`，续传的采样键与下载相同。两个方向分别运行并保留结果。
 
+[`bench_tun_tcp.py`](../benchmarks/bench_tun_tcp.py) 用同样的独立网络命名空间和回环 SOCKS5 服务，测量已有连接对新连接的影响。按项目队列独占执行第一条命令。
+
+```sh
+python3 benchmarks/bench_tun_tcp.py --meow <meow 路径> \
+    main=<基线路径> candidate=<候选路径> --held 0 128 512 \
+    --stacks gvisor --flows 1 8 --mib 128 --rounds 3 --settle-seconds 28 > tun-tcp.jsonl
+python3 benchmarks/bench_tun_tcp.py --summarize tun-tcp.jsonl
+```
+
+每条保持的连接先双向传输各 256 KiB 再静置 3 秒。零保持连接时用两条短连接分别预热收发。每轮新建一条或八条 TCP 连接，合计下载 128 MiB，再另建连接合计上传 128 MiB。计时包括建连、内容检查与上传回执。结束前让每条保持的连接再收发一次。汇总校验样本数、有效字节、速率与恢复数。输出依次为栈、程序、保持连接数、RSS（空闲、预热后、传输期间进程历史峰值、断开后）、吞吐中位数（Mbit/s）和代理进程 CPU 用时中位数（秒/GiB）。后两列按每种并发数先下载再上传。设 `--settle-seconds 0` 时省略断开后的内存采样。
+
 `--suite full` 只复测完整配置。按参与对比的程序数决定轮数，每轮把排在首位的程序移到末尾，让每个程序在每种顺序下各启动一次。每次都建立 1,000 条连接，每条下载 2,000,000 字节，全部关闭 28 秒后测一次，再连续重载十次。阶段切换时额外读取 `/proc/<pid>/smaps`，记录主程序可执行段的常驻量和对齐情况。传输期间仍只读内存汇总，避免扫描所有映射影响峰值采样。
 
 要观察长期重载，在 `--suite full` 下追加 `--reload-count 100 --reload-settle-seconds 90`。每次重载完成后等 3 秒，在第 1 次、此后每 10 次和最后一次采样。全部完成后额外静置 90 秒再读一次。长测同时记录文件描述符数和线程数，可识别随重载持续增长的资源。默认仍重载 10 次。
