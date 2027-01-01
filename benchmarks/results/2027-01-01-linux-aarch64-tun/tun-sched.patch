@@ -1,0 +1,96 @@
+--- a/vendor/netstack-smoltcp/src/tcp.rs
++++ b/vendor/netstack-smoltcp/src/tcp.rs
+@@ -215,0 +216 @@
++    batch: bool,
+@@ -226,0 +228,3 @@
++        if self.batch && self.pending.load(Ordering::Acquire) {
++            return Ok(());
++        }
+@@ -270,3 +274,6 @@
+-            let index = hash.hash_one((src_ip, packet.src_port(), dst_ip, packet.dst_port()))
+-                as usize
+-                % TCP_GROUPS;
++            let index = if inputs.len() == 1 {
++                0
++            } else {
++                hash.hash_one((src_ip, packet.src_port(), dst_ip, packet.dst_port())) as usize
++                    % inputs.len()
++            };
+@@ -303,0 +311 @@
++        bursts: usize,
+@@ -310,0 +319 @@
++        let mut remaining = bursts;
+@@ -391,0 +401 @@
++            let mut sent = false;
+@@ -507 +517,4 @@
+-                        Ok(..) => wake_sender = true,
++                        Ok(..) => {
++                            sent = true;
++                            wake_sender = true;
++                        }
+@@ -549,0 +563,11 @@
++            if sent
++                && remaining != 0
++                && matches!(
++                    iface.poll_delay(before_poll, &socket_set),
++                    Some(Duration::ZERO)
++                )
++            {
++                remaining -= 1;
++                continue;
++            }
++            remaining = bursts;
+@@ -591,3 +615,15 @@
+-        let mut inputs = Vec::with_capacity(TCP_GROUPS);
+-        let mut runners = FuturesUnordered::new();
+-        for _ in 0..TCP_GROUPS {
++        let mode = std::env::var("OXIDEPATH_TEST_RING").unwrap_or_default();
++        let limit = match mode.as_str() {
++            "direct" | "single" => 1,
++            "four" => 4,
++            _ => TCP_GROUPS,
++        };
++        let batch = matches!(mode.as_str(), "batch" | "eager" | "double" | "firstbatch");
++        let bursts = match mode.as_str() {
++            "double" | "again" => 1,
++            "eager" => 4,
++            _ => 0,
++        };
++        let mut inputs = Vec::with_capacity(limit);
++        let mut tasks = Vec::with_capacity(limit);
++        for _ in 0..limit {
+@@ -598 +634 @@
+-            runners.push(TcpListenerRunner::handle_socket(
++            tasks.push(TcpListenerRunner::handle_socket(
+@@ -604,0 +641 @@
++                bursts,
+@@ -609,0 +647 @@
++                batch,
+@@ -617,3 +655,22 @@
+-            tokio::select! {
+-                v = TcpListenerRunner::handle_packet(inputs, tcp_rx) => v,
+-                v = runners.select_next_some() => v,
++            if mode == "direct" {
++                tokio::select! {
++                    v = TcpListenerRunner::handle_packet(inputs,tcp_rx) => v,
++                    v = tasks.pop().unwrap() => v,
++                }
++            } else {
++                let mut runners = FuturesUnordered::new();
++                for task in tasks {
++                    runners.push(task);
++                }
++                if matches!(mode.as_str(), "first" | "firstbatch" | "double" | "eager") {
++                    tokio::select! {
++                        biased;
++                        v = TcpListenerRunner::handle_packet(inputs,tcp_rx) => v,
++                        v = runners.select_next_some() => v,
++                    }
++                } else {
++                    tokio::select! {
++                        v = TcpListenerRunner::handle_packet(inputs, tcp_rx) => v,
++                        v = runners.select_next_some() => v,
++                    }
++                }
+@@ -622 +678,0 @@
+-
