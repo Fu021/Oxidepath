@@ -738,3 +738,98 @@ fn short_read_initializes_only_the_bytes_dequeued() {
     assert_eq!(buf.filled(), b"ping");
     assert_eq!(buf.initialized().len(), 4);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn many_destinations_share_the_limits_but_wake_independently() {
+    use std::future::poll_fn;
+    use tokio::sync::mpsc::channel;
+
+    // Keep the same client tuple and destination port. The only difference
+    // between connections is the destination IP.
+    let (tx, packets) = channel(64);
+    let (output, mut frames) = channel(256);
+    let receive = ReceiveBuffers {
+        window: 16,
+        bridge_limit: 16,
+        tiers: [(1, 64), (8, 32)],
+        burst_bridge_limit: 64,
+    };
+    let (runner, mut listener) = TcpListener::new(packets, output, 1500, receive, 64).unwrap();
+    let task = tokio::spawn(runner);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut connections = Vec::new();
+        for ip in 1..=48 {
+            let dest = Target(ip, 4321);
+            tx.send(dest.segment(0, None, false, b"")).await.unwrap();
+            let (stream, _, remote) = listener.next().await.unwrap();
+            assert_eq!(remote, SocketAddr::from(([198, 18, 0, ip], 4321)));
+            assert_eq!(
+                stream.control.lock().recv_buffer_size,
+                receive.capacities(connections.len()).1
+            );
+            let ack = dest.reply(&mut frames, 1, false).await.wrapping_add(1);
+            tx.send(dest.segment(1, Some(ack), false, b""))
+                .await
+                .unwrap();
+            connections.push((dest, ack, stream));
+        }
+        for (dest, ack, _) in &connections {
+            tx.send(dest.segment(1, Some(*ack), false, &[dest.0]))
+                .await
+                .unwrap();
+        }
+        for (dest, _, stream) in connections.iter_mut().rev() {
+            let mut byte = [0];
+            let mut read = ReadBuf::new(&mut byte);
+            poll_fn(|cx| Pin::new(&mut *stream).poll_read(cx, &mut read))
+                .await
+                .unwrap();
+            assert_eq!(read.filled(), &[dest.0]);
+        }
+
+        // No new input arrives to wake the stack after the writes.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        for (dest, _, stream) in &mut connections {
+            let sent = poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, &[dest.0]))
+                .await
+                .unwrap();
+            assert_eq!(sent, 1);
+        }
+        let mut seen = std::collections::HashSet::new();
+        while seen.len() < connections.len() {
+            let bytes = frames.recv().await.unwrap();
+            let ip = IpPacket::new_checked(bytes.as_slice()).unwrap();
+            let packet = TcpPacket::new_checked(ip.payload()).unwrap();
+            assert!(!packet.rst());
+            if !packet.payload().is_empty() {
+                assert_eq!(packet.payload().len(), 1);
+                let address = packet.payload()[0];
+                assert!((1..=48).contains(&address));
+                assert_eq!(ip.src_addr(), std::net::IpAddr::from([198, 18, 0, address]));
+                seen.insert(address);
+            }
+        }
+
+        // Once all streams close, even a different destination gets the
+        // first tier again. A leaked count cannot be hidden by a new group.
+        for (dest, ack, stream) in &mut connections {
+            let ack = ack.wrapping_add(1);
+            tx.send(dest.segment(2, Some(ack), true, b""))
+                .await
+                .unwrap();
+            dest.reply(&mut frames, 3, false).await;
+            dest.finish(&tx, &mut frames, stream, 3, ack).await;
+        }
+        tx.send(Target(49, 4321).segment(0, None, false, b""))
+            .await
+            .unwrap();
+        let (stream, _, _) = listener.next().await.unwrap();
+        assert_eq!(
+            stream.control.lock().recv_buffer_size,
+            receive.capacities(0).1
+        );
+    })
+    .await
+    .expect("not all connections resumed and closed");
+    task.abort();
+}

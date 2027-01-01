@@ -3,13 +3,13 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     task::{Context, Poll, Waker},
 };
 
-use futures::Stream;
+use futures::{stream::FuturesUnordered, Stream, StreamExt};
 use smoltcp::{
     iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet},
     phy::Device,
@@ -115,7 +115,7 @@ impl TcpSocketControl {
         }
     }
 
-    // Reuse the stack-wide idle deadline for both directions. Receiving
+    // Reuse the group idle deadline for both directions. Receiving
     // any data clears the mark even if the reader drains it before the
     // deadline. Unread bytes must survive shutdown and tuple reuse.
     fn check_idle_receive(
@@ -208,40 +208,37 @@ impl ReceiveBuffers {
     }
 }
 
+// smoltcp polls its socket set linearly. Keep independent sets in the
+// same task so a busy flow does not repeatedly scan all the idle ones.
+const TCP_GROUPS: usize = 16;
+
+struct Ingress {
+    notify: SharedNotify,
+    frames: UnboundedSender<AnyIpPktFrame>,
+    pending: Arc<AtomicBool>,
+    accepts: UnboundedSender<IncomingSyn>,
+}
+
+impl Ingress {
+    fn send(&self, frame: AnyIpPktFrame) -> std::io::Result<()> {
+        self.frames
+            .send(frame)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
+        self.pending.store(true, Ordering::Release);
+        self.notify.notify_one();
+        Ok(())
+    }
+}
+
 struct TcpListenerRunner;
 
 impl TcpListenerRunner {
-    #[allow(clippy::too_many_arguments)]
-    fn create(
-        device: VirtualDevice,
-        iface: Interface,
-        iface_ingress_tx: UnboundedSender<Vec<u8>>,
-        iface_ingress_tx_avail: Arc<AtomicBool>,
-        tcp_rx: Receiver<AnyIpPktFrame>,
-        stream_tx: UnboundedSender<TcpStream>,
-        receive: ReceiveBuffers,
-        tcp_send_buffer_size: u32,
-    ) -> Runner {
-        Runner::new(async move {
-            let notify = Arc::new(Notify::new());
-            let (socket_tx, socket_rx) = unbounded_channel();
-            let res = tokio::select! {
-                v = Self::handle_packet(notify.clone(), iface_ingress_tx, iface_ingress_tx_avail.clone(), tcp_rx, socket_tx) => v,
-                v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, socket_rx, stream_tx, receive, tcp_send_buffer_size) => v,
-            };
-            res?;
-            trace!("VirtDevice::poll thread exited");
-            Ok(())
-        })
-    }
-
     async fn handle_packet(
-        notify: SharedNotify,
-        iface_ingress_tx: UnboundedSender<Vec<u8>>,
-        iface_ingress_tx_avail: Arc<AtomicBool>,
+        inputs: Vec<Ingress>,
         mut tcp_rx: Receiver<AnyIpPktFrame>,
-        socket_tx: UnboundedSender<IncomingSyn>,
     ) -> std::io::Result<()> {
+        use std::hash::{BuildHasher, RandomState};
+        let hash = RandomState::new();
         while let Some(frame) = tcp_rx.recv().await {
             let packet = match IpPacket::new_checked(frame.as_slice()) {
                 Ok(p) => p,
@@ -251,13 +248,9 @@ impl TcpListenerRunner {
                 }
             };
 
-            // Specially handle icmp packet by TCP interface.
+            // A single interface handles ICMP, independent of TCP tuples.
             if matches!(packet.protocol(), IpProtocol::Icmp | IpProtocol::Icmpv6) {
-                iface_ingress_tx
-                    .send(frame)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
-                iface_ingress_tx_avail.store(true, Ordering::Release);
-                notify.notify_one();
+                inputs[0].send(frame)?;
                 continue;
             }
 
@@ -272,8 +265,12 @@ impl TcpListenerRunner {
                     continue;
                 }
             };
-            // Forward retransmitted SYNs to TCP too. Only the socket owner
-            // can tell whether this pair of endpoints needs a new stream.
+            // Preserve packet order for a tuple, including across SYN retries
+            // and immediate port reuse. Unrelated groups need not be polled.
+            let index = hash.hash_one((src_ip, packet.src_port(), dst_ip, packet.dst_port()))
+                as usize
+                % TCP_GROUPS;
+            let input = &inputs[index];
             if packet.syn() && !packet.ack() && !packet.rst() && !packet.fin() {
                 let src = SocketAddr::new(src_ip, packet.src_port());
                 let dst = SocketAddr::new(dst_ip, packet.dst_port());
@@ -281,20 +278,17 @@ impl TcpListenerRunner {
                 // consumes the SYN. Let it process all earlier packets first
                 // (including a previous SYN, RST, FIN, or final ACK closing
                 // LAST-ACK) before deciding whether to replace the tuple.
-                while iface_ingress_tx_avail.load(Ordering::Acquire) {
+                while input.pending.load(Ordering::Acquire) {
                     tokio::task::yield_now().await;
                 }
-                socket_tx
+                input
+                    .accepts
                     .send((src, dst, packet.seq_number()))
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
             }
 
             // Pipeline tcp stream packet
-            iface_ingress_tx
-                .send(frame)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
-            iface_ingress_tx_avail.store(true, Ordering::Release);
-            notify.notify_one();
+            input.send(frame)?;
         }
         Ok(())
     }
@@ -306,6 +300,7 @@ impl TcpListenerRunner {
         mut iface: Interface,
         iface_ingress_tx_avail: Arc<AtomicBool>,
         mut socket_rx: UnboundedReceiver<IncomingSyn>,
+        count: Arc<AtomicUsize>,
         stream_tx: UnboundedSender<TcpStream>,
         receive: ReceiveBuffers,
         tcp_send_buffer_size: u32,
@@ -329,11 +324,12 @@ impl TcpListenerRunner {
                     // abort() would send a RST into the new connection.
                     socket_set.remove(old.handle);
                     sockets.remove(&key);
+                    count.fetch_sub(1, Ordering::Relaxed);
                 }
 
                 // Only a bounded number of live sockets can use larger windows.
                 // Account for sockets still draining data or waiting for FIN.
-                let (window, bridge) = receive.capacities(sockets.len());
+                let (window, bridge) = receive.capacities(count.load(Ordering::Relaxed));
                 let mut socket = TcpSocket::new(
                     TcpSocketBuffer::new(vec![0u8; window as usize]),
                     TcpSocketBuffer::new(vec![0u8; tcp_send_buffer_size as usize]),
@@ -364,6 +360,7 @@ impl TcpListenerRunner {
                         control: control.clone(),
                     })
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
+                count.fetch_add(1, Ordering::Relaxed);
                 sockets.insert(
                     key,
                     Connection {
@@ -385,7 +382,7 @@ impl TcpListenerRunner {
 
             // Check all the sockets' status
             let mut sockets_to_remove = Vec::new();
-            // One deadline for the whole stack, only while a drained buffer
+            // One deadline for the group, only while a drained buffer
             // awaits confirmation. Otherwise look for one during normal polls.
             let check_idle = !matches!(next_check, Some(at) if at > before_poll);
             if check_idle {
@@ -543,22 +540,17 @@ impl TcpListenerRunner {
 
             for key in sockets_to_remove {
                 let connection = sockets.remove(&key).unwrap();
+                count.fetch_sub(1, Ordering::Relaxed);
                 socket_set.remove(connection.handle);
             }
 
-            // Ensure every loop iteration yields to the runtime. When egress
-            // capacity is available OR when `poll_delay` returns ZERO ("re-poll
-            // now"), this loop otherwise takes no `.await`, so under an active
-            // flow it busy-spins. Because `handle_socket` and `handle_packet`
-            // are arms of one `tokio::select!` future, a never-yielding
-            // `handle_socket` never returns control to the sibling SYN-accept
-            // arm: one core pins flat at 100% and new inbound connections are
-            // starved (observed as connect timeouts with no SYN-ACK). A
-            // cooperative `yield_now()` keeps the re-poll just as prompt while
-            // letting `handle_packet` make progress. The timed-park path and the
-            // 5 ms idle fallback are unchanged, so there is no missed-wake risk.
+            // Yield on backpressure or a zero poll delay so other groups
+            // and the packet dispatcher can run. Empty groups have no TCP
+            // timers and are woken by the next frame, including ICMP.
             if iface_ingress_tx_avail.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
+            } else if sockets.is_empty() {
+                notify.notified().await;
             } else {
                 let mut next_duration = iface
                     .poll_delay(before_poll, &socket_set)
@@ -592,22 +584,41 @@ impl TcpListener {
         receive: ReceiveBuffers,
         tcp_send_buffer_size: u32,
     ) -> std::io::Result<(Runner, Self)> {
-        let (mut device, iface_ingress_tx, iface_ingress_tx_avail) =
-            VirtualDevice::new(stack_tx, mtu);
-        let iface = Self::create_interface(&mut device)?;
-
         let (stream_tx, stream_rx) = unbounded_channel();
-
-        let runner = TcpListenerRunner::create(
-            device,
-            iface,
-            iface_ingress_tx,
-            iface_ingress_tx_avail,
-            tcp_rx,
-            stream_tx,
-            receive,
-            tcp_send_buffer_size,
-        );
+        // The window budget includes all groups. Only this task allocates
+        // and removes sockets, so the admission check and insert are serial.
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut inputs = Vec::with_capacity(TCP_GROUPS);
+        let mut runners = FuturesUnordered::new();
+        for _ in 0..TCP_GROUPS {
+            let (mut device, frames, pending) = VirtualDevice::new(stack_tx.clone(), mtu);
+            let iface = Self::create_interface(&mut device)?;
+            let notify = Arc::new(Notify::new());
+            let (accepts, socket_rx) = unbounded_channel();
+            runners.push(TcpListenerRunner::handle_socket(
+                notify.clone(),
+                device,
+                iface,
+                pending.clone(),
+                socket_rx,
+                count.clone(),
+                stream_tx.clone(),
+                receive,
+                tcp_send_buffer_size,
+            ));
+            inputs.push(Ingress {
+                notify,
+                frames,
+                pending,
+                accepts,
+            });
+        }
+        let runner = Runner::new(async move {
+            tokio::select! {
+                v = TcpListenerRunner::handle_packet(inputs, tcp_rx) => v,
+                v = runners.select_next_some() => v,
+            }
+        });
 
         Ok((runner, Self { stream_rx }))
     }
