@@ -26,6 +26,8 @@
 | Oxidepath | [819ccee](https://github.com/Fu021/Oxidepath/actions/runs/53047773228) | `9ce5656eac1654b8b17c1f74e9ec184863c12f82011bd675edcf292298a39a19` |
 | Oxidepath | [ebbebf9](https://github.com/Fu021/Oxidepath/actions/runs/53056937837) | `c35508a42b1c2d854d245b67acd6ae34a930cf78941f81ddd480a1d2aeb84690` |
 | Oxidepath | [466c8f2](https://github.com/Fu021/Oxidepath/actions/runs/53059630973) | `463193d7bec99285b6f417496b6c1450c27cb7e2d62e049092e1e5d30f5af72a` |
+| Oxidepath | [6774af8](https://github.com/Fu021/Oxidepath/actions/runs/53062139551) | `9617735595879f552cc9ba23d94437027f5da253c799643c6399c6865e4e33cb` |
+| Oxidepath | [b774b00](https://github.com/Fu021/Oxidepath/actions/runs/53071223731) | `96ca5955f43d9ebfe0d71f9d225e70c7d733dccda0b12b0be31bac0ec8e58ee8` |
 
 ## Naive 与 Sudoku v2
 
@@ -709,3 +711,18 @@ BBRv3 三轮中每条流的最小份额分别为 22.7%、22.8%、24.4%。总吞�
 | tailscale | 170 ms | 0.5% | 逐包 | 466c8f2 | 1.47 / 60.76 | 27.6 / 37.3 / 28.3 | 20.31 / 23.33 | 0.480 / 0.497 | 20.1 / 21.5 |
 
 保留分段卸载时，BBRv3 的三轮上传为 87.98、83.58、87.49 Mbit/s。按单包排队时为 62.57、60.76、55.97 Mbit/s。相对前一版，逐包上传的峰值 RSS 增加 8.9 MiB，28 秒后回落到 28.3 MiB。下载结果随轮次波动，逐包场景的中位数仍低于旧版和 mihomo。允许分段卸载时，队列计数对应的单位会变化，不能把两组配置视为相同的实际丢包负载。
+
+### 20 毫秒往返时延和较低丢包
+
+Linux ARM64 在相同的回环链路分别[保留卸载](tunnel-near.jsonl)和[在进入队列前分段](tunnel-near-packets.jsonl)。运行 `benchmarks/bench_tunnel.py mihomo=$REFERENCE ebbebf9=$BEFORE 466c8f2=$AFTER --networks tailscale --links 20:0.2 --rounds 3 --seconds 12 --body random --diagnostics --settle-seconds 28 --netem-seed 20261231`，逐包版本另加 `--segment-before-netem`。各列含义同上。
+
+| 隧道 | RTT | 每向丢包设置 | 丢失单位 | 程序 | 下载 / 上传 Mbit/s | 空闲 / 峰值 / 回落 RSS MiB | CPU 秒/GiB | 队列丢失 % | 传输实际秒数 |
+| --- | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| tailscale | 20 ms | 0.2% | 保留卸载 | mihomo | 121.63 / 66.22 | 49.6 / 239.2 / 239.2 | 15.56 / 19.97 | 0.019 / 0.019 | 12.1 / 13.2 |
+| tailscale | 20 ms | 0.2% | 保留卸载 | ebbebf9 | 97.64 / 95.35 | 27.5 / 39.2 / 29.4 | 7.86 / 15.79 | 0.023 / 0.019 | 12.1 / 14.0 |
+| tailscale | 20 ms | 0.2% | 保留卸载 | 466c8f2 | 112.98 / 915.02 | 27.6 / 41.2 / 28.9 | 7.18 / 6.90 | 0.022 / 0.008 | 12.1 / 12.2 |
+| tailscale | 20 ms | 0.2% | 逐包 | mihomo | 15.42 / 15.68 | 49.7 / 97.0 / 97.0 | 43.30 / 34.61 | 0.205 / 0.201 | 12.1 / 16.0 |
+| tailscale | 20 ms | 0.2% | 逐包 | ebbebf9 | 14.10 / 19.64 | 27.6 / 30.1 / 28.5 | 13.10 / 42.42 | 0.205 / 0.200 | 12.1 / 14.9 |
+| tailscale | 20 ms | 0.2% | 逐包 | 466c8f2 | 13.98 / 385.26 | 27.6 / 39.4 / 28.6 | 13.73 / 13.61 | 0.204 / 0.199 | 12.1 / 12.2 |
+
+逐包丢失时，上传中位数由 19.64 提高到 385.26 Mbit/s，峰值 RSS 增加 9.3 MiB，回落值增加 0.1 MiB。下载仍略低于固定版。保留卸载时，队列丢失率按整批发送统计，上传的实际丢失比例在不同程序之间差别较大，915.02 Mbit/s 不宜当作逐包丢失时的成绩。
