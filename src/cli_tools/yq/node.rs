@@ -181,6 +181,14 @@ impl Node {
         let Kind::Scalar(tag @ ("!!int" | "!!float"), text) = &self.kind else {
             return None;
         };
+        // Arithmetic and JSON conversion parse zero-padded integers in
+        // decimal. Do not change the YAML resolver used for proxy configs.
+        if *tag == "!!int" && text.trim_start_matches(['+', '-']).starts_with('0') {
+            let digits = text.replace('_', "");
+            if let Ok(int) = digits.parse::<i64>() {
+                return Some(int.into());
+            }
+        }
         match yaml::resolve_plain(tag, text).1 {
             Resolved::Int(n) => Some(n.into()),
             Resolved::Uint(n) => Some(n.into()),

@@ -22,6 +22,66 @@ fn query(args: &[&str], input: &str) -> Result<String> {
 }
 
 #[test]
+fn arithmetic_preserves_the_left_radix_and_groups_from_the_right() {
+    let data = "mask: 0o640\nclass: 0x2f\nvalue: 0644\n";
+    assert_eq!(query(&[".mask + 2"], data).unwrap(), "0o642\n");
+    assert_eq!(query(&[".class + 2"], data).unwrap(), "0x31\n");
+    assert_eq!(query(&[".value + 2"], data).unwrap(), "646\n");
+    assert_eq!(query(&["3 + 0xff"], data).unwrap(), "258\n");
+    assert_eq!(query(&["10 - 4 - 2"], data).unwrap(), "8\n");
+    assert_eq!(query(&["8 / 2 + 2"], data).unwrap(), "2\n");
+    assert_eq!(query(&["(8 / 2) + 2"], data).unwrap(), "6\n");
+    assert!(query(&[".mask / 2"], data).is_err());
+    assert!(query(&[".value += 9223372036854775807"], data).is_err());
+}
+
+#[test]
+fn float_results_retain_their_json_type_and_decimal_spelling() {
+    let data = "ratio: 2.00\nthreshold: 1.5e-3\n";
+    assert_eq!(query(&["1 / 10000000"], data).unwrap(), "1e-07\n");
+    assert_eq!(query(&["500000.0 * 2"], data).unwrap(), "1e+06\n");
+    assert_eq!(
+        query(
+            &["-oj", "-I0", "[.ratio, .threshold, .ratio * 3, 6 / 3]"],
+            data
+        )
+        .unwrap(),
+        "[2.00,1.5e-3,6.0,2.0]\n"
+    );
+}
+
+#[test]
+fn arithmetic_distinguishes_missing_fields_from_explicit_nulls() {
+    let data = "enabled: false\nreserve: null\nport: 80 # listen\n";
+    assert_eq!(query(&[".missing - 2"], data).unwrap(), "");
+    assert_eq!(query(&[".reserve - 2"], data).unwrap(), "2\n");
+    assert_eq!(query(&[".missing + .port"], data).unwrap(), "80\n");
+    assert_eq!(query(&["[.port * 2]"], data).unwrap(), "- 160 # listen\n");
+    assert!(query(&[".enabled > .port"], data).is_err());
+}
+
+#[test]
+fn division_writes_integral_and_fractional_ports_and_keeps_failed_edits_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.yaml");
+    let edit = |expr: &str| execute(&arguments(&["-i", expr, file.to_str().unwrap()]));
+    fs::write(&file, "proxies: [{port: 80}, {port: 443}]\n").unwrap();
+    edit("(.proxies[].port) |= . / 2").unwrap();
+    let expected = "proxies: [{port: 40}, {port: 221.5}]\n";
+    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+    assert!(edit(".proxies[0].port += 9223372036854775807").is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+}
+
+#[test]
+fn repetition_checks_the_output_byte_budget_before_allocating() {
+    assert_eq!(query(&[r#""边" * 2"#], "{}").unwrap(), "边边\n");
+    assert_eq!(query(&[r#"3 * "a""#], "{}").unwrap(), "aaa\n");
+    assert!(query(&[r#""边" * 50000000"#], "{}").is_err());
+    assert!(query(&[r#""a" * -1"#], "{}").is_err());
+}
+
+#[test]
 fn nested_filters_update_only_the_matching_nodes() {
     let source = "proxies:\n  - {name: a, port: 10}\n  - {name: b, port: 20}\n";
     let expr = r#"(.proxies[] | select(.name == "b")).port |= . + 1"#;

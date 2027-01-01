@@ -79,6 +79,14 @@ pub(super) fn same_yaml(expected: &Node, parsed: &Node) -> bool {
                         .zip(b)
                         .all(|((ak, av), (bk, bv))| same(ak, bk, visible) && same(av, bv, visible))
             }
+            // Division returns a float, but the YAML spelling of an integral
+            // result (such as 80 / 2) is "40". Require exactly the original
+            // decimal digits, and never relax the explicit-tag checks above.
+            (Kind::Scalar("!!float", a), Kind::Scalar("!!int", b)) => {
+                expected.explicit_tag().is_none()
+                    && a == b
+                    && a.parse::<i64>().is_ok_and(|n| n.to_string() == *a)
+            }
             _ => expected.equal(parsed),
         };
         if let Some(name) = expected.anchor() {

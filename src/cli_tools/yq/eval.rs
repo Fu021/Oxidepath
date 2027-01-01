@@ -128,6 +128,15 @@ impl Row {
         Some(self.child(Step::Key(key.to_owned()), value.unwrap_or_else(Node::null)))
     }
 
+    // Lookup can return a writable placeholder. In arithmetic, an absent
+    // mapping field produces no operand. A written null is still an operand.
+    fn missing_field(&self) -> bool {
+        self.attached
+            && self.node.is_null()
+            && matches!(self.path.last(), Some(Step::Key(key))
+                if self.parent(1).and_then(|p| p.key(key, false)).is_none())
+    }
+
     fn index(&self, key: &Node, create: bool) -> Result<Option<Self>> {
         let text = key.text().unwrap_or_default();
         if !(matches!(self.node.kind, Kind::Seq(_)) || self.node.is_null() && key.tag() == "!!int")
@@ -532,6 +541,10 @@ impl Context<'_> {
                 Expr::Binary(op, left, right) => {
                     let mut lhs = self.eval(left, vec![row.clone()])?;
                     let mut rhs = self.eval(right, vec![row.clone()])?;
+                    if matches!(op.as_ref(), "+" | "-" | "/" | "%") || op.starts_with('*') {
+                        lhs.retain(|v| !v.missing_field());
+                        rhs.retain(|v| !v.missing_field());
+                    }
                     if self.read_only && matches!(op.as_ref(), "==" | "!=") {
                         if lhs.is_empty() {
                             lhs.push(row.value(Node::null()));
@@ -540,9 +553,10 @@ impl Context<'_> {
                             rhs.push(row.value(Node::null()));
                         }
                     }
-                    if op == "+" && rhs.is_empty() {
-                        check_count(result.len().saturating_add(lhs.len()))?;
-                        result.extend(lhs);
+                    if op == "+" && (lhs.is_empty() || rhs.is_empty()) {
+                        let present = if lhs.is_empty() { rhs } else { lhs };
+                        check_count(result.len().saturating_add(present.len()))?;
+                        result.extend(present);
                         continue;
                     }
                     check_count(

@@ -4,6 +4,8 @@ use std::borrow::Cow;
 
 use super::{Result, metadata::Property, node::Node};
 
+const ARITHMETIC: u8 = 8;
+
 pub(super) enum Expr {
     Input,
     Literal(Node),
@@ -96,6 +98,23 @@ impl Parser<'_> {
             "invalid input text {:?}",
             self.rest.chars().take(30).collect::<String>()
         )
+    }
+
+    fn lexer_error(&self, token: &str) -> String {
+        let prefix = &self.source[..self.source.len() - token.len()];
+        let line = prefix.matches('\n').count() + 1;
+        let column = prefix
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count()
+            + 1;
+        let mut sample = token.chars().take(16).collect::<String>();
+        if sample.len() < token.len() {
+            sample.push_str("...");
+        }
+        format!("{line}:{column}: lexer: invalid input text {sample:?}")
     }
 
     fn eat(&mut self, token: &str) -> bool {
@@ -216,6 +235,10 @@ impl Parser<'_> {
                 break;
             }
             self.eat(op);
+            // A minus immediately before digits belongs to the next number.
+            if op == "-" && self.rest.starts_with(|ch: char| ch.is_ascii_digit()) {
+                return Err("bad expression, please check expression syntax".into());
+            }
             let op = if op == "*" && self.rest.starts_with(['+', '?', 'n', 'd', 'c']) {
                 let rest = self.rest.trim_start_matches(['+', '?', 'n', 'd', 'c']);
                 let flags = &self.rest[..self.rest.len() - rest.len()];
@@ -225,12 +248,18 @@ impl Parser<'_> {
                 Cow::Borrowed(op)
             };
             self.skip();
-            if (op == "//" || op.starts_with('*') && op != "*=")
+            if (matches!(&*op, "//" | "/" | "%") || op.starts_with('*') && op != "*=")
                 && (self.rest.is_empty() || self.rest.starts_with('='))
             {
                 return Err(format!("'{op}' expects 2 args but there is 1"));
             }
-            let rhs = self.expr(level + 1)?;
+            // The embedded processor groups arithmetic from the right,
+            // with the same precedence for +, -, *, / and %.
+            let rhs = self.expr(if level == ARITHMETIC {
+                level
+            } else {
+                level + 1
+            })?;
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
         self.depth -= 1;
@@ -255,11 +284,11 @@ impl Parser<'_> {
             ("and", 6),
             (">", 7),
             ("<", 7),
-            ("+", 8),
-            ("-", 8),
-            ("*", 9),
-            ("/", 9),
-            ("%", 9),
+            ("+", ARITHMETIC),
+            ("-", ARITHMETIC),
+            ("*", ARITHMETIC),
+            ("/", ARITHMETIC),
+            ("%", ARITHMETIC),
         ];
         OPS.iter()
             .copied()
@@ -465,6 +494,21 @@ impl Parser<'_> {
             .rest
             .starts_with(|ch: char| ch.is_ascii_digit() || ch == '-')
         {
+            if let Some(hex) = self
+                .rest
+                .strip_prefix("0x")
+                .or_else(|| self.rest.strip_prefix("0X"))
+            {
+                let suffix = hex.trim_start_matches(|c: char| c.is_ascii_hexdigit());
+                if suffix.len() < hex.len() {
+                    let value = Node::int(&self.rest[..self.rest.len() - suffix.len()]);
+                    self.rest = suffix;
+                    if self.rest.starts_with('_') {
+                        return Err(self.lexer_error(self.rest));
+                    }
+                    return Ok(Expr::Literal(value));
+                }
+            }
             let mut previous = None;
             let count = self
                 .rest
@@ -484,6 +528,9 @@ impl Parser<'_> {
                 return Err(self.error());
             }
             self.rest = &self.rest[count..];
+            if self.rest.starts_with(['_', 'o', 'O', 'b', 'B', 'x', 'X']) {
+                return Err(self.lexer_error(self.rest));
+            }
             return Ok(Expr::Literal(value));
         }
         let token = self.rest;
@@ -512,22 +559,7 @@ impl Parser<'_> {
                 .find(|(end, _)| Self::operation(&name[..*end]))
                 .map_or(0, |(end, _)| end);
             let token = &token[start..];
-            let prefix = &self.source[..self.source.len() - token.len()];
-            let line = prefix.matches('\n').count() + 1;
-            let column = prefix
-                .rsplit('\n')
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .count()
-                + 1;
-            let mut sample = token.chars().take(16).collect::<String>();
-            if sample.len() < token.len() {
-                sample.push_str("...");
-            }
-            return Err(format!(
-                "{line}:{column}: lexer: invalid input text {sample:?}"
-            ));
+            return Err(self.lexer_error(token));
         }
         let mut args = Vec::new();
         if self.eat("(") {
@@ -572,15 +604,25 @@ impl Parser<'_> {
             // Unquoted path components include punctuation such as '+'.
             // Arithmetic on a field requires a separating space.
             let mut key = self.word()?;
-            while self.rest.starts_with(['+', '*']) && !self.rest.starts_with("+=") {
+            while self.rest.starts_with(['+', '*', '/', '%']) && !self.rest.starts_with("+=") {
                 let mut chars = self.rest.chars();
                 let ch = chars.next().unwrap();
-                if !chars.as_str().starts_with(Self::is_word) {
+                let has_word = chars.as_str().starts_with(Self::is_word);
+                // '/' and '%' can also end a key, as in .path/.
+                if !has_word && matches!(ch, '+' | '*') {
                     break;
                 }
                 self.rest = chars.as_str();
                 key.push(ch);
-                key.push_str(&self.word()?);
+                if has_word {
+                    key.push_str(&self.word()?);
+                } else if self
+                    .rest
+                    .trim_start()
+                    .starts_with(|c: char| c.is_ascii_digit())
+                {
+                    return Err("bad expression, please check expression syntax".into());
+                }
             }
             return Ok(Expr::Key(key));
         }

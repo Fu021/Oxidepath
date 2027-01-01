@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from yq_dates import check_dates
+from yq_numbers import check_numbers
 from yq_references import (
     check_all_comments, check_document_indices, check_encoded_files, check_list_mapping,
     check_raised_errors, check_references, check_roots,
@@ -59,6 +60,8 @@ YQ_DEVIATIONS = {
     "yq-env-num": [1, "", "Error: cannot substitute with !!int, can only substitute strings. "
                           "Hint: Most often you'll want to use '|=' over '=' for this operation\n"],
     "yq-env-nested-default": [0, "${OXIDE_YQ_KEY}\n", ""],
+    # Do not include a potentially private configuration value in stderr.
+    "yq-math-value-text-cast": [1, "", "Error: cannot convert value to number\n"],
 }
 
 QUERIES = {
@@ -1602,6 +1605,7 @@ def exercise_yq(binary):
         check_encoded_files(check, directory)
         check_all_comments(check)
         check_dates(check)
+        check_numbers(check)
         check_conditions(check)
         check_dynamic_paths(check)
         check_interpolations(check)

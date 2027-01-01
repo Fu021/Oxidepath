@@ -121,8 +121,29 @@ impl Row {
         let mut value = ops::binary(op, &self.node, &right.node, || {
             [self.display_path(), right.display_path()]
         })?;
-        if matches!(op, "+" | "-" | "*" | "/") && !self.node.is_null() {
-            value.locate(self.node.location);
+        if matches!(op, "+" | "-" | "*" | "/" | "%") && !self.node.is_null() {
+            // Repetition inherits the string operand's quoting and comments
+            // even when the multiplier is on the left.
+            let source = if op == "*" && right.node.tag() == "!!str" {
+                &right.node
+            } else {
+                &self.node
+            };
+            value.locate(source.location);
+            if source.tag() == "!!str" && value.tag() == "!!str" {
+                value.style = source.style;
+            }
+            if let Some(original) = source.notes.as_ref()
+                && matches!(value.kind, Kind::Scalar(..))
+                && (!original.head.is_empty()
+                    || original.line.is_some()
+                    || !original.foot.is_empty())
+            {
+                let notes = value.notes_mut();
+                notes.head.clone_from(&original.head);
+                notes.line.clone_from(&original.line);
+                notes.foot.clone_from(&original.foot);
+            }
         }
         Ok(value)
     }
@@ -180,14 +201,7 @@ impl Row {
             if a.is_null() || b.is_null() {
                 continue;
             }
-            match a.tag() {
-                "!!map" => return Err("maps not yet supported for comparison".into()),
-                "!!seq" => return Err("arrays not yet supported for comparison".into()),
-                "!!str" if b.tag() == "!!str" => (),
-                "!!int" | "!!float" if b.number().is_some() => (),
-                tag => return Err(format!("{tag} not yet supported for comparison")),
-            }
-            let order = ops::order(a, b);
+            let order = ops::compare(a, b)?;
             let better = if maximum {
                 order.is_gt()
             } else {

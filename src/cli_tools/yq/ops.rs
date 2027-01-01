@@ -9,7 +9,8 @@ use std::{
 
 use super::{
     Result,
-    node::{Kind, Node},
+    node::{Kind, Node, Style},
+    numbers,
 };
 
 pub(super) fn slice(node: &Node, start: isize, end: Option<isize>) -> Result<Node> {
@@ -64,6 +65,16 @@ fn text(node: &Node) -> Result<&str> {
 }
 
 pub(super) fn order(left: &Node, right: &Node) -> Ordering {
+    if left.is_null() || right.is_null() {
+        return right.is_null().cmp(&left.is_null());
+    }
+    if left.tag() == "!!bool" || right.tag() == "!!bool" {
+        return match (left.tag(), right.tag()) {
+            ("!!bool", "!!bool") => left.truthy().cmp(&right.truthy()),
+            ("!!bool", _) => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+    }
     if let (Some(a), Some(b)) = (left.number(), right.number()) {
         if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
             return x.cmp(&y);
@@ -77,6 +88,23 @@ pub(super) fn order(left: &Node, right: &Node) -> Ordering {
             .unwrap_or(Ordering::Equal);
     }
     left.text().cmp(&right.text())
+}
+
+// Sorting also accepts mixed types. Relational expressions and extrema
+// only compare pairs of numbers or pairs of strings.
+pub(super) fn compare(left: &Node, right: &Node) -> Result<Ordering> {
+    if numbers::numeric(left) && numbers::numeric(right) {
+        return numbers::compare(left, right);
+    }
+    if left.tag() == "!!str" && right.tag() == "!!str" {
+        return Ok(order(left, right));
+    }
+    let kind = match left.tag() {
+        "!!map" => "maps",
+        "!!seq" => "arrays",
+        tag => tag,
+    };
+    Err(format!("{kind} not yet supported for comparison"))
 }
 
 fn matches(left: &Node, right: &Node) -> Result<bool> {
@@ -157,24 +185,40 @@ pub(super) fn binary(
         "==" | "!=" => return Ok(Node::bool(matches(left, right)? == (op == "=="))),
         "and" => return Ok(Node::bool(left.truthy() && right.truthy())),
         "or" => return Ok(Node::bool(left.truthy() || right.truthy())),
-        "<" => return Ok(Node::bool(order(left, right).is_lt())),
-        "<=" => return Ok(Node::bool(order(left, right).is_le())),
-        ">" => return Ok(Node::bool(order(left, right).is_gt())),
-        ">=" => return Ok(Node::bool(order(left, right).is_ge())),
-        "+" if left.is_null() => return Ok(right.clone()),
+        "<" | "<=" | ">" | ">=" => {
+            if left.is_null() || right.is_null() {
+                return Ok(Node::bool(
+                    left.is_null() && right.is_null() && op.ends_with('='),
+                ));
+            }
+            let ordering = compare(left, right)?;
+            return Ok(Node::bool(match op {
+                "<" => ordering.is_lt(),
+                "<=" => ordering.is_le(),
+                ">" => ordering.is_gt(),
+                _ => ordering.is_ge(),
+            }));
+        }
+        "+" | "-" if left.is_null() => return Ok(right.clone()),
         "+" if right.is_null() && matches!(left.tag(), "!!str" | "!!seq") => {
             return Ok(left.clone());
         }
         _ => {}
     }
-    let op = if op.starts_with('*') {
-        if left.number().is_none() || right.number().is_none() {
-            return merge::product(op, left, right, paths);
-        }
-        "*"
-    } else {
-        op
-    };
+    if numbers::numeric(left) && numbers::numeric(right) {
+        return numbers::calculate(if op.starts_with('*') { "*" } else { op }, left, right);
+    }
+    if op.starts_with('*') {
+        return match (&left.kind, &right.kind) {
+            (Kind::Scalar("!!str", value), Kind::Scalar("!!int", _)) => {
+                numbers::repeat(value, right)
+            }
+            (Kind::Scalar("!!int", _), Kind::Scalar("!!str", value)) => {
+                numbers::repeat(value, left)
+            }
+            _ => merge::product(op, left, right, paths),
+        };
+    }
     match (op, &left.kind, &right.kind) {
         ("+", Kind::Map(_), Kind::Map(items)) => {
             let mut result = left.clone();
@@ -191,6 +235,9 @@ pub(super) fn binary(
         }
         ("+" | "-", Kind::Seq(_), Kind::Seq(items)) => {
             let mut result = left.clone();
+            if op == "+" && left.length() == 0 && !items.is_empty() {
+                result.style = Style::Plain;
+            }
             if let Kind::Seq(list) = &mut result.kind {
                 if op == "+" {
                     if list.len().saturating_add(items.len()) > super::MAX_ITEMS {
@@ -208,6 +255,9 @@ pub(super) fn binary(
                 return Err("sequence result is too large".into());
             }
             let mut result = left.clone();
+            if items.is_empty() {
+                result.style = Style::Plain;
+            }
             if let Kind::Seq(values) = &mut result.kind {
                 values.push(right.clone());
             }
@@ -222,42 +272,27 @@ pub(super) fn binary(
         }
         _ => {}
     }
-    if let (Some(a), Some(b)) = (left.number(), right.number()) {
-        if op != "/"
-            && let (Some(a), Some(b)) = (a.as_i64(), b.as_i64())
-        {
-            let n = match op {
-                "+" => a.checked_add(b),
-                "-" => a.checked_sub(b),
-                "*" => a.checked_mul(b),
-                "%" => a.checked_rem(b),
-                _ => None,
-            }
-            .ok_or("invalid integer operation")?;
-            return Ok(Node::int(n));
+    let a = left.tag();
+    let b = right.tag();
+    match op {
+        "-" if a == "!!map" => Err("maps not yet supported for subtraction".into()),
+        "-" if a == "!!str" => Err("strings cannot be subtracted".into()),
+        "-" if a == "!!seq" || matches!(b, "!!map" | "!!seq") => {
+            let [_, path] = paths();
+            Err(format!("{b} ({path}) cannot be subtracted from {a}"))
         }
-        if let (Some(a), Some(b)) = (a.as_f64(), b.as_f64()) {
-            let number = match op {
-                "+" => a + b,
-                "-" => a - b,
-                "*" => a * b,
-                "/" => a / b,
-                "%" => a % b,
-                _ => return Err("invalid number operation".into()),
-            };
-            if number.is_finite() {
-                return Ok(Node::scalar("!!float", number.to_string()));
+        "+" | "-" => Err(format!("{a} cannot be added to {b}")),
+        "/" | "%" => {
+            let action = if op == "/" { "be divided" } else { "modulo" };
+            if matches!(a, "!!map" | "!!seq" | "!!null") {
+                let [l, r] = paths();
+                Err(format!("{a} ({l}) cannot {action} by {b} ({r})"))
+            } else {
+                Err(format!("{a} cannot {action} by {b}"))
             }
         }
+        _ => Err(format!("cannot apply {op} to {a} and {b}")),
     }
-    if op == "+" {
-        return Err(format!("{} cannot be added to {}", left.tag(), right.tag()));
-    }
-    Err(format!(
-        "cannot apply {op} to {} and {}",
-        left.tag(),
-        right.tag()
-    ))
 }
 
 fn select_keys(node: &Node, selection: &Node, omit: bool) -> Result<Node> {

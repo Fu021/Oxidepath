@@ -12,29 +12,45 @@ use super::{
     Format, Options, Result,
     eval::Row,
     node::{Kind, Node, Style},
+    numbers,
 };
+
+// The command-line encoder wraps a numeric conversion failure once per
+// containing node. Preserve that diagnostic for callers parsing stderr.
+fn numeric_error<E: serde::ser::Error>(error: impl std::fmt::Display) -> E {
+    E::custom(format!(
+        "json: error calling MarshalJSON for type *yqlib.CandidateNode: {error}"
+    ))
+}
 
 impl Serialize for Node {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         match &self.kind {
             Kind::Scalar("!!null", _) => serializer.serialize_none(),
             Kind::Scalar("!!bool", _) => serializer.serialize_bool(self.truthy()),
-            Kind::Scalar("!!float", _) if self.explicit_tag() == Some("!!float") => {
-                let value = self
-                    .number()
-                    .and_then(|n| n.as_f64())
-                    .ok_or_else(|| serde::ser::Error::custom("invalid JSON number"))?;
+            Kind::Scalar("!!float", text) => {
+                let value = numbers::decimal(self).map_err(numeric_error)?;
+                if !value.is_finite() {
+                    return Err(serde::ser::Error::custom("invalid JSON number"));
+                }
+                // Preserve precision and exponent notation only if the entire
+                // numeric token is valid JSON. For 2 tagged as a float, emit 2.0.
+                if text.contains(['.', 'e', 'E'])
+                    && let Ok(raw) = serde_json::from_str::<&serde_json::value::RawValue>(text)
+                {
+                    return raw.serialize(serializer);
+                }
                 serializer.serialize_f64(value)
             }
-            Kind::Scalar("!!int" | "!!float", _) => self
-                .number()
-                .ok_or_else(|| serde::ser::Error::custom("invalid JSON number"))?
-                .serialize(serializer),
+            Kind::Scalar("!!int", _) => {
+                let (value, _) = numbers::integer(self).map_err(numeric_error)?;
+                serializer.serialize_i64(value)
+            }
             Kind::Scalar(_, text) => serializer.serialize_str(text),
             Kind::Seq(items) => {
                 let mut seq = serializer.serialize_seq(Some(items.len()))?;
                 for item in items {
-                    seq.serialize_element(item)?;
+                    seq.serialize_element(item).map_err(numeric_error)?;
                 }
                 seq.end()
             }
@@ -44,7 +60,7 @@ impl Serialize for Node {
                     let key = k.text().ok_or_else(|| {
                         serde::ser::Error::custom("JSON object keys must be scalars")
                     })?;
-                    map.serialize_entry(key, v)?;
+                    map.serialize_entry(key, v).map_err(numeric_error)?;
                 }
                 map.end()
             }
