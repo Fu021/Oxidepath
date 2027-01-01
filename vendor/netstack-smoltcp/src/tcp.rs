@@ -308,6 +308,7 @@ impl TcpListenerRunner {
         let mut sockets: HashMap<(SocketAddr, SocketAddr), Connection> = HashMap::new();
         let mut socket_set = SocketSet::new(vec![]);
         let mut next_check = None;
+        let mut repolled = false;
         loop {
             while let Ok((src_addr, dst_addr, initial_seq)) = socket_rx.try_recv() {
                 let key = (src_addr, dst_addr);
@@ -390,6 +391,7 @@ impl TcpListenerRunner {
             }
 
             let input_drained = !iface_ingress_tx_avail.load(Ordering::Acquire);
+            let mut queued_data = false;
             for (&key, connection) in &sockets {
                 let socket = socket_set.get_mut::<TcpSocket>(connection.handle);
                 // A handshake RST returns a passive socket to LISTEN. Our
@@ -500,11 +502,15 @@ impl TcpListenerRunner {
                 while socket.can_send() && !control.send_buffer.is_empty() {
                     let result = socket.send(|buffer| {
                         let n = control.send_buffer.dequeue_slice(buffer);
-                        (n, ())
+                        (n, n)
                     });
 
                     match result {
-                        Ok(..) => wake_sender = true,
+                        Ok(0) => break,
+                        Ok(_) => {
+                            queued_data = true;
+                            wake_sender = true;
+                        }
                         Err(err) => {
                             error!("socket send error: {:?}, {:?}", err, socket.state());
 
@@ -544,17 +550,22 @@ impl TcpListenerRunner {
                 socket_set.remove(connection.handle);
             }
 
-            // Yield on backpressure or a zero poll delay so other groups
-            // and the packet dispatcher can run. Empty groups have no TCP
-            // timers and are woken by the next frame, including ICMP.
+            // Backpressure always yields. Empty groups have no TCP timers
+            // and are woken by the next frame, including ICMP.
             if iface_ingress_tx_avail.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             } else if sockets.is_empty() {
                 notify.notified().await;
             } else {
-                let mut next_duration = iface
-                    .poll_delay(before_poll, &socket_set)
-                    .unwrap_or(Duration::from_millis(5));
+                let delay = iface.poll_delay(before_poll, &socket_set);
+                // The bridge just filled a socket after iface.poll(). Give
+                // smoltcp one turn to emit those bytes without rescheduling.
+                // Never spin on a timer, a full window, or a stalled sender.
+                if queued_data && !repolled && delay == Some(Duration::ZERO) {
+                    repolled = true;
+                    continue;
+                }
+                let mut next_duration = delay.unwrap_or(Duration::from_millis(5));
                 if let Some(at) = next_check {
                     next_duration = next_duration.min(at - before_poll);
                 }
@@ -568,6 +579,7 @@ impl TcpListenerRunner {
                     tokio::task::yield_now().await;
                 }
             }
+            repolled = false;
         }
     }
 }

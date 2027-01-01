@@ -740,6 +740,78 @@ fn short_read_initializes_only_the_bytes_dequeued() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn consecutive_writes_make_progress_with_only_one_output_slot() {
+    use std::future::poll_fn;
+    use tokio::sync::mpsc::channel;
+
+    let (tx, packets) = channel(8);
+    let (output, mut frames) = channel(1);
+    let (runner, mut listener) =
+        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(4096), 4096).unwrap();
+    let task = tokio::spawn(runner);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let dest = Target(3, 4321);
+        tx.send(dest.segment(0, None, false, b"")).await.unwrap();
+        let (mut stream, _, _) = listener.next().await.unwrap();
+        let base = dest.reply(&mut frames, 1, false).await.wrapping_add(1);
+        tx.send(dest.segment(1, Some(base), false, b"r"))
+            .await
+            .unwrap();
+        let mut byte = [0];
+        let mut read = ReadBuf::new(&mut byte);
+        poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, &mut read))
+            .await
+            .unwrap();
+        assert_eq!(read.filled(), b"r");
+
+        // The writer must yield repeatedly to the reader. Both the bridge
+        // and retransmit window wrap before we receive the final short tail.
+        let data: Vec<_> = (0..65549).map(|n| (n % 251) as u8).collect();
+        let write = async {
+            let mut written = 0;
+            while written < data.len() {
+                let n = poll_fn(|cx| Pin::new(&mut stream).poll_write(cx, &data[written..]))
+                    .await
+                    .unwrap();
+                assert_ne!(n, 0);
+                written += n;
+            }
+        };
+        let receive = async {
+            let mut received = 0;
+            while received < data.len() {
+                let frame = frames.recv().await.unwrap();
+                let ip = IpPacket::new_checked(frame.as_slice()).unwrap();
+                let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+                assert!(tcp.ack() && !tcp.rst() && !tcp.fin());
+                if tcp.payload().is_empty() {
+                    continue;
+                }
+                let start = (tcp.seq_number().0 as u32).wrapping_sub(base) as usize;
+                assert!(start <= received);
+                let end = start + tcp.payload().len();
+                assert_eq!(tcp.payload(), &data[start..end]);
+                received = received.max(end);
+                let ack = base.wrapping_add(received as u32);
+                tx.send(dest.segment(2, Some(ack), false, b""))
+                    .await
+                    .unwrap();
+            }
+        };
+        futures::join!(write, receive);
+        let ack = base.wrapping_add(data.len() as u32);
+        tx.send(dest.segment(2, Some(ack), true, b""))
+            .await
+            .unwrap();
+        dest.reply(&mut frames, 3, false).await;
+        dest.finish(&tx, &mut frames, &mut stream, 3, ack).await;
+    })
+    .await
+    .unwrap();
+    task.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn many_destinations_share_the_limits_but_wake_independently() {
     use std::future::poll_fn;
     use tokio::sync::mpsc::channel;
