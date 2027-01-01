@@ -25,6 +25,7 @@
 | Oxidepath | [2e7da51](https://github.com/Fu021/Oxidepath/actions/runs/53045285828) | `69f78587f320f0818fbd10558ebae3ac573524683de67b44f6f55f3a534d53ca` |
 | Oxidepath | [819ccee](https://github.com/Fu021/Oxidepath/actions/runs/53047773228) | `9ce5656eac1654b8b17c1f74e9ec184863c12f82011bd675edcf292298a39a19` |
 | Oxidepath | [ebbebf9](https://github.com/Fu021/Oxidepath/actions/runs/53056937837) | `c35508a42b1c2d854d245b67acd6ae34a930cf78941f81ddd480a1d2aeb84690` |
+| Oxidepath | [466c8f2](https://github.com/Fu021/Oxidepath/actions/runs/53059630973) | `463193d7bec99285b6f417496b6c1450c27cb7e2d62e049092e1e5d30f5af72a` |
 
 ## Naive 与 Sudoku v2
 
@@ -681,3 +682,15 @@ BBRv3 三轮中每条流的最小份额分别为 22.7%、22.8%、24.4%。总吞�
 | SOCKS5 双跳 | 6a86522 | 17.2 | 17.9 | 35.7 | 35.7 | 35.8 | 20.5 | 20.5 | 11 / 2011 / 11 |
 
 6a86522 比同批 5cfd4d8 的单跳与双跳峰值分别高 0.9 和 1.5 MiB，关闭 91 秒后高 0.6 和 0.5 MiB。全部文件描述符数回到空闲值。双跳峰值比 meow-rs 高 6.4 MiB，两个方向的峰值和关闭后 RSS 均低于 mihomo。
+
+## 尾网 DoH 客户端确认时机的 glibc 优化包复测
+
+[混合查询](doh-after.json)和[重复交接](doh-repeat.json)使用 `benchmarks/bench_tailnet_dns.py`，分别指定 `--queries 512 --concurrency 8 --rounds 3` 和 `--handoffs 8 --rounds 2 --h1-mode default`，两组均以 `5cfd4d8` 为 `--baseline`，候选为 `6a86522`。每轮混合查询由 HTTP/1.1 与 HTTP/2 各 512 个不同域名交错组成，表内各列分别取三轮中位数。交接用时单独从重复交接的 16 组测量中取中位数。
+
+| 程序 | 1,024 次查询总毫秒 | 进程 CPU 秒 | 空闲 / 峰值 / 15 秒后 RSS MiB | 源端口数 H1 / H2 | 并发交接完成组数 | 第二批复用连接数 | 交接毫秒 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| mihomo | 5466.7 | 0.97 | 49.4 / 74.2 / 74.2 | 34 / 1 | 16 / 16 | 82 / 96 | 46.16 |
+| 5cfd4d8 | 5387.6 | 0.48 | 27.0 / 29.1 / 29.0 | 39 / 1 | 16 / 16 | 96 / 96 | 85.74 |
+| 6a86522 | 2839.9 | 0.42 | 27.5 / 29.4 / 29.4 | 1 / 1 | 16 / 16 | 96 / 96 | 5.69 |
+
+此次三轮混合查询中，6a86522 对两个协议各只使用一个源端口。16 组默认服务端交接耗时范围为 5.18 到 7.53 毫秒。结论限于这台 Linux 主机与回环夹具，无法据此推算公网 DNS 时延。
