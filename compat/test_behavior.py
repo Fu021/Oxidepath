@@ -35,6 +35,36 @@ class RepeatTests(unittest.TestCase):
         for phase in phases[1:]:
             self.assertEqual(set(results[phase]), {"regular"})
 
+    def test_serial_comparisons_keep_both_reference_runs_and_their_logs(self):
+        phases = ["candidate", "reference-1", "reference-2"]
+        main = {"exercise_wireguard_confirmation", "exercise_wireguard_peer_reserved"}
+        script = "script:http3_probe_cases"
+        calls = []
+
+        def pool(session, selected, wanted, durations, jobs, directory):
+            calls.append((selected, wanted, jobs))
+            directory.mkdir()
+            observed = {}
+            for phase in selected:
+                keys = wanted if phase == "candidate" else wanted - {script}
+                observed[phase] = {key: {"results": {key: phase}} for key in keys}
+                for key in keys:
+                    (directory / f"{phase}@{key}.log").write_text(phase)
+            return observed
+
+        with TemporaryDirectory() as temp, patch.object(behavior, "pool", pool):
+            logs = Path(temp) / "first"
+            results = behavior.first_pass(None, phases, main | {"regular", script}, {}, 4, logs)
+            self.assertEqual(calls, [(phases, {"regular"}, 4), (phases, main | {script}, 1)])
+            for phase in phases:
+                expected = main | {"regular"}
+                if phase == "candidate":
+                    expected.add(script)
+                self.assertEqual(set(results[phase]), expected)
+                for key in expected:
+                    self.assertEqual(results[phase][key]["results"], {key: phase})
+                    self.assertEqual((logs / f"{phase}@{key}.log").read_text(), phase)
+
     def test_single_worker_and_single_group_need_no_extra_pool(self):
         script = "script:http3_probe_cases"
         for keys, jobs, expected in (({script}, 4, 1), ({script, "regular"}, 1, 1), ({"regular"}, 4, 4)):

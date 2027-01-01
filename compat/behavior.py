@@ -38,8 +38,13 @@ SCRIPT_DEADLINE = 1500
 THRESHOLDS = (60, 30, 15, 5, 0)
 DEFAULT_DURATION = 10
 # HTTP/3 夹具自身已并发运行多个连接，观察窗口只有 80 和 120 ms。
-# 不与同分片的其他进程争用 CPU，仍校验全部流及其关闭状态。
-SERIAL_SCRIPTS = {SCRIPT + "http3_probe_cases"}
+# WireGuard 两组在启动和定时换会话时检查每个包所属的阶段。
+# 等同分片的其他工作进程结束，保留全部首轮记录和断言。
+SERIAL_GROUPS = {
+    SCRIPT + "http3_probe_cases",
+    "exercise_wireguard_confirmation",
+    "exercise_wireguard_peer_reserved",
+}
 
 
 def scripts():
@@ -274,15 +279,18 @@ def baseline(golden, phase):
 
 
 def first_pass(session, phases, wanted, durations, jobs, directory):
-    """同一分片内先完成并行组，再运行对调度延迟敏感的独立脚本。"""
-    serial = wanted & SERIAL_SCRIPTS
+    """同一分片内先完成并行组，再运行对调度延迟敏感的组。"""
+    serial = wanted & SERIAL_GROUPS
     other = wanted - serial
     if not serial or not other or jobs == 1:
         return pool(session, phases, wanted, durations, jobs if other else 1, directory)
     records = pool(session, phases, other, durations, jobs, directory)
     separate = directory / "serial"
-    observed = pool(session, ["candidate"], serial, durations, 1, separate)
-    records["candidate"].update(observed["candidate"])
+    # 独立脚本只属于候选。主对照组必须保留安排的每一轮固定版观测。
+    selected = ["candidate"] if all(key.startswith(SCRIPT) for key in serial) else phases
+    observed = pool(session, selected, serial, durations, 1, separate)
+    for phase, entries in observed.items():
+        records[phase].update(entries)
     # 首轮日志仍在同一目录，异常时保留完整的首次差异及重跑记录。
     for log in separate.glob("*.log"):
         log.rename(directory / log.name)
