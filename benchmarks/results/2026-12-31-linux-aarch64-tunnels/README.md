@@ -29,6 +29,7 @@
 | Oxidepath | [6774af8](https://github.com/Fu021/Oxidepath/actions/runs/53062139551) | `9617735595879f552cc9ba23d94437027f5da253c799643c6399c6865e4e33cb` |
 | Oxidepath | [b774b00](https://github.com/Fu021/Oxidepath/actions/runs/53071223731) | `96ca5955f43d9ebfe0d71f9d225e70c7d733dccda0b12b0be31bac0ec8e58ee8` |
 | Oxidepath | [87fc12a](https://github.com/Fu021/Oxidepath/actions/runs/53077288792) | `ebcf3483cef2d3b8df353275160c2efa6f76266ff51e0f2ea24339ed85280228` |
+| Oxidepath | [57562d6](https://github.com/Fu021/Oxidepath/actions/runs/53081482904) | `4e24f0e6256f80ca32719c360fa3fcc07f37418a2e91f138b1110d25f5f666ba` |
 
 ## Naive 与 Sudoku v2
 
