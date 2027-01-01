@@ -23,6 +23,38 @@ fn numeric_error<E: serde::ser::Error>(error: impl std::fmt::Display) -> E {
     ))
 }
 
+// A valid JSON float keeps its input spelling. For YAML-only spellings
+// such as +1.2e-9, expand the shortest decimal without an exponent and
+// keep a fractional part even for whole numbers.
+fn fixed_decimal(number: serde_json::Number) -> String {
+    let text = number.to_string();
+    let Some((coefficient, exponent)) = text.split_once('e') else {
+        return text;
+    };
+    let mut out = String::new();
+    let magnitude = coefficient.strip_prefix('-').map_or(coefficient, |s| {
+        out.push('-');
+        s
+    });
+    let digits = magnitude.replace('.', "");
+    let point = 1 + exponent.parse::<i32>().expect("JSON float exponent");
+    if point <= 0 {
+        out.push_str("0.");
+        out.extend(std::iter::repeat_n('0', (-point) as usize));
+        out.push_str(&digits);
+    } else if point as usize >= digits.len() {
+        out.push_str(&digits);
+        out.extend(std::iter::repeat_n('0', point as usize - digits.len()));
+        out.push_str(".0");
+    } else {
+        let (whole, fraction) = digits.split_at(point as usize);
+        out.push_str(whole);
+        out.push('.');
+        out.push_str(fraction);
+    }
+    out
+}
+
 impl Serialize for Node {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         match &self.kind {
@@ -30,9 +62,8 @@ impl Serialize for Node {
             Kind::Scalar("!!bool", _) => serializer.serialize_bool(self.truthy()),
             Kind::Scalar("!!float", text) => {
                 let value = numbers::decimal(self).map_err(numeric_error)?;
-                if !value.is_finite() {
-                    return Err(serde::ser::Error::custom("invalid JSON number"));
-                }
+                let number = serde_json::Number::from_f64(value)
+                    .ok_or_else(|| serde::ser::Error::custom("invalid JSON number"))?;
                 // Preserve precision and exponent notation only if the entire
                 // numeric token is valid JSON. For 2 tagged as a float, emit 2.0.
                 if text.contains(['.', 'e', 'E'])
@@ -40,7 +71,9 @@ impl Serialize for Node {
                 {
                     return raw.serialize(serializer);
                 }
-                serializer.serialize_f64(value)
+                serde_json::value::RawValue::from_string(fixed_decimal(number))
+                    .map_err(serde::ser::Error::custom)?
+                    .serialize(serializer)
             }
             Kind::Scalar("!!int", _) => {
                 let (value, _) = numbers::integer(self).map_err(numeric_error)?;
@@ -114,7 +147,8 @@ fn scalar(node: &Node, pretty: bool, flow: bool) -> String {
     if text.starts_with('!') && !text.chars().any(char::is_control) {
         return format!("'{}'", text.replace(char::from(39), "''"));
     }
-    if flow && text.contains([',', '[', ']', '{', '}']) && !text.chars().any(char::is_control) {
+    if flow && text.contains([',', '[', ']', '{', '}', ':']) && !text.chars().any(char::is_control)
+    {
         return format!("'{}'", text.replace(char::from(39), "''"));
     }
     if node.tag() != "!!str"
@@ -134,7 +168,7 @@ fn scalar(node: &Node, pretty: bool, flow: bool) -> String {
         || text.starts_with("- ")
         || text.starts_with("? ")
         || matches!(text, "-" | "?" | "---" | "...")
-        || flow && text.contains([',', '[', ']', '{', '}'])
+        || flow && text.contains([',', '[', ']', '{', '}', ':'])
         || crate::config::yaml::resolve_plain("", text).0 != "!!str"
     {
         return quote(text);

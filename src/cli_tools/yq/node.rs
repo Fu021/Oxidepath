@@ -129,6 +129,15 @@ impl Node {
         }
     }
 
+    /// The scalar spelling used by ordering and grouping. Aliases use
+    /// their name without the YAML marker. Collections have no scalar value.
+    pub fn value_text(&self) -> &str {
+        self.alias()
+            .and_then(|name| name.strip_prefix('*'))
+            .or_else(|| self.text())
+            .unwrap_or_default()
+    }
+
     pub fn array_index(&self, len: usize) -> super::Result<usize> {
         let text = self.text().unwrap_or_default();
         let index = text.parse::<isize>().map_err(|_| {

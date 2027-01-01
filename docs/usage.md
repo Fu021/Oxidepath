@@ -149,6 +149,8 @@ oxidepath yq '.proxies[-2:] | .[].name' config.yaml
 oxidepath yq '(.proxies[].port) += 100' config.yaml
 oxidepath yq -n --expression '-2 * 4'
 oxidepath yq '.proxies | group_by(.type)' config.yaml
+oxidepath yq '.proxies | sort_by(.type, .name) | map(.name)' config.yaml
+oxidepath yq '.proxies | unique_by(.name)' config.yaml
 oxidepath yq '.proxies[] | if .udp then .name else select(false) end' config.yaml
 FIELD='.dns.enable' oxidepath yq 'eval(strenv(FIELD)) = true' config.yaml
 oxidepath yq '.proxies[] | split_doc' config.yaml
@@ -171,6 +173,7 @@ oxidepath yq -i '.mixed-port = 7890 | .dns.enable = true' config.yaml
 - `-n` 从空值开始，`-N` 隐藏文档分隔符，`-P` 展开行内集合，`-e` 在结果为空或所有值均为 `false` 或 `null` 时返回 1。
 - 算术运算符 `+`、`-`、`*`、`/` 和 `%` 同级，从右向左结合。`8 / 2 + 2` 得到 `2`，`(8 / 2) + 2` 得到 `6`。建议显式写括号，并在运算符两侧留空格，避免把 `.port/2` 读成名为 `port/2` 的键。以负号开头时可以用 `--expression` 指定表达式。
 - 对 YAML 整数字段加 `2` 时，`0644` 按十进制得到 `646`，`0x2f` 和 `0o640` 分别得到 `0x31` 和 `0o642`。这些规则只用于 `yq` 运算。配置加载器对旧式八进制的处理不变。
+- `sort_by(.type, .name)` 先按类型排序，类型相同时再按名称排序。所有排序键都相同的节点保持输入顺序。`unique_by(.name)` 保留同名节点中的第一条，`group_by(.type)` 按类型第一次出现的顺序分组。标量去重和分组看原始文本，数字 `80` 与字符串 `"80"` 归为一组，`80.0` 另成一组。
 - `line`、`column` 返回 YAML 节点的行、列，从 1 开始。读取 JSON 格式输入或新建的字段时返回 0。`parent` 取上一级，`parents` 从近到远列出所有父节点。`document_index`（`di`）和 `file_index`（`fi`）从 0 开始。
 - `root` 返回当前文档的根节点。`.dns as $d` 保存取值时的副本，`.dns ref $d` 让 `$d` 指向原文档里的位置。要在多个节点上修改同一个属性并输出一份配置，优先用 `with`。对多个匹配项使用 `ref` 可能输出多份结果。
 - `to_unix` 把日期或时间戳换成 Unix 秒，`from_unix` 将秒数转成时间戳。`tz("Asia/Shanghai")` 按命名时区换算。格式字符串使用 Go 的参考时间，例为 `2006-01-02 15:04:05`。不同输入格式可用 `with_dtf("02/01/2006"; to_unix)`，仅影响括号内的表达式。

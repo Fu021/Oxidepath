@@ -271,6 +271,65 @@ fn predicates_and_collections_preserve_order_and_missing_values() {
 }
 
 #[test]
+fn ordering_uses_every_key_while_grouping_uses_the_first_scalar_spelling() {
+    let source = r#"items: [{name: c, port: 80}, {name: a, port: 80}, {name: b, port: 40}]"#;
+    assert_eq!(
+        query(&[".items | sort_by(.port, .name) | map(.name)"], source).unwrap(),
+        "[b, a, c]\n"
+    );
+    assert_eq!(
+        query(&[".items | map(.name, .port)"], source).unwrap(),
+        "[c, a, b, 80, 80, 40]\n"
+    );
+    let ports = r#"[80, "80", 80.0, "80.0", 80, 080]"#;
+    assert_eq!(query(&["unique"], ports).unwrap(), "[80, 80.0, 080]\n");
+    assert_eq!(
+        query(&["group_by(.) | map(length)"], ports).unwrap(),
+        "- 3\n- 2\n- 1\n"
+    );
+    let mixed = "nodes: [{n: 5}, {n: null}, {n: ~}]\n";
+    assert_eq!(query(&[".nodes |= sort_by(.n[])"], mixed).unwrap(), mixed);
+}
+
+#[test]
+fn stable_sort_spans_multiple_runs_and_does_not_require_a_total_order() {
+    let entries: Vec<_> = (0..137)
+        .map(|n| format!("{{p: {}, n: {n}}}", n % 7))
+        .collect();
+    let source = format!("[{}]", entries.join(", "));
+    let mut positions: Vec<usize> = (0..entries.len()).collect();
+    positions.sort_by_key(|n| n % 7);
+    let sorted = positions.iter().map(usize::to_string).collect::<Vec<_>>();
+    assert_eq!(
+        query(&["sort_by(.p) | map(.n)"], &source).unwrap(),
+        format!("[{}]\n", sorted.join(", "))
+    );
+    let cyclic = format!(r#"[{}]"#, [r#"2, 10, "11""#; 80].join(", "));
+    assert_eq!(query(&["sort | length"], &cyclic).unwrap(), "240\n");
+}
+
+#[test]
+fn decimal_ties_and_yaml_only_numbers_survive_json_output() {
+    assert_eq!(
+        query(&["1125899906842625 / 8"], "{}").unwrap(),
+        "1.4073748835532812e+14\n"
+    );
+    assert_eq!(
+        query(&["-oj", "-I0", "."], "rate: +1.2e-9\n").unwrap(),
+        "{\"rate\":0.0000000012}\n"
+    );
+    assert_eq!(
+        query(&[r#""00090" | tonumber | tag"#], "{}").unwrap(),
+        "!!int\n"
+    );
+    assert_eq!(
+        query(&[r#""0b101" | tonumber"#], "{}").unwrap_err(),
+        "cannot convert value to number"
+    );
+    assert_eq!(query(&["[] | .[5] - 2"], "{}").unwrap(), "2\n");
+}
+
+#[test]
 fn regexp_matches_and_template_data_are_bounded_and_typed() {
     assert_eq!(
         query(&[r#".name | match("试").offset"#], "name: 测试\n").unwrap(),

@@ -150,7 +150,7 @@ impl Val {
             Self::Null => "null".into(),
             Self::Bool(flag) => flag.to_string(),
             Self::Int(int) => int.to_string(),
-            Self::Float(float) => number::format(*float),
+            Self::Float(float) => crate::go_number::format_float(*float),
             Self::Str(text) => text.clone(),
             Self::Seq(_) | Self::Map(_) => encode_yaml(self),
         }
@@ -188,7 +188,7 @@ fn yaml_node(value: &Val) -> emit::Node<'_> {
         Val::Float(float) if float.is_nan() => emit::Node::Literal(".nan".into()),
         Val::Float(f64::INFINITY) => emit::Node::Literal(".inf".into()),
         Val::Float(f64::NEG_INFINITY) => emit::Node::Literal("-.inf".into()),
-        Val::Float(float) => emit::Node::Literal(number::format(*float)),
+        Val::Float(float) => emit::Node::Literal(crate::go_number::format_float(*float)),
         Val::Str(text) => emit::Node::Str(text),
         Val::Seq(items) => emit::Node::Seq(items.iter().map(yaml_node).collect()),
         Val::Map(entries) => {

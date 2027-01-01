@@ -7,6 +7,7 @@ import stat
 import subprocess
 import tempfile
 
+from yq_collections import check_collections
 from yq_dates import check_dates
 from yq_numbers import check_numbers
 from yq_references import (
@@ -61,7 +62,16 @@ YQ_DEVIATIONS = {
                           "Hint: Most often you'll want to use '|=' over '=' for this operation\n"],
     "yq-env-nested-default": [0, "${OXIDE_YQ_KEY}\n", ""],
     # Do not include a potentially private configuration value in stderr.
-    "yq-math-value-text-cast": [1, "", "Error: cannot convert value to number\n"],
+    **dict.fromkeys((
+        "yq-math-value-text-cast",
+        "yq-numparse-binary-value", "yq-numparse-binary-next", "yq-numparse-binary-kind",
+        "yq-fallback-bin-cast", "yq-fallback-plus-bin-cast", "yq-fallback-neg-bin-cast",
+        "yq-fallback-max-cast", "yq-fallback-max-typed",
+    ), [1, "", "Error: cannot convert value to number\n"]),
+    # Probing an array sort key must not change unrelated null fields into empty lists.
+    "yq-distinct-missing-seq": [
+        0, '[{}, {n: null}, {n: "null"}, {n: ""}, {n: ~}, {n: a}, {n: 1}, {n: "1"}, {n: [a]}]\n', "",
+    ],
 }
 
 QUERIES = {
@@ -1606,6 +1616,7 @@ def exercise_yq(binary):
         check_all_comments(check)
         check_dates(check)
         check_numbers(check)
+        check_collections(check)
         check_conditions(check)
         check_dynamic_paths(check)
         check_interpolations(check)

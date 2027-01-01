@@ -65,6 +65,12 @@ fn text(node: &Node) -> Result<&str> {
 }
 
 pub(super) fn order(left: &Node, right: &Node) -> Ordering {
+    if left.alias().is_some() || right.alias().is_some() {
+        return left.value_text().cmp(right.value_text());
+    }
+    if left.is_null() && right.is_null() {
+        return left.text().cmp(&right.text());
+    }
     if left.is_null() || right.is_null() {
         return right.is_null().cmp(&left.is_null());
     }
@@ -87,7 +93,7 @@ pub(super) fn order(left: &Node, right: &Node) -> Ordering {
             .partial_cmp(&b.as_f64())
             .unwrap_or(Ordering::Equal);
     }
-    left.text().cmp(&right.text())
+    left.value_text().cmp(right.value_text())
 }
 
 // Sorting also accepts mixed types. Relational expressions and extrema
@@ -426,11 +432,11 @@ pub(super) fn function(name: &str, node: &Node, args: &[Node]) -> Result<Node> {
         }
         ("to_string" | "tostring", []) => Node::string(text(node)?),
         ("to_number" | "tonumber", []) => {
-            let n = Node::plain(text(node)?.into());
-            if n.number().is_none() {
-                return Err("cannot convert value to number".into());
+            if numbers::numeric(node) {
+                node.clone()
+            } else {
+                numbers::from_text(text(node)?)?
             }
-            n
         }
         ("length", []) if node.alias().is_some() => Node::int(0),
         ("type" | "tag", []) if node.alias().is_some() => Node::string(""),
@@ -515,26 +521,6 @@ pub(super) fn function(name: &str, node: &Node, args: &[Node]) -> Result<Node> {
         ("upcase", []) => Node::string(text(node)?.to_uppercase()),
         ("downcase", []) => Node::string(text(node)?.to_lowercase()),
         ("trim", []) => Node::string(text(node)?.trim()),
-        ("sort" | "reverse" | "unique", []) => {
-            let mut node = node.clone();
-            let Kind::Seq(items) = &mut node.kind else {
-                return Err(format!("only arrays are supported for {name}"));
-            };
-            match name {
-                "sort" => items.sort_by(order),
-                "reverse" => items.reverse(),
-                _ => {
-                    let mut unique = Vec::new();
-                    for item in items.drain(..) {
-                        if !unique.iter().any(|old| item.equal(old)) {
-                            unique.push(item);
-                        }
-                    }
-                    *items = unique;
-                }
-            }
-            node
-        }
         _ => {
             return Err(format!(
                 "unsupported expression {name:?} or invalid argument count"

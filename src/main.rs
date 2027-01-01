@@ -12,6 +12,7 @@ mod egress;
 mod files;
 mod go_base64;
 mod go_netip;
+mod go_number;
 mod go_regexp;
 mod go_time;
 mod go_url;

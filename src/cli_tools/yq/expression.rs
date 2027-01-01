@@ -581,6 +581,9 @@ impl Parser<'_> {
                 }
             }
         }
+        if name == "first" && args.is_empty() {
+            return Err("'|' expects 2 args but there is 1".into());
+        }
         if args.is_empty() && matches!(name.as_str(), "error" | "sortKeys" | "sort_keys") {
             return Err(format!("'{name}' expects 1 arg but received none"));
         }

@@ -556,7 +556,119 @@ def check_numeric_output(check):
         )
 
 
+def check_precision(check):
+    values = {
+        "even": "140737488355328.125",
+        "odd": "140737488355328.375",
+        "neg": "-140737488355328.125",
+        "smaller": "-0.000019073486328125",
+        "zeros": "0.000100",
+        "large": "1000000.00",
+        "small": "5e-324",
+        "max": "1.7976931348623157e+308",
+        "exp": "-3.777E+12",
+        "separators": "50_000.0",
+        "point": ".125",
+        "short": "1.",
+        "plus": "+234.500",
+        "plus-exp": "+1.2e-09",
+        "minus": "-0.0",
+        "minus-zero": "-0",
+        "minus-pad": "-0644",
+        "pad": "00.234",
+        "negh": "-0x10",
+        "negeo": "-0o70",
+        "giant": "9007199254740993",
+        "low": "3.141592653589793",
+    }
+    for name, v in values.items():
+        source = f"timeout: {v}\n"
+        for part, expr in {
+            "mul": ".timeout * 1",
+            "half": ".timeout / 2",
+            "tag": ".timeout | tag",
+            "text": ".timeout | tostring",
+            "as-int": ".timeout | to_number",
+            "compare": ".timeout > 1",
+            "eq": ".timeout == 1",
+        }.items():
+            check(f"precision-{name}-{part}", expr, data=source)
+        for part, expr in {"json": ".", "quot": ".timeout / 2", "scaled": ".timeout * 1"}.items():
+            check(f"precision-{name}-{part}", "-oj", "-I0", expr, data=source)
+    for name, v in {
+        **values,
+        "hex": "0x30",
+        "decimal": "0644",
+        "octal": "0o640",
+        "binary": "0b101",
+        "separated": "1_000",
+    }.items():
+        for part, expr in {
+            "value": ".v | tonumber",
+            "next": "(.v | tonumber) + 1",
+            "kind": ".v | tonumber | tag",
+        }.items():
+            check(f"numparse-{name}-{part}", expr, data=f'v: "{v}"\n')
+    for name, expr in {
+        "even": "1125899906842625 / 8",
+        "upper": "1125899906842627 / 8",
+        "lower": "1125899906842623 / 8",
+        "short": "5 / 1000000000",
+        "negative": "(0 - 1125899906842625) / 8",
+        "scale": "1.23 * 1000000",
+    }.items():
+        check(f"precision-division-{name}", expr, data="a: 1\n")
+        check(
+            f"precision-edit-{name}",
+            "-i",
+            f".timeout = ({expr})",
+            "in.yaml",
+            data="",
+            original="timeout: 30 # seconds\n",
+        )
+
+
+def check_fallback(check):
+    vals = {
+        "exp": "+1.2e-9",
+        "tiny": "+1e-21",
+        "edge": "+5e-324",
+        "large": "+1.2345e+23",
+        "int": "+1e6",
+        "even": "+140737488355328.125",
+        "pad": "00.4e-8",
+        "padint": "00090",
+        "zero": "-00.0",
+        "point": "-.7",
+        "trail": "30.",
+        "exp-point": "-.25e-8",
+        "precise": "1_000.001_000",
+        "padded-decimal": "00.2340",
+        "bin": "0b101",
+        "plus-bin": "+0b0110",
+        "neg-bin": "-0b10",
+        "hex": "0x70",
+        "octal": "0o22",
+        "legacy": "0070",
+        "overflow": "9223372036854775808",
+        "negative": "-9223372036854775809",
+        "zero-hex": "-0x000",
+        "zero-oct": "0o00",
+        "neg": "-1.0e+20",
+        "partial": "2.e3",
+        "lower": "1E-6",
+        "max": "1.80e308",
+    }
+    for label, value in vals.items():
+        check("fallback-" + label + "-json", "-oj", "-I0", ".", data="rate: " + value + "\n")
+        check("fallback-" + label + "-cast", ".rate | tonumber | [., tag]", data=f'rate: "{value}"\n')
+        check("fallback-" + label + "-typed", ".rate | tonumber | [., tag]", data=f"rate: {value}\n")
+        check("fallback-" + label + "-add", ".rate + 1", data=f"rate: {value}\n")
+
+
 def check_numbers(check):
     check_port_arithmetic(check)
     check_operands(check)
     check_numeric_output(check)
+    check_precision(check)
+    check_fallback(check)

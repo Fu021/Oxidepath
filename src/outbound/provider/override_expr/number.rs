@@ -1,7 +1,7 @@
 //! override-expr 数字字符串的类型、舍入和输出。整数优先，浮点按 Go 的双精度规则处理。
 use std::borrow::Cow;
 
-use super::{Number, Val};
+use super::Val;
 
 pub(super) fn parse(text: &str) -> Option<Val> {
     let (radix, digits) =
@@ -128,40 +128,6 @@ fn rounded(value: u64, scale: i64, tail: bool) -> Option<f64> {
     number.is_finite().then_some(number)
 }
 
-pub(super) fn format(value: f64) -> String {
-    let Some(number) = Number::from_f64(value) else {
-        return if value.is_nan() {
-            "NaN"
-        } else if value.is_sign_negative() {
-            "-Inf"
-        } else {
-            "+Inf"
-        }
-        .to_owned();
-    };
-    // serde_json 的最短表示在等距时选择偶数末位。只调整指数范围及位数。
-    let mut text = number.to_string();
-    if text.ends_with(".0") {
-        text.truncate(text.len() - 2);
-    }
-    if value == 0.0 || (1e-4..1e6).contains(&value.abs()) {
-        return text;
-    }
-    if let Some((mantissa, power)) = text.split_once('e') {
-        return format!("{mantissa}e{:+03}", power.parse::<i32>().unwrap());
-    }
-    let sign = if value.is_sign_negative() { "-" } else { "" };
-    let unsigned = text.trim_start_matches('-');
-    let point = unsigned.find('.').unwrap_or(unsigned.len());
-    let digits = unsigned.replace('.', "");
-    let first = digits.trim_start_matches('0');
-    let power = point as i32 - (digits.len() - first.len()) as i32 - 1;
-    let head = first.trim_end_matches('0');
-    let (leading, rest) = head.split_at(1);
-    let dot = if rest.is_empty() { "" } else { "." };
-    format!("{sign}{leading}{dot}{rest}e{power:+03}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,23 +195,6 @@ mod tests {
     }
 
     #[test]
-    fn float_text_preserves_zero_and_uses_shortest_even_mantissa() {
-        for (number, expected) in [
-            (-0.0, "-0"),
-            (1e-4, "0.0001"),
-            (1e-5, "1e-05"),
-            (9e5, "900000"),
-            (1e6, "1e+06"),
-            (-1234567.8, "-1.2345678e+06"),
-            ((1u64 << 47) as f64 + 0.125, "1.4073748835532812e+14"),
-            (f64::from_bits(1), "5e-324"),
-            (f64::MAX, "1.7976931348623157e+308"),
-        ] {
-            assert_eq!(format(number), expected);
-        }
-    }
-
-    #[test]
     fn hex_input_and_decimal_output_round_trip_across_exponent_range() {
         for power in 0..=2046_u64 {
             let scale = power.max(1) as i32 - 1023 - 52;
@@ -260,7 +209,7 @@ mod tests {
                     panic!("{hex}")
                 };
                 assert_eq!(actual.to_bits(), (power << 52) | fraction, "{hex}");
-                let text = format(actual);
+                let text = crate::go_number::format_float(actual);
                 assert_eq!(
                     text.parse::<f64>().unwrap().to_bits(),
                     actual.to_bits(),

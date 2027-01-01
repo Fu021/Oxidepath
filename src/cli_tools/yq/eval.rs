@@ -2,6 +2,7 @@
 //! use those paths on a copy-on-write tree after selection has finished.
 mod dates;
 mod flow;
+mod ordering;
 mod paths;
 mod references;
 mod traversal;
@@ -128,19 +129,13 @@ impl Row {
         Some(self.child(Step::Key(key.to_owned()), value.unwrap_or_else(Node::null)))
     }
 
-    // Lookup can return a writable placeholder. In arithmetic, an absent
-    // mapping field produces no operand. A written null is still an operand.
-    fn missing_field(&self) -> bool {
-        self.attached
-            && self.node.is_null()
-            && matches!(self.path.last(), Some(Step::Key(key))
-                if self.parent(1).and_then(|p| p.key(key, false)).is_none())
+    fn array_indexed_by(&self, key: &Node) -> bool {
+        matches!(self.node.kind, Kind::Seq(_)) || self.node.is_null() && key.tag() == "!!int"
     }
 
     fn index(&self, key: &Node, create: bool) -> Result<Option<Self>> {
         let text = key.text().unwrap_or_default();
-        if !(matches!(self.node.kind, Kind::Seq(_)) || self.node.is_null() && key.tag() == "!!int")
-        {
+        if !self.array_indexed_by(key) {
             return Ok(self.key(text, create));
         }
         let items = match &self.node.kind {
@@ -221,6 +216,9 @@ struct Context<'a> {
     options: &'a Options,
     variables: HashMap<String, Option<Row>>,
     read_only: bool,
+    // In an arithmetic operand, an absent map key has no value, but
+    // subscripting past the end of a sequence still produces null.
+    omit_missing_keys: bool,
     date_layout: Option<Rc<str>>,
     dynamic_depth: u8,
     dynamic_work: &'a Cell<usize>,
@@ -232,6 +230,7 @@ pub(super) fn evaluate(expr: &Expr, docs: &[Document<'_>], options: &Options) ->
         options,
         variables: HashMap::new(),
         read_only: false,
+        omit_missing_keys: false,
         date_layout: None,
         dynamic_depth: 0,
         dynamic_work: &Cell::new(0),
@@ -427,7 +426,9 @@ impl Context<'_> {
         let mut result = Vec::new();
         for target in targets {
             for key in &keys {
-                result.extend(target.lookup(&key.node, !self.read_only, self.options)?);
+                let create = !self.read_only
+                    && (!self.omit_missing_keys || target.array_indexed_by(&key.node));
+                result.extend(target.lookup(&key.node, create, self.options)?);
             }
         }
         Ok(result)
@@ -465,7 +466,8 @@ impl Context<'_> {
                     result.push(Row::standalone(Node::string(self.interpolate(text, &row)?)))
                 }
                 Expr::Key(key) => {
-                    result.extend(row.lookup(&Node::string(key), !self.read_only, self.options)?);
+                    let create = !self.read_only && !self.omit_missing_keys;
+                    result.extend(row.lookup(&Node::string(key), create, self.options)?);
                 }
                 Expr::Subscript(base, index) => {
                     result.extend(self.subscript(base, index, vec![row])?);
@@ -539,12 +541,20 @@ impl Context<'_> {
                     result.extend(self.fallback(left, right, vec![row])?);
                 }
                 Expr::Binary(op, left, right) => {
-                    let mut lhs = self.eval(left, vec![row.clone()])?;
-                    let mut rhs = self.eval(right, vec![row.clone()])?;
-                    if matches!(op.as_ref(), "+" | "-" | "/" | "%") || op.starts_with('*') {
-                        lhs.retain(|v| !v.missing_field());
-                        rhs.retain(|v| !v.missing_field());
-                    }
+                    // Arithmetic reads its operands without creating missing keys,
+                    // including intermediate stages such as ".port | tostring".
+                    let arithmetic =
+                        matches!(op.as_ref(), "+" | "-" | "/" | "%") || op.starts_with('*');
+                    let mut reader;
+                    let scope = if arithmetic && !self.omit_missing_keys && !self.read_only {
+                        reader = self.clone();
+                        reader.omit_missing_keys = true;
+                        &reader
+                    } else {
+                        self
+                    };
+                    let mut lhs = scope.eval(left, vec![row.clone()])?;
+                    let mut rhs = scope.eval(right, vec![row.clone()])?;
                     if self.read_only && matches!(op.as_ref(), "==" | "!=") {
                         if lhs.is_empty() {
                             lhs.push(row.value(Node::null()));
@@ -765,7 +775,6 @@ impl Context<'_> {
                 }
                 Node::bool(value)
             }
-            ("first", []) => return Err("'|' expects 2 args but there is 1".into()),
             ("first" | "filter", [expr]) => {
                 let mut selected = Vec::new();
                 let mut context = self.clone();
@@ -790,40 +799,22 @@ impl Context<'_> {
                 result.kind = Kind::Seq(selected);
                 result
             }
-            ("group_by", [expr]) => {
-                let mut groups: Vec<Vec<Node>> = Vec::new();
-                let mut positions = HashMap::new();
-                for item in row.children()? {
-                    let key = output::json(&self.one(expr, &item)?, 0)?;
-                    let index = *positions.entry(key).or_insert_with(|| {
-                        groups.push(Vec::new());
-                        groups.len() - 1
-                    });
-                    groups[index].push(item.node);
-                }
-                Node::seq(groups.into_iter().map(Node::seq).collect())
-            }
-            ("sort_by" | "unique_by", [expr]) => {
-                let mut keyed = row
-                    .children()?
-                    .into_iter()
-                    .map(|item| Ok((self.one(expr, &item)?, item.node)))
-                    .collect::<Result<Vec<_>>>()?;
-                if name == "sort_by" {
-                    keyed.sort_by(|(a, _), (b, _)| ops::order(a, b));
-                } else {
-                    let mut seen = std::collections::HashSet::new();
-                    let mut distinct = Vec::new();
-                    for (key, value) in keyed {
-                        if seen.insert(output::json(&key, 0)?) {
-                            distinct.push((key, value));
-                        }
-                    }
-                    keyed = distinct;
-                }
-                let mut result = row.node.clone();
-                result.kind = Kind::Seq(keyed.into_iter().map(|(_, value)| value).collect());
-                result
+            ("group_by", [expr]) => self.grouped(&row, expr)?,
+            ("sort", []) => self.sorted(&row, None)?,
+            ("sort_by", [expr]) => self.sorted(&row, Some(expr))?,
+            ("unique", []) => self.unique(&row, None)?,
+            ("unique_by", [expr]) => self.unique(&row, Some(expr))?,
+            ("reverse", []) => {
+                let mut node = row.node.clone();
+                let Kind::Seq(items) = &mut node.kind else {
+                    return Err(format!(
+                        "node at path [{}] is not an array (it's a {})",
+                        row.display_path(),
+                        row.node.tag()
+                    ));
+                };
+                items.reverse();
+                node
             }
             ("sort_keys" | "sortKeys", [expr]) => {
                 let mut node = row.node.clone();
@@ -831,7 +822,7 @@ impl Context<'_> {
                 for target in self.eval(expr, vec![outer])? {
                     let mut value = target.node.clone();
                     if let Kind::Map(map) = &mut value.kind {
-                        map.sort_by(|(a, _), (b, _)| ops::order(a, b));
+                        ordering::sort_keys(map);
                         edit(
                             &mut node,
                             target.source_path().ok_or("expected a path")?,
@@ -888,12 +879,19 @@ impl Context<'_> {
                 return Ok(());
             }
             ("map", [expr]) => {
-                let mut items = Vec::new();
-                for child in row.children()? {
-                    items.extend(self.eval(expr, vec![child])?.into_iter().map(|r| r.node));
+                let children = row.children()?;
+                if children.is_empty() {
+                    match row.node.kind {
+                        Kind::Scalar(..) => Node::seq(Vec::new()),
+                        _ => row.node.clone(),
+                    }
+                } else {
+                    let items = self.eval(expr, children)?;
                     check_count(items.len())?;
+                    let mut result = Node::seq(items.into_iter().map(|v| v.node).collect());
+                    result.style = row.node.style;
+                    result
                 }
-                Node::seq(items)
             }
             ("del", [expr]) => {
                 out.push(self.update(row, expr, None)?);
@@ -978,7 +976,8 @@ impl Context<'_> {
             "keys" => Row::standalone(value),
             "length" | "tag" | "kind" | "type" | "path" | "is_key" | "di" | "documentIndex"
             | "document_index" | "file_index" | "line" | "column" | "fi" | "fileIndex"
-            | "filename" | "sort" | "reverse" | "upcase" | "downcase" => row.derived(value),
+            | "filename" | "sort" | "sort_by" | "unique" | "unique_by" | "group_by" | "reverse"
+            | "upcase" | "downcase" => row.derived(value),
             _ if row.partition.is_some() => row.derived(value),
             _ => row.value(value),
         };

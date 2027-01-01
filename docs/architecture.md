@@ -6,6 +6,8 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 
 `yq` 直接处理有序的 YAML 事件或 JSON 输入，复用 `config/yaml.rs` 的标量解析规则和别名键处理。遇到 Go 输出的 `*key: value` 时，只在解析器报错的别名处补上冒号前的分隔空格。每个输入最多重试 16 次，防止反复解析过多。查询结果保留来源文档和路径。`input/location.rs` 计算 YAML 源行列，坐标放在共享节点内。替换字段时保留原位置，生成的新值默认没有位置。写入时先选出目标，再按路径修改共享节点。`del` 按路径逆序删除，避免较小下标引起偏移。`delpaths` 按给定顺序解释每个下标并限制所有路径的累计扩容。`eval/traversal.rs` 按来源路径读取别名和合并字段。`eval/paths.rs` 负责按路径赋值、键和极值的定位、按选区应用修改。临时集合有自己的键与下标，修改它们不会写回原树。`anchors.rs` 在修改后重连引用，在 `explode` 和 JSON 输出时展开模板。输入和修改后均限制展开深度、节点数和文本量。`eval/flow.rs` 处理条件分支、动态表达式和文档拆分。拆分后的编号与原始文件索引分开保存。动态表达式共用调用者的文件和环境变量开关，最多嵌套 8 层，按输入行数、选中表达式数量和重复次数累计工作量。`ops/pivot.rs` 在为稀疏列表分配整张表之前检查总单元格数，`ops/codec.rs` 处理字符串编码。`ops/merge.rs` 按合并标记处理映射和数组，保留注释、样式和显式标签。`metadata.rs` 处理标签、锚点名称、样式和注释，`strings.rs` 处理正则捕获和环境替换。`input.rs` 将 YAML 前置配置和正文分离。原地编辑先重新解析输出。YAML 逐项核对显式标签、锚点、别名指向和实际输出的注释，JSON 对照展开后的结构。使用 `-f process` 时再拼回未经解析的正文。文件操作和环境变量读取只在用户显式调用子命令时可用。`eval/references.rs` 用文档编号和路径跟踪可写引用，`eval/dates.rs` 在表达式作用域内解释日期格式与时区，不修改进程的时区。代理运行时的配置解析关闭注释事件，不持有这套编辑树。
 
+`cli_tools/yq/numbers.rs` 按原标量文本进行数值运算。`eval/ordering.rs` 分别处理类型比较和按原始文本分组。混合数字和字符串时，数字之间比大小，跨类型比文本，这种关系可能不具传递性。实现按短段插入排序，再逐轮归并索引，避免把非全序比较交给要求全序的排序函数。
+
 ## 流量与配置边界
 
 进程正常退出时，`runtime.rs` 在退出脚本之后同时取消各 QUIC 监听器的 UDP 任务。任务沿用重载时的端点关闭流程，先向客户端发出关闭通知，再回收连接。总等待时间包括取得服务表锁的时间，任务执行期间不持有这把锁。
@@ -30,6 +32,7 @@ Oxidepath 以一个 Cargo 包构建独立的 Rust 代理内核。`main.rs` 按 G
 | Go `encoding/base64` | `go_base64.rs` 提供标准与 URL 字母表、有无填充四种解码，按 Go 非严格模式忽略换行并接受末位非零填充位，认证头、密钥、分享链接和传输载荷的解码都经由它。 |
 | `github.com/dlclark/regexp2` | `regexp2/` 移植 .NET 风格正则的解析、语法树化简、字节码生成和回溯执行，以及替换串展开，供 `DOMAIN-REGEX`、`PROCESS-*-REGEX`、代理组与订阅的名称筛选和 `proxy-name` 改名使用。`regexp2/unicode_tables.rs` 由 `compat/regexp2_unicode.go` 用固定版构建所用的 Go 工具链（Unicode 15.0.0）生成。 |
 | Go `regexp`（RE2） | `go_regexp/` 移植 Go 1.26 `regexp/syntax` 的解析器和 `ReplaceAllString`/`Expand`，按 Go 的规则校验语法、展开字符类与大小写折叠，再交给 `regex` crate 匹配，供 `override-expr` 的 `test`/`sub`、GeoSite 正则域名和 Hysteria2 Realm 名称模式使用。`go_regexp/tables.rs` 由 `compat/go_regexp_unicode.go` 生成，区间表与 `regexp2/` 共用。 |
+| Go `strconv.FormatFloat` | `go_number.rs` 为 `yq` 和订阅覆写表达式共用，保留负零，最短十进制表示在等距时取偶数末位。 |
 | Go `time.Time` | `go_time.rs` 统一控制器的 UTC 时间格式。代理与规则订阅、规则命中、连接和测速历史保留纳秒精度，省略小数末尾的零。 |
 | Go `net/url` | `go_url.rs` 移植 Go 1.26 `url.Parse`、`Userinfo.String`、`EscapedPath`、`ParseQuery` 与 `PathUnescape`，代理订阅的分享链接按它解析主机、端口、用户信息、片段和查询参数。 |
 | `common/structure/` | `config/structure.rs`。字段表 `config/structure/schema.rs` 由 `compat/structure_schema.py` 从固定版源码生成，节点、命名监听器、代理组和订阅在类型化解析前按它规范化键名与取值。 |

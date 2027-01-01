@@ -20,7 +20,10 @@ fn without_separators(text: &str) -> Cow<'_, str> {
 }
 
 pub(super) fn integer(node: &Node) -> Result<(i64, u32)> {
-    let text = node.text().ok_or("expected integer")?;
+    parse_integer(node.text().ok_or("expected integer")?)
+}
+
+fn parse_integer(text: &str) -> Result<(i64, u32)> {
     let digits = without_separators(text);
     let unsigned = digits.strip_prefix('-').unwrap_or(&digits);
     let (radix, body) = if let Some(hex) = unsigned
@@ -58,6 +61,22 @@ pub(super) fn decimal(node: &Node) -> Result<f64> {
         .map_err(|_| format!("strconv.ParseFloat: parsing {text:?}: invalid syntax"))
 }
 
+// The string converter tries a decimal or prefixed integer before a
+// float. The YAML resolver uses different rules for e.g. "00090" and
+// "0b101". Already typed scalars keep their original type.
+pub(super) fn from_text(text: &str) -> Result<Node> {
+    if parse_integer(text).is_ok() {
+        return Ok(Node::int(text));
+    }
+    if without_separators(text)
+        .parse::<f64>()
+        .is_ok_and(f64::is_finite)
+    {
+        return Ok(Node::scalar("!!float", text));
+    }
+    Err("cannot convert value to number".into())
+}
+
 fn format_integer(value: i64, radix: u32) -> Node {
     let sign = if value < 0 { "-" } else { "" };
     let magnitude = value.unsigned_abs();
@@ -66,29 +85,6 @@ fn format_integer(value: i64, radix: u32) -> Node {
         8 => Node::int(format!("0o{sign}{magnitude:o}")),
         _ => Node::int(value),
     }
-}
-
-fn format_float(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_owned();
-    }
-    if value.is_infinite() {
-        return if value.is_sign_positive() {
-            "+Inf"
-        } else {
-            "-Inf"
-        }
-        .to_owned();
-    }
-    // The shortest form of Go's 'g' switches to scientific notation at
-    // exponents below -4 or at least 6, with at least two exponent digits.
-    if value == 0.0 || (1e-4..1e6).contains(&value.abs()) {
-        return value.to_string();
-    }
-    let scientific = format!("{value:e}");
-    let (coefficient, exponent) = scientific.split_once('e').unwrap();
-    let exponent = exponent.parse::<i32>().unwrap();
-    format!("{coefficient}e{exponent:+03}")
 }
 
 pub(super) fn calculate(op: &str, left: &Node, right: &Node) -> Result<Node> {
@@ -114,7 +110,10 @@ pub(super) fn calculate(op: &str, left: &Node, right: &Node) -> Result<Node> {
         "%" => a % b,
         _ => return Err("invalid number operation".into()),
     };
-    Ok(Node::scalar("!!float", format_float(value)))
+    Ok(Node::scalar(
+        "!!float",
+        crate::go_number::format_float(value),
+    ))
 }
 
 pub(super) fn compare(left: &Node, right: &Node) -> Result<Ordering> {
