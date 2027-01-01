@@ -27,7 +27,7 @@ python3 compat/behavior.py compare behavior.json
 
 `record` 的每个工作进程有独立的网络和进程命名空间，默认同时运行 CPU 核数两倍的用例组。`--shard 2/4` 只运行四份中的第二份，按 `durations.json` 中的耗时分配。加上 `--reference` 时另记录两轮固定版。与基线不符的组等其他进程结束后单独重跑一次，两轮中有一轮实际返回了基线值的项视为一致，缺项与返回 `null` 分开判断。`compare` 会对这些组给出警告。分片记录在 `first_differences` 中保留首次不同的值，在 `retry_differences` 中保留重跑时与首次已匹配项不同的值。`compare` 只读取记录。每个分片必须有候选记录，记录固定版时两个轮次都要齐全。漏跑、重复、多出计划之外的组、执行失败或与对应的预期值不同都会报错。JSON 对象的键序可以不同，列表顺序必须相同，布尔值与数字分开比较。改正基线后可用原来的记录重新比较。`--durations compat/durations.json` 可更新耗时。
 
-`expected.json` 保存固定版的 15,543 项主对照结果。其中 15,516 项要求候选与固定版一致，另有 27 项按 `observations.py` 的 `DEVIATIONS` 检查。前置直连时的代理节点解析占 6 项，SOCKS5 拨号重试、统一延迟、DNS 规则集加载、清空 DNS 缓存、Hysteria2 Realm 客户端和控制器空值补丁各占 1 项，配置查询命令 `yq` 占 15 项。独立脚本在各自的 `KEPT` 中记录差异，单独计数。文中 `#` 加数字指 mihomo 仓库的 issue 或拉取请求。
+`expected.json` 保存固定版的 15,573 项主对照结果。其中 15,546 项要求候选与固定版一致，另有 27 项按 `observations.py` 的 `DEVIATIONS` 检查。前置直连时的代理节点解析占 6 项，SOCKS5 拨号重试、统一延迟、DNS 规则集加载、清空 DNS 缓存、Hysteria2 Realm 客户端和控制器空值补丁各占 1 项，配置查询命令 `yq` 占 15 项。独立脚本在各自的 `KEPT` 中记录差异，单独计数。文中 `#` 加数字指 mihomo 仓库的 issue 或拉取请求。
 
 本次升级新增 20 项主对照，覆盖 Mieru 半包读取期限、端口、UID 与 DSCP 的越界值、命名监听器数字端口、代理组测速的 `keep-fixed=true` 和无效参数、Sudoku v1 的 `padding-rate` 与 v2 专用选项校验，以及 v2 两个密钥生成命令。旧式 Shadowsocks 链接的 2 项和 Trojan 的 4 项已从主差异中移除，独立的 URL 用例也取消了 2 项例外。GeoSite 和 GeoIP 更新失败时，Go protobuf 在不同架构的 `proto:` 后可能使用普通空格或不换行空格，比较时仅统一该条报错中的这个字符。
 
@@ -43,7 +43,7 @@ python3 compat/behavior.py compare behavior.json
 
 另有 332 项检查递归合并和负下标、数组追加与按下标合并、仅更新已有键或仅补新键、显式标签的读写和带标签的锚点。其中 25 项检查原地编辑。
 
-`yq` 有 2,120 项完全一致，另 15 项在 [YQ_DEVIATIONS](yq_cases.py) 中逐项固定候选的完整输出。两次官方回放始终使用 `expected.json` 的原始结果，只有数值替换和合并键警告中的时间戳统一为 `<time>`。
+`yq` 有 2,765 项完全一致，另 15 项在 [YQ_DEVIATIONS](yq_cases.py) 中逐项固定候选的完整输出。两次官方回放始终使用 `expected.json` 的原始结果，只有数值替换和合并键警告中的时间戳统一为 `<time>`。
 
 - 固定版将带自定义标签的 `false` 和 `"false"` 都转为 JSON 的 `true`。Oxidepath 在这 2 项中输出 `false`。
 - 读、格式化或编辑带显式标签的块状映射时，固定版丢弃标签后的行注释。Oxidepath 在这 3 项中保留原注释。
@@ -509,7 +509,9 @@ SOCKS5 UDP 入站之间共用客户端会话，UDP 端口转发按转发分别�
 
 控制器返回 Oxidepath 的版本和标识。代理组通过 `/group` 或 `/proxies` 列出，经 `PUT /proxies/{name}` 切换。连接链先列出最终出站，再由内向外列出代理组。选择持久化与 fake-IP 持久化使用 Oxidepath 自己的 JSON 文件。固定版每分配一个 fake-IP 就提交一次数据库，Oxidepath 在后台合并写入，被强制结束时可能丢失最近的映射。`POST /cache/fakeip/flush` 清空 fake-IP 映射并重置分配指针，`POST /cache/dns/flush` 清空主 DNS、代理服务器解析及引导解析缓存。配置补丁忽略未知字段，已知字段的错误类型会让整次更新失败。
 
-[控制器请求体](controller_body_cases.py)的 168 项实测包括 14 项文档根值、小配置和超过 2 MiB 的配置回放，既检查 HTTP 应答，也回读运行模式。另用 9 项检查重载参数 `force`，读取当前端口，向启用的端口发起 SOCKS5 握手并确认另一端口已关闭。参数重复时只检查首个值。仅 `PUT /configs`、`PATCH /configs` 接受最大 32 MiB 的 JSON 请求体。完整重载时 `null` 与空对象都会重载启动配置。固定版遇到根值为 `null` 的补丁会在发送响应前断开，Oxidepath 返回 400，两者均保留当前模式。
+控制器查询参数按 `&` 分隔，逐项跳过含未转义分号或百分号转义不完整、无效的键值对。重复参数取第一个成功解码的值，空值也计入。30 项新增主对照中，6 项检查重载，7 项检查 [DoH 查询](controller_doh_cases.py)，另 17 项检查[连接快照、日志级别与 WebSocket 参数](connection_cases.py)。连接快照的 `interval=` 与省略参数一样使用 1,000 毫秒间隔。
+
+[控制器请求体](controller_body_cases.py)的 174 项实测包括 14 项文档根值、小配置和超过 2 MiB 的配置回放，既检查 HTTP 应答，也回读运行模式。另用 15 项检查重载参数 `force`，读取当前端口，向启用的端口发起 SOCKS5 握手并确认另一端口已关闭。参数重复时以解码成功的首个值为准。仅 `PUT /configs`、`PATCH /configs` 接受最大 32 MiB 的 JSON 请求体。完整重载时 `null` 与空对象都会重载启动配置。固定版遇到根值为 `null` 的补丁会在发送响应前断开，Oxidepath 返回 400，两者均保留当前模式。
 
 `/configs` 差分覆盖认证用户名和 `etag-support` 的默认值、配置重载及清空。认证列表只返回用户名，保留原配置的顺序和重复项。
 
@@ -595,7 +597,7 @@ HTTP 保活请求头用例（`compat/http_keepalive_head_cases.py`）用一个�
 
 代理 UDP 重试用例（`compat/proxy_udp_dial_retry_cases.py`）让以 TCP 承载 UDP 的 Trojan、VLESS（明文与 TLS）、VMess（明文与 TLS）、AnyTLS、SOCKS5 和 Shadowsocks UDP over TCP 节点指向接受后立即关闭的回环服务，经 SOCKS5 UDP ASSOCIATE 发出一个数据报，统计上游 6 秒内收到的连接数。固定版对 UDP 会话的拨号同样重试：拨号阶段就要握手的协议连接 10 次，明文 VLESS、VMess 与 UDP over TCP 拨号已经成功，只连接一次。
 
-测速参数用例（`compat/delay_query_cases.py`）向 `/proxies/{name}/delay` 和 `/group/{name}/delay` 发送缺少、无法解析或超出范围的 `timeout`、无法解析的 `expected` 以及不存在的名称，比较状态码与 JSON 正文。固定版参数错误统一返回 `Body invalid`；单个节点的 `timeout` 不大于 0 时立即返回 `504 Timeout`，代理组不限制 `timeout` 上限。
+[测速参数的 37 项独立对照](delay_query_cases.py)向 `/proxies/{name}/delay` 和 `/group/{name}/delay` 发送缺少、无法解析或超出范围的 `timeout`、无法解析的 `expected` 以及不存在的名称，另测重复参数、空值、转义错误和分号，比较状态码与 JSON 正文。参数错误时返回 `Body invalid`。节点与代理组的 `timeout` 分别按 16 位和 32 位有符号整数解析。单个节点的 `timeout` 不大于 0 时立即返回 `504 Timeout`。
 
 未知字段用例（`compat/unknown_fields_cases.py`）在顶层、`experimental`、`profile`、DNS 与 `fallback-filter`、`geox-url`、TUN、代理组、代理与规则订阅、REALITY 和 ECH 选项、Shadowsocks 插件、命名监听器及其用户等位置加入未知键，比较 `-t` 的退出码。固定版在所有位置都忽略未知键，Oxidepath 同样只解析已知字段。
 

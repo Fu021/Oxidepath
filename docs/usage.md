@@ -2503,7 +2503,9 @@ secret: replace-with-a-secret
 
 查询 `LOC` 时，`data` 按顺序列出纬度、经度、海拔、对象大小、水平精度和垂直精度。EDNS 的 `SUBNET` 依次显示地址、源前缀长度和作用域前缀长度，IPv6 地址用方括号包围。上游返回的空 `NXNAME` 记录保留在应答中，`data` 为空字符串。
 
-`GET /connections` 返回活动 TCP 和 UDP 连接及字节数，`DELETE /connections/{id}` 关闭单个连接，`DELETE /connections` 关闭全部连接。`POST /cache/fakeip/flush` 清空 fake-IP 映射及持久化文件并重置地址分配指针，`POST /cache/dns/flush` 清空主 DNS、代理服务器解析与引导解析缓存。客户端可通过 WebSocket 订阅连接快照，也可通过 WebSocket 或逐行 JSON 的 HTTP 响应读取 `/traffic`。浏览器发起 WebSocket 连接时可通过 `?token=...` 传递控制器密钥。
+`GET /connections` 返回活动 TCP 和 UDP 连接及字节数，`DELETE /connections/{id}` 关闭单个连接，`DELETE /connections` 关闭全部连接。`POST /cache/fakeip/flush` 清空 fake-IP 映射及持久化文件并重置地址分配指针，`POST /cache/dns/flush` 清空主 DNS、代理服务器解析与引导解析缓存。客户端也可通过 WebSocket 或逐行 JSON 的 HTTP 响应读取 `/traffic`。
+
+通过 WebSocket 订阅 `/connections?interval=500`，连接建立时立即收到首份快照，之后每 500 毫秒更新。省略 `interval` 或将其留空时每秒更新。浏览器可通过 `?token=...` 传递控制器密钥。控制器跳过含无效百分号转义或未转义分号的参数，同名参数以首个成功解码的值为准，包括空值。
 
 `GET /memory` 支持 WebSocket 和逐行 JSON 的 HTTP 响应，每秒发送一次 `inuse` 和 `oslimit`。首帧两个字段均为零。Linux 后续帧的 `inuse` 返回进程驻留内存字节数，连接快照的 `memory` 字段复用最近一次采样。
 
@@ -2511,6 +2513,6 @@ secret: replace-with-a-secret
 
 进程按 `log-level` 把配置加载、缺少配置文件时创建初始配置的提示、`hosts` 中无效域名被跳过、已弃用的 `sniffer.sniffing` 与 `dns.fallback-filter.geosite` 的告警、各监听器的监听地址与启动失败原因、订阅初始化、退出提示，以及 TCP 与 UDP 的连接、拨号失败和规则集转换警告写到标准输出，文案与 mihomo 相同。启动时配置解析失败记一行 `level=fatal` 日志并以状态 `1` 退出，`SIGHUP` 重载失败记 `level=error` 日志并沿用原配置。`PATCH /configs` 修改 `log-level` 后立即生效，`silent` 关闭输出。格式与 mihomo 一致：非终端输出 `time="…" level=info msg="…"`，终端输出带颜色的级别前缀。`CLICOLOR_FORCE` 设为非 `0` 时强制着色，`CLICOLOR_FORCE=0` 或 `CLICOLOR=0` 时不着色。
 
-`PUT /configs` 可从 JSON `payload` 字符串或配置目录内的绝对 `path` 重载 YAML，空 JSON 对象或 `null` 会重载启动时的配置文件。添加 `?force=true` 可应用部分入站端口变更。`force` 重复时以首个值为准，只有小写的 `true` 生效。重载期间现有 TCP 流和控制器继续运行。DNS 会切换上游，地址范围未变时继续使用已分配的 fake IP。
+`PUT /configs` 可从 JSON `payload` 字符串或配置目录内的绝对 `path` 重载 YAML，空 JSON 对象或 `null` 会重载启动时的配置文件。添加 `?force=true` 可应用部分入站端口变更。`force` 只有小写的 `true` 生效。重载期间现有 TCP 流和控制器继续运行。DNS 会切换上游，地址范围未变时继续使用已分配的 fake IP。
 
 当前源码对 `PUT /configs` 和 `PATCH /configs` 的请求体设置 32 MiB 上限，按 JSON 编码后的字节数计算。更大的配置可保存在配置目录中，再通过绝对路径重载。`PATCH` 接受 JSON 对象，根值为 `null` 时返回 400 并保持原设置。

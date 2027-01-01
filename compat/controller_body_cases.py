@@ -209,6 +209,9 @@ def exercise_controller_body(binary, running_service):
             "encoded": "for%63e=t%72ue", "ignored": "Force=true",
             "first-on": "force=true&force=false", "first-off": "force=false&force=true",
             "empty": "force&force=true", "another": "other=true&force=true",
+            "bad-escape": "force=%zz&force=true", "truncated": "force=%2&force=true",
+            "semicolon": "force=false;x&force=true", "escaped-semi": "force=false%3Bx&force=true",
+            "bad-other": "other=%zz&force=true", "encoded-first": "f%6Frce=false&force=true",
         }.items():
             reply = send(payload, "PUT", "/configs?" + query)
             port = read()["mixed-port"]

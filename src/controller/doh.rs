@@ -34,12 +34,8 @@ pub(super) async fn respond(config: &Config, runtime: &Runtime, request: Request
     }
     let data = match *request.method() {
         Method::GET => {
-            let query = request.uri().query().unwrap_or_default().as_bytes();
-            let value = url::form_urlencoded::parse(query)
-                .find(|(key, _)| key == "dns")
-                .map(|(_, value)| value)
-                .unwrap_or_default();
-            match decode_query(value.as_bytes()) {
+            let query = super::Query::parse(request.uri());
+            match decode_query(query.get("dns").as_bytes()) {
                 Ok(data) => data,
                 Err(offset) => {
                     return dns_error(format!("illegal base64 data at input byte {offset}"));

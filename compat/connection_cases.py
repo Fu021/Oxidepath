@@ -205,6 +205,19 @@ def exercise_logs(binary, running_proxy, echo_origin, wait_for_forwarding, probe
             }
             with websocket(port, "/logs", token="wrong", headers=AUTH) as (status, _):
                 results["controller-logs-websocket-bad-token"] = status
+            for label, first, headers in (
+                ("empty", "token=", None), ("empty-header", "token=", AUTH),
+                ("earlier", "tok%65n=wrong", AUTH), ("other", "format=plain", AUTH),
+            ):
+                with websocket(port, "/logs?" + first, token=SECRET, headers=headers) as (status, _):
+                    results["controller-logs-query-token-" + label] = status
+            for label, query in (
+                ("bad-escape", "level=%zz&level=info"), ("semicolon", "level=x;y&level=debug"),
+                ("escaped-semi", "level=x%3By&level=debug"), ("encoded", "l%65vel=info&level=INFO"),
+                ("empty", "level=&level=INFO"), ("duplicate", "level=INFO&level=info"),
+            ):
+                with websocket(port, "/logs?" + query, headers=AUTH) as (status, _):
+                    results["controller-logs-query-" + label] = status
             with websocket(port, "/logs?level=&format=unknown", token=SECRET) as (status, stream):
                 assert status == 101, status
                 with emit_logs_until_observed(lambda: probe(proxy, LOOPBACK, target, "1.1", "DIRECT")):
@@ -333,6 +346,15 @@ def exercise_connections(binary, running_proxy, open_local, socks_request, socks
                 "connections-idle": idle,
                 "connections-rest-ignores-interval": request(controller, "/connections?interval=invalid"),
             }
+            for label, query in (
+                ("empty", "interval="), ("bare", "interval"), ("empty-first", "interval=&interval=x"),
+                ("semicolon", "interval=a;b&interval=50"), ("bad-escape", "interval=%&interval=50"),
+                ("encoded", "int%65rval=50&interval=x"), ("bad-other", "x=a;b&interval=50"),
+            ):
+                with websocket(controller, "/connections?" + query, headers=AUTH) as (status, stream):
+                    results["connections-interval-" + label] = {
+                        "status": status, "snapshot-identical": status == 101 and read_frame(stream) == idle,
+                    }
             deadline = time.monotonic() + TIMEOUT
             while True:
                 client = open_local(proxy)

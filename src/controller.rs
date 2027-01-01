@@ -7,7 +7,7 @@ use axum::{
         Path, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{StatusCode, header},
+    http::{StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
@@ -47,6 +47,22 @@ mod upgrade;
 use names::{Name, ProviderMember};
 use proxy_view::group_view;
 
+/// 与 Go 的 URL.Query().Get 一样，跳过无法解码的参数，保留同名参数的首个有效值（包括空串）。
+struct Query(Vec<(String, String)>);
+
+impl Query {
+    fn parse(uri: &Uri) -> Self {
+        Self(crate::go_url::parse_query(uri.query().unwrap_or_default()))
+    }
+
+    fn get(&self, name: &str) -> &str {
+        self.0
+            .iter()
+            .find(|(key, _)| key == name)
+            .map_or("", |(_, value)| value.as_str())
+    }
+}
+
 fn error(status: StatusCode, message: &str) -> Response {
     (
         status,
@@ -62,14 +78,9 @@ async fn authorize(State(config): State<Arc<Config>>, request: Request, next: Ne
             .headers()
             .get(header::UPGRADE)
             .is_some_and(|value| value == "websocket");
-        let query_token = websocket
-            .then(|| {
-                url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-                    .find(|(key, value)| key == "token" && !value.is_empty())
-                    .map(|(_, value)| value.into_owned())
-            })
-            .flatten();
-        let token = query_token.as_deref().or_else(|| {
+        let query = websocket.then(|| Query::parse(request.uri()));
+        let query_token = query.as_ref().map(|query| query.get("token"));
+        let token = query_token.filter(|value| !value.is_empty()).or_else(|| {
             request
                 .headers()
                 .get(header::AUTHORIZATION)
@@ -100,15 +111,8 @@ async fn update_ui(Extension(runtime): Extension<Arc<Runtime>>) -> Response {
 
 async fn upgrade_core(Extension(runtime): Extension<Arc<Runtime>>, request: Request) -> Response {
     crate::logging::print(LogLevel::Info, "start update");
-    // Like Go's `Query().Get`, the first value of each parameter wins.
-    let query = request.uri().query().unwrap_or_default();
-    let parameter = |name: &str| {
-        url::form_urlencoded::parse(query.as_bytes())
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.into_owned())
-            .unwrap_or_default()
-    };
-    let (channel, force) = (parameter("channel"), parameter("force") == "true");
+    let query = Query::parse(request.uri());
+    let (channel, force) = (query.get("channel"), query.get("force") == "true");
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
         Err(cause) => {
@@ -119,7 +123,7 @@ async fn upgrade_core(Extension(runtime): Extension<Arc<Runtime>>, request: Requ
         }
     };
     let snapshot = runtime.snapshot();
-    let result = upgrade::update(&snapshot, &executable, &channel, force)
+    let result = upgrade::update(&snapshot, &executable, channel, force)
         .await
         .and_then(|()| {
             runtime
@@ -268,9 +272,7 @@ async fn patch_configs(Extension(runtime): Extension<Arc<Runtime>>, request: Req
 }
 
 async fn reload(Extension(runtime): Extension<Arc<Runtime>>, request: Request) -> Response {
-    let force = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-        .find(|(key, _)| key == "force")
-        .is_some_and(|(_, value)| value == "true");
+    let force = Query::parse(request.uri()).get("force") == "true";
     let Some([payload, path]) =
         config_body(request, |raw| body::strings(raw, ["payload", "path"])).await
     else {
@@ -314,23 +316,17 @@ struct DelayQuery {
 
 impl DelayQuery {
     fn parse(request: &Request, narrow_timeout: bool) -> Option<Self> {
-        let pairs =
-            url::form_urlencoded::parse(request.uri().query()?.as_bytes()).collect::<Vec<_>>();
-        let get = |field| {
-            pairs
-                .iter()
-                .find(|(key, _)| key == field)
-                .map_or("", |(_, value)| value.as_ref())
-        };
+        let query = Query::parse(request.uri());
+        let timeout = query.get("timeout");
         let milliseconds = if narrow_timeout {
-            i32::from(get("timeout").parse::<i16>().ok()?)
+            i32::from(timeout.parse::<i16>().ok()?)
         } else {
-            get("timeout").parse::<i32>().ok()?
+            timeout.parse::<i32>().ok()?
         };
         Some(Self {
-            keep_fixed: get("keep-fixed") == "true",
-            url: get("url").to_owned(),
-            expected: ExpectedStatus::parse(get("expected")).ok()?,
+            keep_fixed: query.get("keep-fixed") == "true",
+            url: query.get("url").to_owned(),
+            expected: ExpectedStatus::parse(query.get("expected")).ok()?,
             timeout: Duration::from_millis(milliseconds.max(0) as u64),
         })
     }
@@ -659,13 +655,12 @@ async fn connections(Extension(manager): Extension<Arc<Manager>>, request: Reque
     else {
         return Json(manager.snapshot()).into_response();
     };
-    let interval = url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
-        .find(|(key, _)| key == "interval")
-        .map(|(_, value)| value.parse::<u64>());
-    let interval = match interval {
-        Some(Ok(value)) if value > 0 => value,
-        None => 1000,
-        _ => return error(StatusCode::BAD_REQUEST, "Body invalid"),
+    let interval = match Query::parse(&parts.uri).get("interval") {
+        "" => 1000,
+        value => match value.parse::<u64>() {
+            Ok(value) if value > 0 => value,
+            _ => return error(StatusCode::BAD_REQUEST, "Body invalid"),
+        },
     };
     upgrade
         .max_message_size(64 * 1024)

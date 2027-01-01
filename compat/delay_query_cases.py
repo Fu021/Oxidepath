@@ -1,8 +1,8 @@
 """控制器测速接口的参数校验，与固定版对比。
 
 `GET /proxies/{name}/delay` 和 `GET /group/{name}/delay` 在缺少或无法解析 `timeout`、超出
-范围、`expected` 无法解析时返回 `400`，名称不存在时返回 `404`，`timeout` 不大于 0 时立即
-返回 `504`。用例逐项记录状态码与 JSON 正文，只使用不会真正发起拨号的参数组合。
+范围、`expected` 无法解析时返回 `400`，名称不存在时返回 `404`，单节点的 `timeout` 不大于 0 时立即
+返回 `504`。用例逐项记录状态码与 JSON 正文，测速目标为回环上未监听的端口。
 """
 
 import argparse
@@ -48,6 +48,16 @@ def exercise(binary):
                 if prefix == "group" and label in ("zero-timeout", "negative-timeout"):
                     continue
                 response = request(controller, f"{path}?{urlencode(query)}" if query else path)
+                results[f"{prefix}-{label}"] = [response["status"], response["body"]]
+            for label, first in (
+                ("bad-escape", "timeout=%zz"), ("truncated", "timeout=%2"),
+                ("semicolon", "timeout=abc;x"), ("escaped-semi", "timeout=abc%3Bx"),
+                ("duplicate", "time%6Fut=abc"), ("empty-first", "timeout="),
+                ("expected-bad-escape", "expected=%zz"), ("expected-semicolon", "expected=abc;x"),
+                ("expected-escaped", "expected=abc%3Bx"), ("bad-other", "extra=%zz"),
+            ):
+                query = urlencode({"url": url, "timeout": "500", "expected": "204"})
+                response = request(controller, f"{path}?{first}&{query}")
                 results[f"{prefix}-{label}"] = [response["status"], response["body"]]
         query = urlencode({"url": url, "timeout": "500"})
         for label, path in (

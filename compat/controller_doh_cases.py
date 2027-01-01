@@ -99,6 +99,12 @@ def exercise_controller_doh(binary, running_process):
             valid = encoded_query(packet)
             ipv6 = query(name, 28, edns=True)
             results['get'] = outcome(exchange(api, f'/resolve?dns={valid}'), name)
+            for label, first in (
+                ('bad-escape', 'dns=%zz'), ('truncated', 'dns=%'),
+                ('semicolon', 'dns=x;y'), ('escaped-semi', 'dns=x%3By'),
+                ('empty', 'dns='), ('bad-other', 'src=%zz'), ('duplicate', 'd%6Es=' + valid),
+            ):
+                results['query-' + label] = outcome(exchange(api, f'/resolve?{first}&dns={valid}'), name, cached=True)
             results['trailing-slash'] = outcome(exchange(api, f'/resolve/?dns={valid}'), name, cached=True)
             results['subroute'] = outcome(exchange(api, f'/resolve/internal?dns={valid}'), name, cached=True)
             results['unix'] = outcome(exchange(unix, f'/resolve?dns={valid}'), name, cached=True)

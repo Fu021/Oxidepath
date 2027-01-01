@@ -40,26 +40,16 @@ pub(super) async fn subscribe(
     request: Request,
 ) -> Response {
     let (mut parts, _) = request.into_parts();
-    let mut level = None;
-    let mut format = None;
-    for (key, value) in
-        url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
-    {
-        match key.as_ref() {
-            "level" if level.is_none() => level = Some(value),
-            "format" if format.is_none() => format = Some(value),
-            _ => {}
-        }
-    }
-    let level = match level.as_deref() {
-        None | Some("" | "info") => LogLevel::Info,
-        Some("silent") => LogLevel::Silent,
-        Some("error") => LogLevel::Error,
-        Some("warning") => LogLevel::Warning,
-        Some("debug") => LogLevel::Debug,
+    let query = super::Query::parse(&parts.uri);
+    let level = match query.get("level") {
+        "" | "info" => LogLevel::Info,
+        "silent" => LogLevel::Silent,
+        "error" => LogLevel::Error,
+        "warning" => LogLevel::Warning,
+        "debug" => LogLevel::Debug,
         _ => return error(StatusCode::BAD_REQUEST, "Body invalid"),
     };
-    let structured = format.as_deref() == Some("structured");
+    let structured = query.get("format") == "structured";
     let reports = stream::unfold(
         manager.subscribe_logs(),
         move |mut subscription| async move {

@@ -9,8 +9,8 @@ use axum::{
 use hickory_proto::rr::RecordType;
 use serde_json::{Value, json};
 
-use super::error;
-use crate::{dns::qtype, go_url, runtime::Runtime};
+use super::{Query, error};
+use crate::{dns::qtype, runtime::Runtime};
 
 mod address;
 mod dnssec;
@@ -26,21 +26,15 @@ pub(super) async fn query(
     let Some(resolver) = &snapshot.resolver else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "DNS section is disabled");
     };
-    let params = go_url::parse_query(request.uri().query().unwrap_or_default());
-    let get = |key| {
-        params
-            .iter()
-            .find(|(k, _)| k == key)
-            .map_or("", |(_, v)| v.as_str())
-    };
-    let kind = match get("type") {
+    let params = Query::parse(request.uri());
+    let kind = match params.get("type") {
         "" => RecordType::A,
         value => match qtype::parse(value) {
             Some(kind) => kind,
             None => return error(StatusCode::BAD_REQUEST, "invalid query type"),
         },
     };
-    let query_name = match name::parse(get("name")) {
+    let query_name = match name::parse(params.get("name")) {
         Ok(name) => name,
         Err(reason) => {
             return error(
