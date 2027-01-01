@@ -1271,7 +1271,7 @@ pub(crate) fn bind(
     // connections are idle. Limit extra windows and reader bridges per stack.
     #[cfg(windows)]
     let builder =
-        builder.tcp_recv_tiers([(32, 160 * 1024), (160, 128 * 1024)], 40 * 1024, 16 * 1024);
+        builder.tcp_recv_tiers([(32, 160 * 1024), (192, 128 * 1024)], 40 * 1024, 16 * 1024);
     let (stack, runner, udp, tcp) = builder.build()?;
     let device_name = platform::name(&device)?;
     // mihomo starts its interface monitor for auto-route or auto-detect-interface and logs the

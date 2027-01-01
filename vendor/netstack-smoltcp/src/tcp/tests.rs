@@ -18,13 +18,13 @@ fn receive_windows_keep_the_bridge_bounded_and_fall_back_under_load() {
 #[test]
 fn both_receive_tiers_limit_the_bridge_and_preserve_the_normal_window() {
     let mut buffers = ReceiveBuffers::fixed(40);
-    buffers.tiers = [(32, 160), (160, 128)];
+    buffers.tiers = [(32, 160), (192, 128)];
     buffers.burst_bridge_limit = 40;
     buffers.bridge_limit = 16;
     assert_eq!(buffers.capacities(31), (160, 40));
     assert_eq!(buffers.capacities(32), (128, 40));
-    assert_eq!(buffers.capacities(159), (128, 40));
-    assert_eq!(buffers.capacities(160), (40, 16));
+    assert_eq!(buffers.capacities(191), (128, 40));
+    assert_eq!(buffers.capacities(192), (40, 16));
     buffers.window = 144;
     assert_eq!(buffers.capacities(32), (144, 40));
 }
@@ -61,6 +61,27 @@ fn check(stream: &TcpStream, second: i64, queued: usize) -> Option<Instant> {
         .lock()
         .check_idle_send(queued, now, &mut next);
     next
+}
+
+#[test]
+fn growing_a_short_write_preserves_the_unread_wrapped_tail() {
+    let mut s = stream();
+    *s.control.lock() = TcpSocketControl::new(4096, 4096);
+    let input: Vec<_> = (0..3000).map(|i| (i % 251) as u8).collect();
+    assert_eq!(write(&mut s, &input[..900]), 900);
+    assert_eq!(s.control.lock().send_buffer.capacity(), SMALL_BRIDGE);
+    let mut out = vec![0; input.len()];
+    assert_eq!(
+        s.control.lock().send_buffer.dequeue_slice(&mut out[..700]),
+        700
+    );
+    assert_eq!(write(&mut s, &input[900..1500]), 600);
+    assert_eq!(s.control.lock().send_buffer.capacity(), SMALL_BRIDGE);
+    assert_eq!(write(&mut s, &input[1500..]), 1500);
+    let mut control = s.control.lock();
+    assert_eq!(control.send_buffer.capacity(), 4096);
+    assert_eq!(control.send_buffer.dequeue_slice(&mut out[700..]), 2300);
+    assert_eq!(out, input);
 }
 
 #[test]
@@ -667,6 +688,45 @@ fn an_idle_receive_check_does_not_drop_unread_bytes() {
         .check_idle_receive(Instant::from_secs(4), &mut next)
         .is_some());
     assert_eq!(control.recv_buffer.capacity(), 0);
+}
+
+#[tokio::test]
+async fn a_small_receive_can_grow_before_the_first_read() {
+    use futures::StreamExt;
+    use std::future::poll_fn;
+    use tokio::sync::mpsc::channel;
+
+    let dest = Target(1, 53);
+    let (tx, packets) = channel(8);
+    let (output, mut frames) = channel(16);
+    let (runner, mut listener) =
+        TcpListener::new(packets, output, 1500, ReceiveBuffers::fixed(4096), 64).unwrap();
+    let task = tokio::spawn(runner);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tx.send(dest.segment(0, None, false, b"")).await.unwrap();
+        let mut stream = listener.next().await.unwrap().0;
+        let ack = dest.reply(&mut frames, 1, false).await.wrapping_add(1);
+        tx.send(dest.segment(1, Some(ack), false, b"ping"))
+            .await
+            .unwrap();
+        dest.reply(&mut frames, 5, false).await;
+        assert_eq!(stream.control.lock().recv_buffer.capacity(), SMALL_BRIDGE);
+        tx.send(dest.segment(5, Some(ack), false, &[7; 1024]))
+            .await
+            .unwrap();
+        dest.reply(&mut frames, 1029, false).await;
+        assert_eq!(stream.control.lock().recv_buffer.capacity(), 4096);
+        let mut storage = [0; 1028];
+        let mut buffer = ReadBuf::new(&mut storage);
+        poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, &mut buffer))
+            .await
+            .unwrap();
+        assert_eq!(&buffer.filled()[..4], b"ping");
+        assert_eq!(&buffer.filled()[4..], &[7; 1024]);
+    })
+    .await
+    .expect("TCP receive bridge did not grow");
+    task.abort();
 }
 
 #[tokio::test]

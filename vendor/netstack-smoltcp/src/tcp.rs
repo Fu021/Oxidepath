@@ -48,6 +48,33 @@ enum TcpSocketState {
 // The bridge only stages data until the stack next runs. Outstanding
 // unacknowledged bytes live in the separate TCP retransmit window.
 const SEND_BRIDGE_LIMIT: u32 = 16 * 1024;
+const SMALL_BRIDGE: usize = 1024;
+
+// A large download often only needs a few request bytes in the other
+// direction. Keep those bursts small, even after idle reclamation. If
+// pending data no longer fits, grow once to the normal bridge limit.
+fn bridge_growth(ring: &RingBuffer<'_, u8>, pending: usize, limit: u32) -> Option<usize> {
+    let limit = limit as usize;
+    if ring.capacity() >= limit || pending <= ring.window() {
+        None
+    } else if ring.capacity() == 0 && pending <= SMALL_BRIDGE {
+        Some(limit.min(SMALL_BRIDGE))
+    } else {
+        Some(limit)
+    }
+}
+
+fn install_bridge(ring: &mut RingBuffer<'static, u8>, storage: Vec<u8>) {
+    // The consumer may have advanced while the allocation was in progress.
+    // Preserve the current tail in order, including a wrap at the old end.
+    let mut larger = RingBuffer::new(storage);
+    let len = ring.len();
+    if len != 0 {
+        let copied = ring.dequeue_slice(larger.enqueue_many(len));
+        debug_assert_eq!(copied, len);
+    }
+    *ring = larger;
+}
 
 struct TcpSocketControl {
     send_buffer: RingBuffer<'static, u8>,
@@ -421,14 +448,17 @@ impl TcpListenerRunner {
                 let mut wake_receiver = false;
                 if socket.can_recv() {
                     control.recv_idle = false;
-                    if control.recv_buffer.capacity() == 0 {
+                    if let Some(size) = bridge_growth(
+                        &control.recv_buffer,
+                        socket.recv_queue(),
+                        control.recv_buffer_size,
+                    ) {
                         // Only this task installs or retires a receive ring.
                         // Do not hold the stream lock while allocating it.
-                        let size = control.recv_buffer_size;
                         drop(control);
-                        let ring = RingBuffer::new(vec![0u8; size as usize]);
+                        let storage = vec![0; size];
                         control = connection.control.lock();
-                        control.recv_buffer = ring;
+                        install_bridge(&mut control.recv_buffer, storage);
                     }
                 }
                 while socket.can_recv() && !control.recv_buffer.is_full() {
@@ -766,19 +796,19 @@ impl AsyncWrite for TcpStream {
 
         // Allocate outside the spin lock. Only the stream can install a
         // buffer, but the stack can close the socket while the lock is free.
-        if control.send_buffer.capacity() == 0 {
-            if buf.is_empty() {
-                return Ok(0).into();
-            }
-            let size = control.send_buffer_size;
+        if buf.is_empty() {
+            return Ok(0).into();
+        }
+        if let Some(size) = bridge_growth(&control.send_buffer, buf.len(), control.send_buffer_size)
+        {
             drop(control);
-            let storage = vec![0u8; size as usize];
+            let storage = vec![0; size];
             control = self.control.lock();
             if control.send_state != TcpSocketState::Normal {
                 drop(control);
                 return Err(std::io::ErrorKind::BrokenPipe.into()).into();
             }
-            control.send_buffer = RingBuffer::new(storage);
+            install_bridge(&mut control.send_buffer, storage);
         }
 
         if control.send_buffer.is_full() {
