@@ -14,7 +14,7 @@
 Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo 的配置文件，占用的内存约为 mihomo 的一半，吞吐与它相当。
 
 <p align="center">
-  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.14">试用下载</a> ·
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.15">试用下载</a> ·
   <a href="docs/usage.md">使用指南</a> ·
   <a href="compat/README.md">兼容性矩阵</a> ·
   <a href="docs/benchmark.md">性能基准</a> ·
@@ -76,13 +76,13 @@ Oxidepath 是一个用 Rust 编写的开源代理内核，直接读取 mihomo �
 目前的主要限制：
 
 - Windows、macOS、Linux 和 Android 均提供 TUN（FreeBSD 不提供 TUN）；TPROXY 仅适用于 Linux 和 Android。各平台的权限要求、内核要求和差异见[使用指南](docs/usage.md#其他平台的系统接入)。
-- [`yq` 的 YAML 和 JSON 查询、数值运算、多键排序与去重、条件分支、动态表达式、可写引用、时区转换、拆分文档、源行列定位、数组合并、按路径批量修改及保留锚点和标签的原地编辑](docs/usage.md#查询与修改配置)、Naive、Sudoku v2、[SSH 复合密钥与两步认证](docs/usage.md#配置-ssh-出站)、Tailscale 的 `advertise-tags` 与已知 DNS 的 HTTPS 自动升级、TUN 回环地址、ICMP Echo 与 IPv4/IPv6 UDP 分片重组、Linux TUN 的端口排除、手动 IPv6 出口规则与外部描述符支持需要使用当前源码构建，alpha.14 未包含这些功能。部分协议的少见选项和传输组合尚未覆盖。
+- 部分协议的少见选项和传输组合尚未覆盖。
 
 各协议验证过的组合与剩余差异见[兼容性矩阵](compat/README.md)，配置写法见[使用指南](docs/usage.md)。
 
 ## 安装和试用
 
-从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.14) 下载与系统和架构一致的预览包及 `.sha256` 文件。Linux glibc 主机可按[Linux 预览包说明](packaging/linux/README.md)校验、解压并安装；Windows、macOS、FreeBSD、Android 和 Linux / OpenWrt 静态包见[多平台安装包说明](packaging/platforms/README.md)。
+从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.15) 下载与系统和架构一致的预览包及 `.sha256` 文件。Linux glibc 主机可按[Linux 预览包说明](packaging/linux/README.md)校验、解压并安装；Windows、macOS、FreeBSD、Android 和 Linux / OpenWrt 静态包见[多平台安装包说明](packaging/platforms/README.md)。
 
 已有 mihomo 配置时，先检查能否加载，再启动：
 

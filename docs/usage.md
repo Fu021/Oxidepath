@@ -4,7 +4,7 @@
 
 ## 安装
 
-从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.14) 下载与系统和架构一致的预览包及对应的 `.sha256` 文件。Linux glibc 主机按[预览包说明](../packaging/linux/README.md)校验、安装并启动；Windows、macOS、FreeBSD、Android 及 Linux / OpenWrt 静态包的选包、构建和验证方式见[多平台安装包](../packaging/platforms/README.md)。
+从 [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.15) 下载与系统和架构一致的预览包及对应的 `.sha256` 文件。Linux glibc 主机按[预览包说明](../packaging/linux/README.md)校验、安装并启动；Windows、macOS、FreeBSD、Android 及 Linux / OpenWrt 静态包的选包、构建和验证方式见[多平台安装包](../packaging/platforms/README.md)。
 
 使用 Rust 1.95 或更高版本，从本仓库安装开发版。构建时需要支持 proto3 可选字段的 `protoc`，建议使用 3.15 或更高版本。Ubuntu 22.04 自带的 3.12 需[通过 `PROTOC` 包装脚本](../.github/workflows/linux-packages.yml)启用 `--experimental_allow_proto3_optional`。
 
@@ -15,7 +15,7 @@ cargo install --path . --locked
 也可以不克隆仓库，直接编译某个已发布版本。
 
 ```sh
-cargo install --git https://github.com/Fu021/Oxidepath --tag v0.1.0-alpha.14 --locked oxidepath
+cargo install --git https://github.com/Fu021/Oxidepath --tag v0.1.0-alpha.15 --locked oxidepath
 ```
 
 部分依赖无法发布到 crates.io。从 `0.1.0-alpha.4` 起，crates.io 上的同名包只指向对应的 GitHub Release，直接 `cargo install oxidepath` 会提示改用上面的命令或 `cargo binstall oxidepath@版本号`。crates.io 上的 `0.1.0-alpha.1` 是早期预览版，不建议使用。
@@ -135,7 +135,7 @@ oxidepath -f config.yaml -post-up 'ip rule add fwmark 1 table 100' -post-down 'i
 
 ### 查询与修改配置
 
-从当前源码构建的 `oxidepath yq` 可直接读取 YAML 和 JSON。默认读取标准输入，也可指定路径。`eval`（`e`）逐份处理文档，`eval-all`（`ea`）把多份输入放在一起计算。执行这些命令无需启动代理。
+`oxidepath yq` 可直接读取 YAML 和 JSON。默认读取标准输入，也可指定路径。`eval`（`e`）逐份处理文档，`eval-all`（`ea`）把多份输入放在一起计算。执行这些命令无需启动代理。
 
 ```sh
 oxidepath yq '.proxies[].name' config.yaml
@@ -289,7 +289,7 @@ Hysteria、Hysteria2、TUIC 和 WireGuard 将节点的 `interface-name` 和 `rou
 
 `DIRECT`、`COMPATIBLE` 和每个命名直连节点各自检测回环。直连可以连到本进程的监听端口，但该连接再次进入同一个直连出站时会被拒绝：TCP 按入站来源的地址和端口匹配本出站正在使用的本地地址，UDP 按来源端口匹配本出站的本地端口，且来源须为本机或回环地址。被拒绝的连接不会重试。设置环境变量 `DISABLE_LOOPBACK_DETECTOR=true` 可关闭检测。代理节点的服务器可以是本进程的监听地址，TCP 与 UDP（含 Hysteria、Hysteria2、TUIC 等 QUIC 节点和端口跳跃范围）均照常连接，例如经另一个入站按不同规则转发；回环检测不覆盖代理出站，规则把这类连接再交回同一节点会形成环路，需要在规则中避免。
 
-`type: dns` 可用于规则或代理组，将收到的 TCP 和 UDP DNS 请求交给内置解析器。选中此节点后，请求的目标端口可以自定义。当前源码与固定版对该出站和 TUN 劫持的单条 TCP DNS 查询设置 16 KiB 上限，超出时关闭该连接。应答和独立的 `dns.listen` TCP 查询允许使用完整的两字节长度范围。重载配置更换上游后，已建立的 TCP 连接和 UDP 会话从下一条查询起使用新的解析器。关闭 DNS 后，这些连接和新建连接都会收到 `SERVFAIL`。在 alpha.8 及以前的版本上，重载后请重新建立 DNS 出站连接，以免继续使用原上游和缓存。
+`type: dns` 可用于规则或代理组，将收到的 TCP 和 UDP DNS 请求交给内置解析器。选中此节点后，请求的目标端口可以自定义。该出站和 TUN 劫持与固定版一致，对单条 TCP DNS 查询设置 16 KiB 上限，超出时关闭该连接。应答和独立的 `dns.listen` TCP 查询允许使用完整的两字节长度范围。重载配置更换上游后，已建立的 TCP 连接和 UDP 会话从下一条查询起使用新的解析器。关闭 DNS 后，这些连接和新建连接都会收到 `SERVFAIL`。在 alpha.8 及以前的版本上，重载后请重新建立 DNS 出站连接，以免继续使用原上游和缓存。
 
 `type: reject` 可为拒绝策略指定节点名称，接收 TCP 后立即关闭，并丢弃 UDP。
 
@@ -576,7 +576,7 @@ Linux 手动模式下，若 TUN 配有 IPv6 地址，内核仍会为显式绑定
 
 `dns-hijack` 将经 TUN 到达匹配目的地址和端口的 TCP、UDP DNS 查询交给同一个解析器。可填写明确的 `IP:端口` 或 `[IPv6]:端口`，也可用 `any:53` 匹配任意地址的 53 端口。省略该列表时默认匹配任意地址的 53 端口。列表为空时仍会处理送往各 TUN 接口地址的下一个 IP 的 53 端口查询，例如默认 IPv4 下的 `198.18.0.2:53`。仅通过 TUN 提供 DNS 时，启用 `dns.enable` 即可省略 `dns.listen`。解析器关闭时，不会将系统 DNS 指向 TUN，但被截获的请求仍会收到 `SERVFAIL`。在 Windows 上启用 `strict-route` 且 `dns-mode` 为 `hijack` 时，仍会阻止其他程序从 TUN 以外发送 53 端口查询。此时请启用内置解析器并确保 TUN 网段留有 DNS 地址。
 
-`gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。当前源码支持重组送入 TUN 的 IPv4 和 IPv6 UDP 分片，适用于超过网卡 MTU 的 DNS 等报文。alpha.14 未包含此功能。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、接口、端口和 UID 筛选、出口切换和配置重载。网卡意外消失后，程序每秒尝试重建一次，关闭 TUN 或停止程序会取消重试。恢复期间系统流量可能绕过代理。
+`gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。TUN 支持重组送入的 IPv4 和 IPv6 UDP 分片，适用于超过网卡 MTU 的 DNS 等报文。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、接口、端口和 UID 筛选、出口切换和配置重载。网卡意外消失后，程序每秒尝试重建一次，关闭 TUN 或停止程序会取消重试。恢复期间系统流量可能绕过代理。
 
 `PATCH /configs` 的 `tun` 字段可在运行中启用、关闭或改写顶层 TUN。未给出的字段沿用当前值，`enable` 省略时视为 `false`，因此 `{"tun": {}}` 会关闭 TUN。更换 `device`、`stack` 或 `mtu` 时先移除旧接口再创建新接口；`stack` 无效时返回 400，运行中的 TUN 保持不变。只修改 `mode` 等其他字段不会重建 TUN。配置文件未写 `tun` 时也可以这样启用，`GET /configs` 随即回显新的设置。
 
@@ -1496,11 +1496,11 @@ SSH 出站在一条共享连接上为每个 TCP 目标打开 `direct-tcpip` 通�
 
 `private-key` 可直接填写含 `PRIVATE KEY` 的 PEM 文本，也可填写配置目录或 `SAFE_PATHS` 内的文件路径，支持 OpenSSH、PEM、PKCS#8 格式和带口令的私钥。私钥、私钥口令或 `host-key` 无效时配置加载失败。
 
-当前源码会先向服务器查询认证方式。服务器允许免认证时，无需填写用户私钥或密码。其他情况下只提交服务器当前接受的凭据，公钥和密码都可用时优先使用公钥。如果服务器要求分两步验证，请同时配置 `private-key` 和 `password`，顺序由服务器决定。`private-key-passphrase` 用于在本机打开私钥。只提供键盘交互认证的服务器无法使用。
+程序会先向服务器查询认证方式。服务器允许免认证时，无需填写用户私钥或密码。其他情况下只提交服务器当前接受的凭据，公钥和密码都可用时优先使用公钥。如果服务器要求分两步验证，请同时配置 `private-key` 和 `password`，顺序由服务器决定。`private-key-passphrase` 用于在本机打开私钥。只提供键盘交互认证的服务器无法使用。
 
 省略 `host-key` 时接受任何服务器密钥。填写后只接受列出的公钥。每个列表项按 `authorized_keys` 格式读取首个有效密钥，跳过空行、`#` 注释行和前置选项。要允许多个密钥，请分别列为独立项。默认依次优先 ECDSA、RSA 和 Ed25519 主机密钥。可用 `host-key-algorithms` 指定算法，例如 `ssh-ed25519`。
 
-当前源码还可用 `ssh-mldsa44-ed25519` 复合密钥验证主机和认证用户。默认协商顺序排在 Ed25519 之后。要限制服务器只使用这种密钥，可设置 `host-key-algorithms: [ssh-mldsa44-ed25519]`，同时在 `host-key` 列出受信任的公钥。alpha.14 未提供这一算法。
+SSH 还可用 `ssh-mldsa44-ed25519` 复合密钥验证主机和认证用户。默认协商顺序排在 Ed25519 之后。要限制服务器只使用这种密钥，可设置 `host-key-algorithms: [ssh-mldsa44-ed25519]`，同时在 `host-key` 列出受信任的公钥。
 
 SSH 出站不转发 UDP，匹配到它的 UDP 流量会继续匹配后续规则。客户端标识随机取 `SSH-2.0-OpenSSH_7.0`–`7.9` 或 `8.0`–`8.8`。
 
@@ -1574,7 +1574,7 @@ httpmask:
 
 ## 配置 Sudoku v2
 
-当前源码支持 v2，alpha.14 发布包尚未包含。运行一次 `oxidepath generate sudoku-v2-keypair` 生成服务端密钥对，再为每个用户分别运行 `oxidepath generate sudoku-v2-user`。服务端保存自己的私钥和用户凭据，每个客户端只需要服务端公钥和自己的用户私钥。下面的占位文本应换成相应命令输出的值。
+运行一次 `oxidepath generate sudoku-v2-keypair` 生成服务端密钥对，再为每个用户分别运行 `oxidepath generate sudoku-v2-user`。服务端保存自己的私钥和用户凭据，每个客户端只需要服务端公钥和自己的用户私钥。下面的占位文本应换成相应命令输出的值。
 
 ```yaml
 # 服务端
@@ -1723,7 +1723,7 @@ SOCKS5 控制连接关闭或收发失败后，设备会按退避间隔（从 100
 
 `ip-stack.mode` 为默认值 `auto` 或 `mips` 时，隧道内 UDP 从 49152 到 65535 选择源端口。设为 `gvisor` 时，范围为 16000 到 65535。这些模式都使用 Rust 用户态网络栈。`ip-stack`、其 `mode` 或 `congestion-controller` 显式设为 `null` 时使用默认值。
 
-`ip-stack.congestion-controller` 选择隧道内 TCP 上传时的拥塞算法，可用 `cubic`（默认）、`reno`、`bbr` 和 `bbr3`，对 WireGuard、MASQUE、OpenVPN 和 ZeroTier 节点生效，Tailscale 不读取这一项，当前源码的 Tailscale 内层 TCP 使用 BBRv3，alpha.14 发布包使用 CUBIC。线路有随机丢包时，`cubic` 和 `reno` 的上传速度会明显受限，可改用 `bbr` 或 `bbr3`。下载速度由目标服务器的算法决定，接收窗口按程序的读取速度从 256 KiB 自动增长，上限约 16 MiB。隧道内的空闲 TCP 连接每 15 秒发送一次保活探测，连续 9 次无应答时断开。
+`ip-stack.congestion-controller` 选择隧道内 TCP 上传时的拥塞算法，可用 `cubic`（默认）、`reno`、`bbr` 和 `bbr3`，对 WireGuard、MASQUE、OpenVPN 和 ZeroTier 节点生效，Tailscale 不读取这一项，其内层 TCP 默认使用 BBRv3（alpha.14 及更早版本使用 CUBIC）。线路有随机丢包时，`cubic` 和 `reno` 的上传速度会明显受限，可改用 `bbr` 或 `bbr3`。下载速度由目标服务器的算法决定，接收窗口按程序的读取速度从 256 KiB 自动增长，上限约 16 MiB。隧道内的空闲 TCP 连接每 15 秒发送一次保活探测，连续 9 次无应答时断开。
 
 `refresh-server-ip-interval` 以秒为单位，默认值为 `0`。设置正值后，达到间隔时由新的 TCP 拨号或 UDP 关联触发对端域名解析。解析到新地址时，已有 TCP 流和 UDP 关联继续使用同一个 WireGuard 会话。多对端设备更新对应的地址映射，保留共享的外层源端口。解析失败时保留旧对端。
 
@@ -2524,4 +2524,4 @@ secret: replace-with-a-secret
 
 `PUT /configs` 可从 JSON `payload` 字符串或配置目录内的绝对 `path` 重载 YAML，空 JSON 对象或 `null` 会重载启动时的配置文件。添加 `?force=true` 可应用部分入站端口变更。`force` 只有小写的 `true` 生效。重载期间现有 TCP 流和控制器继续运行。DNS 会切换上游，地址范围未变时继续使用已分配的 fake IP。
 
-当前源码对 `PUT /configs` 和 `PATCH /configs` 的请求体设置 32 MiB 上限，按 JSON 编码后的字节数计算。更大的配置可保存在配置目录中，再通过绝对路径重载。`PATCH` 接受 JSON 对象，根值为 `null` 时返回 400 并保持原设置。
+`PUT /configs` 和 `PATCH /configs` 的请求体上限为 32 MiB，按 JSON 编码后的字节数计算。更大的配置可保存在配置目录中，再通过绝对路径重载。`PATCH` 接受 JSON 对象，根值为 `null` 时返回 400 并保持原设置。

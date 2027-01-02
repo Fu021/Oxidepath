@@ -14,7 +14,7 @@
 Oxidepath is an open-source proxy core written in Rust. It reads mihomo configuration files as they are, uses about half the memory, and delivers comparable throughput.
 
 <p align="center">
-  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.14">Download the preview</a> ·
+  <a href="https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.15">Download the preview</a> ·
   <a href="docs/usage.md">Usage guide</a> ·
   <a href="compat/README.md">Compatibility matrix</a> ·
   <a href="docs/benchmark.md">Benchmarks</a> ·
@@ -76,13 +76,13 @@ Across 48 tests covering 12 protocols, the geometric mean of Oxidepath's through
 Main limitations today:
 
 - TUN is supported on Linux, Windows, macOS, and Android, while FreeBSD has no TUN support. TPROXY requires Linux or Android. See the [platform notes](docs/usage.md#其他平台的系统接入) for permissions and limitations.
-- [YAML and JSON queries, arithmetic, multi-key sorting, deduplication, conditionals, dynamic paths, writable references, time zone conversion, document splitting, YAML line and column numbers, merge flags, bulk updates by path and in-place edits that preserve aliases and tags with `yq`](docs/usage.md#查询与修改配置), Naive, Sudoku v2, [composite SSH keys and two-step authentication](docs/usage.md#配置-ssh-出站), Tailscale `advertise-tags` and automatic DNS-over-HTTPS upgrades for known resolvers, TUN loopback addresses, ICMP Echo and reassembly of fragmented IPv4 and IPv6 UDP datagrams, and Linux TUN support for port exclusions, IPv6 interface-bound routing in manual mode, and host-provided file descriptors require a build from current source. The alpha.14 binaries predate these features. Some less common protocol options and transport combinations are not covered yet.
+- Some less common protocol options and transport combinations are not covered yet.
 
 The [compatibility matrix](compat/README.md) lists tested combinations and remaining differences for each protocol. The [usage guide](docs/usage.md) shows how to configure them. Both are in Chinese.
 
 ## Install and Try
 
-Download the preview package matching your OS and architecture together with its `.sha256` file from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.14). Follow the [Linux package instructions](packaging/linux/README.md) for Linux glibc hosts, or the [multi-platform package guide](packaging/platforms/README.md) for Windows, macOS, FreeBSD, Android, and Linux / OpenWrt musl builds.
+Download the preview package matching your OS and architecture together with its `.sha256` file from the [GitHub Release](https://github.com/Fu021/Oxidepath/releases/tag/v0.1.0-alpha.15). Follow the [Linux package instructions](packaging/linux/README.md) for Linux glibc hosts, or the [multi-platform package guide](packaging/platforms/README.md) for Windows, macOS, FreeBSD, Android, and Linux / OpenWrt musl builds.
 
 If you already have a mihomo configuration, check that it loads, then start:
 
