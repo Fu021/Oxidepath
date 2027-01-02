@@ -1268,7 +1268,7 @@ pub(crate) fn bind(
         .tcp_recv_buffer_size(TCP_BUFFER_SIZE)
         .tcp_send_buffer_size(TCP_BUFFER_SIZE);
     // Keep enough receive space for Wintun uploads even when many other
-    // connections are idle. Limit extra windows and reader bridges per stack.
+    // connections are idle. Only busy connections count towards these limits.
     #[cfg(windows)]
     let builder =
         builder.tcp_recv_tiers([(32, 160 * 1024), (192, 128 * 1024)], 40 * 1024, 16 * 1024);

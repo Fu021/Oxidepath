@@ -100,13 +100,13 @@ impl StackBuilder {
     }
 
     /// Limit the reader bridge independently of the socket receive window.
-    /// At most `slots` live sockets can have the larger window. Existing sockets
-    /// keep their original capacities, including while closing.
+    /// A new socket gets the larger window while fewer than `slots` sockets are
+    /// busy. Existing sockets keep their original windows, including while closing.
     pub fn tcp_recv_burst(self, window: u32, slots: usize, bridge_limit: u32) -> Self {
         self.tcp_recv_tiers([(slots, window), (0, 0)], bridge_limit, bridge_limit)
     }
 
-    /// Use the first (exclusive socket count, window bytes) tier that matches
+    /// Use the first (exclusive busy socket count, window bytes) tier that matches
     /// at accept time. Above both thresholds use the normal receive window
     /// and bridge limit. Windows already advertised to peers never shrink.
     pub fn tcp_recv_tiers(

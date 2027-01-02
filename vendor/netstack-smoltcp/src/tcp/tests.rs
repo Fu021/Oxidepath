@@ -965,3 +965,86 @@ async fn many_destinations_share_the_limits_but_wake_independently() {
     .expect("not all connections resumed and closed");
     task.abort();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn resting_connections_return_their_slot_but_keep_the_window_and_later_segments() {
+    use std::future::poll_fn;
+    use tokio::sync::mpsc::channel;
+
+    const WINDOW: usize = 32 * 1024;
+    let (tx, packets) = channel(64);
+    let (output, mut frames) = channel(256);
+    let receive = ReceiveBuffers {
+        window: 8 * 1024,
+        bridge_limit: 1024,
+        tiers: [(2, WINDOW as u32), (0, 0)],
+        burst_bridge_limit: 2048,
+    };
+    let (runner, mut listener) = TcpListener::new(packets, output, 1500, receive, 64).unwrap();
+    let task = tokio::spawn(runner);
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let data: Vec<_> = (0..WINDOW).map(|n| (n % 251) as u8).collect();
+        let mut streams = Vec::new();
+        let mut acks = Vec::new();
+        for ip in 1..=3 {
+            let dest = Target(ip, 4321);
+            tx.send(dest.segment(0, None, false, b"")).await.unwrap();
+            streams.push(listener.next().await.unwrap().0);
+            let ack = dest.reply(&mut frames, 1, false).await.wrapping_add(1);
+            tx.send(dest.segment(1, Some(ack), false, b""))
+                .await
+                .unwrap();
+            acks.push(ack);
+        }
+        let limit = |stream: &TcpStream| stream.control.lock().recv_buffer_size;
+        // The third connection arrives while the first two count as busy.
+        assert_eq!(streams.iter().map(limit).collect::<Vec<_>>(), [2048, 2048, 1024]);
+
+        // A segment past a hole is not readable, but must survive the checks.
+        let dest = Target(1, 4321);
+        tx.send(dest.segment(1001, Some(acks[0]), false, &data[1000..2000]))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        tx.send(Target(4, 4321).segment(0, None, false, b""))
+            .await
+            .unwrap();
+        let fourth = listener.next().await.unwrap().0;
+        assert_eq!(limit(&fourth), 2048);
+
+        tx.send(dest.segment(1, Some(acks[0]), false, &data[..1000]))
+            .await
+            .unwrap();
+        // Fill the whole window at once on the one that gave up its storage.
+        let other = Target(2, 4321);
+        for (index, chunk) in data.chunks(1024).enumerate().rev().take(3) {
+            let seq = 1 + index as u32 * 1024;
+            tx.send(other.segment(seq, Some(acks[1]), false, chunk))
+                .await
+                .unwrap();
+        }
+        for (index, chunk) in data.chunks(1024).enumerate().take(WINDOW / 1024 - 3) {
+            let seq = 1 + index as u32 * 1024;
+            tx.send(other.segment(seq, Some(acks[1]), false, chunk))
+                .await
+                .unwrap();
+        }
+        for (stream, expected) in [(0, &data[..2000]), (1, &data[..])] {
+            let mut received = Vec::new();
+            while received.len() < expected.len() {
+                while frames.try_recv().is_ok() {}
+                let mut bytes = [0; 4096];
+                let mut read = ReadBuf::new(&mut bytes);
+                poll_fn(|cx| Pin::new(&mut streams[stream]).poll_read(cx, &mut read))
+                    .await
+                    .unwrap();
+                assert!(!read.filled().is_empty());
+                received.extend_from_slice(read.filled());
+            }
+            assert!(received == expected);
+        }
+    })
+    .await
+    .expect("a resting connection did not resume");
+    task.abort();
+}

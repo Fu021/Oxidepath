@@ -199,6 +199,54 @@ struct Connection {
     handle: SocketHandle,
     initial_seq: TcpSeqNumber,
     control: SharedControl,
+    activity: Activity,
+}
+
+/// Whether a connection recently carried data and may hold buffer storage.
+/// New connections count as busy, so a batch of them cannot all take the
+/// largest window before the first segment arrives.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Activity {
+    Busy,
+    Draining,
+    Idle,
+}
+
+impl Activity {
+    fn touch(&mut self, busy: &AtomicUsize) {
+        if *self == Self::Idle {
+            busy.fetch_add(1, Ordering::Relaxed);
+        }
+        *self = Self::Busy;
+    }
+
+    /// Returns true once two consecutive checks found the connection quiet.
+    fn rest(
+        &mut self,
+        busy: &AtomicUsize,
+        now: Instant,
+        next_check: &mut Option<Instant>,
+    ) -> bool {
+        match *self {
+            Self::Busy => {
+                *self = Self::Draining;
+                *next_check = Some(now + Duration::from_secs(1));
+                false
+            }
+            Self::Draining => {
+                busy.fetch_sub(1, Ordering::Relaxed);
+                *self = Self::Idle;
+                true
+            }
+            Self::Idle => false,
+        }
+    }
+
+    fn close(self, busy: &AtomicUsize) {
+        if self != Self::Idle {
+            busy.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 type IncomingSyn = (SocketAddr, SocketAddr, TcpSeqNumber);
@@ -224,9 +272,9 @@ impl ReceiveBuffers {
         }
     }
 
-    fn capacities(self, open: usize) -> (u32, u32) {
+    fn capacities(self, busy: usize) -> (u32, u32) {
         for (slots, window) in self.tiers {
-            if open < slots {
+            if busy < slots {
                 let window = window.max(self.window);
                 return (window, window.min(self.burst_bridge_limit));
             }
@@ -327,7 +375,7 @@ impl TcpListenerRunner {
         mut iface: Interface,
         iface_ingress_tx_avail: Arc<AtomicBool>,
         mut socket_rx: UnboundedReceiver<IncomingSyn>,
-        count: Arc<AtomicUsize>,
+        busy: Arc<AtomicUsize>,
         stream_tx: UnboundedSender<TcpStream>,
         receive: ReceiveBuffers,
         tcp_send_buffer_size: u32,
@@ -351,16 +399,17 @@ impl TcpListenerRunner {
                     old.control.lock().detach(socket);
                     // abort() would send a RST into the new connection.
                     socket_set.remove(old.handle);
+                    old.activity.close(&busy);
                     sockets.remove(&key);
-                    count.fetch_sub(1, Ordering::Relaxed);
                 }
 
-                // Only a bounded number of live sockets can use larger windows.
-                // Account for sockets still draining data or waiting for FIN.
-                let (window, bridge) = receive.capacities(count.load(Ordering::Relaxed));
+                // The window is only a promise. Storage follows the data and is
+                // returned when the connection rests, so idle sockets do not
+                // count towards the limits on larger windows.
+                let (window, bridge) = receive.capacities(busy.load(Ordering::Relaxed));
                 let mut socket = TcpSocket::new(
-                    TcpSocketBuffer::new(vec![0u8; window as usize]),
-                    TcpSocketBuffer::new(vec![0u8; tcp_send_buffer_size as usize]),
+                    TcpSocketBuffer::elastic(window as usize),
+                    TcpSocketBuffer::elastic(tcp_send_buffer_size as usize),
                 );
                 socket.set_keep_alive(Some(Duration::from_secs(28)));
                 // FIXME: It should follow system's setting. 7200 is Linux's default.
@@ -388,13 +437,14 @@ impl TcpListenerRunner {
                         control: control.clone(),
                     })
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
-                count.fetch_add(1, Ordering::Relaxed);
+                busy.fetch_add(1, Ordering::Relaxed);
                 sockets.insert(
                     key,
                     Connection {
                         handle: socket_set.add(socket),
                         initial_seq,
                         control,
+                        activity: Activity::Busy,
                     },
                 );
             }
@@ -419,7 +469,7 @@ impl TcpListenerRunner {
 
             let input_drained = !iface_ingress_tx_avail.load(Ordering::Acquire);
             let mut queued_data = false;
-            for (&key, connection) in &sockets {
+            for (&key, connection) in &mut sockets {
                 let socket = socket_set.get_mut::<TcpSocket>(connection.handle);
                 // A handshake RST returns a passive socket to LISTEN. Our
                 // listeners are single-use. Never discard a new listener
@@ -447,6 +497,7 @@ impl TcpListenerRunner {
                 // Check if readable
                 let mut wake_receiver = false;
                 if socket.can_recv() {
+                    connection.activity.touch(&busy);
                     control.recv_idle = false;
                     if let Some(size) = bridge_growth(
                         &control.recv_buffer,
@@ -529,6 +580,10 @@ impl TcpListenerRunner {
 
                 // Check if writable
                 let mut wake_sender = false;
+                if socket.can_send() && !control.send_buffer.is_empty() {
+                    connection.activity.touch(&busy);
+                    socket.reserve_send(control.send_buffer.len());
+                }
                 while socket.can_send() && !control.send_buffer.is_empty() {
                     let result = socket.send(|buffer| {
                         let n = control.send_buffer.dequeue_slice(buffer);
@@ -571,12 +626,18 @@ impl TcpListenerRunner {
                     drop(control);
                     drop(retired);
                     drop(received);
+                    if socket.recv_queue() == 0
+                        && socket.send_queue() == 0
+                        && connection.activity.rest(&busy, before_poll, &mut next_check)
+                    {
+                        socket.release_buffers();
+                    }
                 }
             }
 
             for key in sockets_to_remove {
                 let connection = sockets.remove(&key).unwrap();
-                count.fetch_sub(1, Ordering::Relaxed);
+                connection.activity.close(&busy);
                 socket_set.remove(connection.handle);
             }
 
@@ -629,7 +690,7 @@ impl TcpListener {
         let (stream_tx, stream_rx) = unbounded_channel();
         // The window budget includes all groups. Only this task allocates
         // and removes sockets, so the admission check and insert are serial.
-        let count = Arc::new(AtomicUsize::new(0));
+        let busy = Arc::new(AtomicUsize::new(0));
         let mut inputs = Vec::with_capacity(TCP_GROUPS);
         let mut runners = FuturesUnordered::new();
         for _ in 0..TCP_GROUPS {
@@ -643,7 +704,7 @@ impl TcpListener {
                 iface,
                 pending.clone(),
                 socket_rx,
-                count.clone(),
+                busy.clone(),
                 stream_tx.clone(),
                 receive,
                 tcp_send_buffer_size,
