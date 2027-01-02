@@ -303,7 +303,16 @@ impl Sink<AnyIpPktFrame> for Stack {
             return Ok(());
         }
 
-        let protocol = packet.protocol();
+        // A fragmented IPv6 UDP datagram has a Fragment header in front of
+        // its UDP header. Route every piece to the same reassembly queue.
+        let protocol = match packet.protocol() {
+            IpProtocol::Ipv6Frag
+                if packet.payload().first() == Some(&u8::from(IpProtocol::Udp)) =>
+            {
+                IpProtocol::Udp
+            }
+            protocol => protocol,
+        };
         if matches!(
             protocol,
             IpProtocol::Tcp | IpProtocol::Udp | IpProtocol::Icmp | IpProtocol::Icmpv6

@@ -49,8 +49,11 @@ def upstream_answer(pkt):
         auth.append(rr("test.", 6, 300, wire("ns.test.") + wire("admin.test.") + struct.pack("!5I", 1, 2, 3, 4, 60)))
     elif lname.startswith("nodata."):
         auth.append(rr("test.", 6, 300, wire("ns.test.") + wire("admin.test.") + struct.pack("!5I", 1, 2, 3, 4, 45)))
-    elif lname.startswith("bigtxt."):
-        for i in range(12):
+    elif lname == "manya.local.test." and qtype == 1:
+        for i in range(180):
+            ans.append(rr(name, 1, 100, socket.inet_aton(f"192.0.2.{i+1}")))
+    elif lname.startswith("bigtxt.") or lname == "longtxt.local.test.":
+        for i in range(300 if lname == "longtxt.local.test." else 12):
             s = (f"chunk{i:02d}-" + "x" * 90).encode()
             ans.append(rr(name, 16, 100, bytes([len(s)]) + s))
     elif lname.startswith("optbig."):
@@ -180,6 +183,15 @@ def q(name, qtype=1, qclass=1, flags=0x0100, ident=0x4242, edns=None, qd=1, extr
         size, ttl, opts = edns
         p += b"\x00" + struct.pack("!HHIH", 41, size, ttl, len(opts)) + opts
     return p + extra
+
+def padded_query(size):
+    """用标准 EDNS Padding 选项把查询填充到指定的 DNS 报文长度。"""
+    def make(n):
+        padding = struct.pack("!HH", 12, n) + bytes(n)
+        return q("size.test.", 16, ident=size, edns=(4096, 0, padding))
+
+    return make(size - len(make(0)))
+
 
 def send_udp(port, pkt, timeout=2.0):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:

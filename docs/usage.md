@@ -289,7 +289,7 @@ Hysteria、Hysteria2、TUIC 和 WireGuard 将节点的 `interface-name` 和 `rou
 
 `DIRECT`、`COMPATIBLE` 和每个命名直连节点各自检测回环。直连可以连到本进程的监听端口，但该连接再次进入同一个直连出站时会被拒绝：TCP 按入站来源的地址和端口匹配本出站正在使用的本地地址，UDP 按来源端口匹配本出站的本地端口，且来源须为本机或回环地址。被拒绝的连接不会重试。设置环境变量 `DISABLE_LOOPBACK_DETECTOR=true` 可关闭检测。代理节点的服务器可以是本进程的监听地址，TCP 与 UDP（含 Hysteria、Hysteria2、TUIC 等 QUIC 节点和端口跳跃范围）均照常连接，例如经另一个入站按不同规则转发；回环检测不覆盖代理出站，规则把这类连接再交回同一节点会形成环路，需要在规则中避免。
 
-`type: dns` 可用于规则或代理组，将收到的 TCP 和 UDP DNS 请求交给内置解析器。选中此节点后，请求的目标端口可以自定义。重载配置更换上游后，已建立的 TCP 连接和 UDP 会话从下一条查询起使用新的解析器。关闭 DNS 后，这些连接和新建连接都会收到 `SERVFAIL`。在 alpha.8 及以前的版本上，重载后请重新建立 DNS 出站连接，以免继续使用原上游和缓存。
+`type: dns` 可用于规则或代理组，将收到的 TCP 和 UDP DNS 请求交给内置解析器。选中此节点后，请求的目标端口可以自定义。当前源码与固定版对该出站和 TUN 劫持的单条 TCP DNS 查询设置 16 KiB 上限，超出时关闭该连接。应答和独立的 `dns.listen` TCP 查询允许使用完整的两字节长度范围。重载配置更换上游后，已建立的 TCP 连接和 UDP 会话从下一条查询起使用新的解析器。关闭 DNS 后，这些连接和新建连接都会收到 `SERVFAIL`。在 alpha.8 及以前的版本上，重载后请重新建立 DNS 出站连接，以免继续使用原上游和缓存。
 
 `type: reject` 可为拒绝策略指定节点名称，接收 TCP 后立即关闭，并丢弃 UDP。
 
@@ -576,7 +576,7 @@ Linux 手动模式下，若 TUN 配有 IPv6 地址，内核仍会为显式绑定
 
 `dns-hijack` 将经 TUN 到达匹配目的地址和端口的 TCP、UDP DNS 查询交给同一个解析器。可填写明确的 `IP:端口` 或 `[IPv6]:端口`，也可用 `any:53` 匹配任意地址的 53 端口。省略该列表时默认匹配任意地址的 53 端口。列表为空时仍会处理送往各 TUN 接口地址的下一个 IP 的 53 端口查询，例如默认 IPv4 下的 `198.18.0.2:53`。仅通过 TUN 提供 DNS 时，启用 `dns.enable` 即可省略 `dns.listen`。解析器关闭时，不会将系统 DNS 指向 TUN，但被截获的请求仍会收到 `SERVFAIL`。在 Windows 上启用 `strict-route` 且 `dns-mode` 为 `hijack` 时，仍会阻止其他程序从 TUN 以外发送 53 端口查询。此时请启用内置解析器并确保 TUN 网段留有 DNS 地址。
 
-`gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、接口、端口和 UID 筛选、出口切换和配置重载。网卡意外消失后，程序每秒尝试重建一次，关闭 TUN 或停止程序会取消重试。恢复期间系统流量可能绕过代理。
+`gvisor`、`system`、`mixed` 和 `mips` 都使用同一套 Rust 用户态网络栈。`system` 模式按固定版行为丢弃空 UDP 数据报。当前源码支持重组送入 TUN 的 IPv4 和 IPv6 UDP 分片，适用于超过网卡 MTU 的 DNS 等报文。alpha.14 未包含此功能。差分覆盖 IPv4 和 IPv6 TCP、UDP、fake-IP 还原、DNS 劫持、自动路由、接口、端口和 UID 筛选、出口切换和配置重载。网卡意外消失后，程序每秒尝试重建一次，关闭 TUN 或停止程序会取消重试。恢复期间系统流量可能绕过代理。
 
 `PATCH /configs` 的 `tun` 字段可在运行中启用、关闭或改写顶层 TUN。未给出的字段沿用当前值，`enable` 省略时视为 `false`，因此 `{"tun": {}}` 会关闭 TUN。更换 `device`、`stack` 或 `mtu` 时先移除旧接口再创建新接口；`stack` 无效时返回 400，运行中的 TUN 保持不变。只修改 `mode` 等其他字段不会重建 TUN。配置文件未写 `tun` 时也可以这样启用，`GET /configs` 随即回显新的设置。
 

@@ -74,6 +74,9 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Relayed queries end with their exchange, which has the margin to report its failure.
 const RELAY_TIMEOUT: Duration = Duration::from_millis(5100);
 const HIJACK_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Only the TCP relay (DNS policy and TUN hijack) limits incoming queries.
+/// A listening DNS server accepts the entire u16 range, as do all replies.
+const RELAY_QUERY_LIMIT: usize = 16 * 1024;
 pub(crate) const HIJACK_UDP_LIMIT: u16 = 2048;
 const MAX_DNS_PACKET: usize = u16::MAX as usize;
 const RESPONSE_EDNS_SIZE: u16 = 1232;
@@ -1897,8 +1900,11 @@ fn hosts_response(request: &Message, records: impl IntoIterator<Item = Record>) 
     response
 }
 
-async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+async fn read_frame(stream: &mut (impl AsyncRead + Unpin), limit: usize) -> io::Result<Vec<u8>> {
     let size = usize::from(stream.read_u16().await?);
+    if size > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let mut packet = vec![0; size];
     stream.read_exact(&mut packet).await?;
     Ok(packet)
@@ -1936,18 +1942,28 @@ pub(crate) async fn serve_connection(
     } else {
         DNS_TIMEOUT
     };
-    serve_frames(stream, Some(read_timeout), move |request| async move {
-        let snapshot = runtime.snapshot();
-        if hijacked {
-            respond_hijacked(&request, &snapshot, false).await
-        } else if let Some(resolver) = &snapshot.resolver {
-            resolver
-                .respond(&request, &snapshot.config, None, true)
-                .await
-        } else {
-            None
-        }
-    })
+    let limit = if hijacked {
+        RELAY_QUERY_LIMIT
+    } else {
+        MAX_DNS_PACKET
+    };
+    serve_frames(
+        stream,
+        Some(read_timeout),
+        limit,
+        move |request| async move {
+            let snapshot = runtime.snapshot();
+            if hijacked {
+                respond_hijacked(&request, &snapshot, false).await
+            } else if let Some(resolver) = &snapshot.resolver {
+                resolver
+                    .respond(&request, &snapshot.config, None, true)
+                    .await
+            } else {
+                None
+            }
+        },
+    )
     .await;
 }
 
@@ -1956,7 +1972,7 @@ pub(crate) async fn relay_connection(
     runtime: Weak<crate::runtime::Runtime>,
 ) {
     let runtime = &runtime;
-    serve_frames(stream, None, move |request| async move {
+    serve_frames(stream, None, RELAY_QUERY_LIMIT, move |request| async move {
         relay_query(&request, runtime, false).await
     })
     .await;
@@ -1976,12 +1992,13 @@ pub(crate) async fn relay_query(
 async fn serve_frames<Reply>(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     read_timeout: Option<Duration>,
+    limit: usize,
     respond: impl Fn(Vec<u8>) -> Reply,
 ) where
     Reply: std::future::Future<Output = Option<Vec<u8>>> + Send,
 {
     loop {
-        let read = read_frame(&mut stream);
+        let read = read_frame(&mut stream, limit);
         let request = match read_timeout {
             Some(deadline) => timeout(deadline, read).await.ok().and_then(Result::ok),
             None => read.await.ok(),
@@ -2095,7 +2112,7 @@ fn decode_doh_message(packet: &[u8]) -> Result<Message, &'static str> {
 
 fn encode_truncated(mut response: Message, limit: u16) -> Option<Vec<u8>> {
     let size = payload::take(&mut response);
-    let mut complete = response.to_vec().ok()?;
+    let mut complete = payload::encode_reply(&response).ok()?;
     if complete.len() <= usize::from(limit) {
         payload::restore(&mut complete, size);
         return Some(complete);
@@ -2113,10 +2130,10 @@ fn encode_truncated(mut response: Message, limit: u16) -> Option<Vec<u8>> {
     let mut limited = Vec::new();
     let mut encoder = BinEncoder::new(&mut limited);
     encoder.set_max_size(limit.checked_sub(opt_size)?);
-    response.emit(&mut encoder).ok()?;
+    payload::emit_reply(&response, &mut encoder).ok()?;
     let mut message = Message::from_vec(&limited).ok()?;
     message.edns = edns;
-    let mut packet = message.to_vec().ok()?;
+    let mut packet = payload::encode_reply(&message).ok()?;
     payload::restore(&mut packet, size);
     Some(packet)
 }

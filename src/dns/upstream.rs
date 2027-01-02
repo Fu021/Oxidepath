@@ -1305,14 +1305,16 @@ pub(crate) async fn exchange_frame(
 ) -> io::Result<Message> {
     write_frame(&mut stream, packet).await?;
     stream.flush().await?;
-    let packet = read_frame(&mut stream).await.map_err(|error| {
-        // Go 读到流结尾时的文案。
-        if error.kind() == io::ErrorKind::UnexpectedEof {
-            io::Error::new(error.kind(), "EOF")
-        } else {
-            error
-        }
-    })?;
+    let packet = read_frame(&mut stream, MAX_DNS_PACKET)
+        .await
+        .map_err(|error| {
+            // Go 读到流结尾时的文案。
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(error.kind(), "EOF")
+            } else {
+                error
+            }
+        })?;
     parse_response(&packet, request)
 }
 
